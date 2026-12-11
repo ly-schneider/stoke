@@ -1,0 +1,386 @@
+//! Contacts, created from mail during ingest and edited by the user (or MCP).
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::activity::{self, Change};
+use crate::error::{Error, OrNotFound, Result};
+use crate::ingest::IncomingMessage;
+use crate::queries;
+use crate::rules;
+use crate::store::Store;
+use crate::types::{
+    Address, Contact, ContactDetail, ContactFilter, ContactKind, ContactPatch, Id, Origin,
+};
+use crate::util::{guess_contact_kind, logo_domain, normalize_email};
+
+const RECENT_THREADS: u32 = 20;
+
+const CONTACT_COLS: &str = "id, name, email, kind, company, phone, logo_domain, important, blocked, \
+     spam, trust_images, received_count + sent_count, first_seen, last_seen";
+
+fn contact_from_row(r: &Row<'_>) -> rusqlite::Result<Contact> {
+    Ok(Contact {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        email: r.get(2)?,
+        kind: r.get(3)?,
+        company: r.get(4)?,
+        phone: r.get(5)?,
+        logo_domain: r.get(6)?,
+        important: r.get(7)?,
+        blocked: r.get(8)?,
+        spam: r.get(9)?,
+        trust_images: r.get(10)?,
+        message_count: r.get(11)?,
+        first_seen: r.get(12)?,
+        last_seen: r.get(13)?,
+    })
+}
+
+pub(crate) fn contact_get(conn: &Connection, id: Id) -> Result<Contact> {
+    let sql = format!("SELECT {CONTACT_COLS} FROM contacts WHERE id = ?1");
+    conn.prepare_cached(&sql)?
+        .query_row([id], contact_from_row)
+        .or_not_found("Kontakt", id)
+}
+
+pub(crate) fn contact_by_email(conn: &Connection, email: &str) -> Result<Option<Contact>> {
+    let sql = format!("SELECT {CONTACT_COLS} FROM contacts WHERE email = ?1");
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row([normalize_email(email)], contact_from_row)
+        .optional()?)
+}
+
+fn upsert(
+    conn: &Connection,
+    account_id: Id,
+    addr: &Address,
+    kind: ContactKind,
+    received: i64,
+    sent: i64,
+    at: i64,
+) -> Result<()> {
+    let email = normalize_email(&addr.email);
+    if email.is_empty() || !email.contains('@') {
+        return Ok(());
+    }
+    let name = addr.name.as_deref().map(str::trim).unwrap_or("");
+    let id: Id = conn
+        .prepare_cached(
+            "INSERT INTO contacts (email, name, kind, logo_domain, received_count, sent_count,
+               first_seen, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT (email) DO UPDATE SET
+               name = CASE
+                 WHEN contacts.name_locked = 0 AND excluded.name <> ''
+                      AND (contacts.name = '' OR excluded.last_seen >= coalesce(contacts.last_seen, 0))
+                 THEN excluded.name ELSE contacts.name END,
+               kind = CASE WHEN excluded.kind = 'company' THEN 'company' ELSE contacts.kind END,
+               received_count = contacts.received_count + excluded.received_count,
+               sent_count = contacts.sent_count + excluded.sent_count,
+               first_seen = min(coalesce(contacts.first_seen, excluded.first_seen), excluded.first_seen),
+               last_seen = max(coalesce(contacts.last_seen, excluded.last_seen), excluded.last_seen)
+             RETURNING id",
+        )?
+        .query_row(
+            params![email, name, kind, logo_domain(&email), received, sent, at],
+            |r| r.get(0),
+        )?;
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO contact_accounts (contact_id, account_id) VALUES (?1, ?2)",
+    )?
+    .execute(params![id, account_id])?;
+    Ok(())
+}
+
+/// Called once per new Message-ID: incoming mail records the sender, outgoing mail the
+/// recipients (people you have written to).
+pub(crate) fn record_message(
+    conn: &Connection,
+    account_id: Id,
+    msg: &IncomingMessage,
+    outgoing: bool,
+    list_mail: bool,
+) -> Result<()> {
+    if outgoing {
+        for addr in msg.to.iter().chain(&msg.cc).chain(&msg.bcc) {
+            upsert(
+                conn,
+                account_id,
+                addr,
+                guess_contact_kind(addr, false),
+                0,
+                1,
+                msg.date,
+            )?;
+        }
+    } else {
+        let kind = guess_contact_kind(&msg.from, list_mail);
+        upsert(conn, account_id, &msg.from, kind, 1, 0, msg.date)?;
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Contacts matching the filter and an optional free-text query (name, email, company),
+    /// ordered by name.
+    pub fn contacts_list(
+        &self,
+        filter: ContactFilter,
+        query: Option<&str>,
+    ) -> Result<Vec<Contact>> {
+        self.read(|c| {
+            let filter_sql = match filter {
+                ContactFilter::All => "blocked = 0",
+                ContactFilter::People => "blocked = 0 AND kind = 'person'",
+                ContactFilter::Companies => "blocked = 0 AND kind = 'company'",
+                ContactFilter::Blocked => "blocked = 1",
+            };
+            let pattern = query
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(|q| format!("%{}%", escape_like(&q.to_lowercase())));
+            let sql = format!(
+                "SELECT {CONTACT_COLS} FROM contacts WHERE {filter_sql}
+                   AND (?1 IS NULL OR lower(name) LIKE ?1 ESCAPE '\\' OR email LIKE ?1 ESCAPE '\\'
+                        OR lower(coalesce(company, '')) LIKE ?1 ESCAPE '\\')
+                 ORDER BY CASE WHEN name = '' THEN email ELSE name END COLLATE NOCASE, id"
+            );
+            let mut stmt = c.prepare_cached(&sql)?;
+            let rows = stmt.query_map([pattern], contact_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn contact_get(&self, id: Id) -> Result<ContactDetail> {
+        self.read(|c| {
+            let contact = contact_get(c, id)?;
+            let account_ids: Vec<Id> = {
+                let mut stmt = c.prepare_cached(
+                    "SELECT account_id FROM contact_accounts WHERE contact_id = ?1 ORDER BY account_id",
+                )?;
+                let rows = stmt.query_map([id], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let thread_ids: Vec<Id> = {
+                let mut stmt = c.prepare_cached(
+                    "SELECT thread_id FROM messages WHERE from_email = ?1
+                     GROUP BY thread_id ORDER BY max(date) DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![contact.email, RECENT_THREADS], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let recent = queries::summaries_by_id(c, &thread_ids)?;
+            let rule_ids = rules::rules_mentioning(c, &contact.email)?;
+            Ok(ContactDetail {
+                contact,
+                account_ids,
+                recent,
+                rule_ids,
+            })
+        })
+    }
+
+    pub fn contact_by_email(&self, email: &str) -> Result<Option<Contact>> {
+        self.read(|c| contact_by_email(c, email))
+    }
+
+    /// Applies a patch. With origin `mcp` or `rule` the change is logged and undoable.
+    pub fn contact_update(&self, id: Id, patch: &ContactPatch, origin: Origin) -> Result<Contact> {
+        let now = self.now();
+        self.write(|tx| {
+            let before = contact_get(tx, id)?;
+            apply_patch(tx, id, patch)?;
+            let after = contact_get(tx, id)?;
+            if origin.is_logged() && before != after {
+                let label = if after.name.is_empty() {
+                    &after.email
+                } else {
+                    &after.name
+                };
+                activity::record(
+                    tx,
+                    origin,
+                    &format!("Kontakt «{label}» geändert"),
+                    None,
+                    now,
+                    &Change::ContactUpdated {
+                        contact_id: id,
+                        before: restore_patch(&before),
+                    },
+                )?;
+            }
+            Ok(after)
+        })
+    }
+}
+
+pub(crate) fn apply_patch(conn: &Connection, id: Id, patch: &ContactPatch) -> Result<()> {
+    if let Some(name) = &patch.name {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(Error::invalid("Der Name darf nicht leer sein."));
+        }
+        conn.execute(
+            "UPDATE contacts SET name = ?2, name_locked = 1 WHERE id = ?1",
+            params![id, name],
+        )?;
+    }
+    if let Some(company) = &patch.company {
+        conn.execute(
+            "UPDATE contacts SET company = ?2 WHERE id = ?1",
+            params![
+                id,
+                company.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            ],
+        )?;
+    }
+    if let Some(phone) = &patch.phone {
+        conn.execute(
+            "UPDATE contacts SET phone = ?2 WHERE id = ?1",
+            params![
+                id,
+                phone.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            ],
+        )?;
+    }
+    for (column, value) in [
+        ("important", patch.important),
+        ("blocked", patch.blocked),
+        ("spam", patch.spam),
+        ("trust_images", patch.trust_images),
+    ] {
+        if let Some(v) = value {
+            conn.execute(
+                &format!("UPDATE contacts SET {column} = ?2 WHERE id = ?1"),
+                params![id, v],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The patch that restores `c`.
+pub(crate) fn restore_patch(c: &Contact) -> ContactPatch {
+    ContactPatch {
+        name: (!c.name.is_empty()).then(|| c.name.clone()),
+        company: Some(c.company.clone()),
+        phone: Some(c.phone.clone()),
+        important: Some(c.important),
+        blocked: Some(c.blocked),
+        spam: Some(c.spam),
+        trust_images: Some(c.trust_images),
+    }
+}
+
+pub(crate) fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testutil::*;
+    use crate::types::*;
+
+    #[test]
+    fn contacts_from_ingest() {
+        let (store, acc) = store_with_account();
+        let mut news = msg(1, "Angebote", "news@shop.example.com", 1_000);
+        news.headers.list_id = Some("<news.shop.example.com>".into());
+        let person = msg(2, "Hallo", "Anna.Muster@Example.org", 2_000);
+        let person_again = msg(3, "Nochmals", "anna.muster@example.org", 3_000);
+        let mut sent = msg(4, "Antwort", "acc@example.org", 4_000);
+        sent.to = vec![Address::new(Some("Beat Beispiel"), "beat@gmail.com")];
+        store
+            .messages_upsert(acc.inbox, &[news, person, person_again])
+            .unwrap();
+        store.messages_upsert(acc.sent, &[sent]).unwrap();
+
+        let all = store.contacts_list(ContactFilter::All, None).unwrap();
+        assert_eq!(all.len(), 3);
+        let anna = store
+            .contact_by_email("anna.muster@example.org")
+            .unwrap()
+            .unwrap();
+        assert_eq!(anna.kind, ContactKind::Person);
+        assert_eq!(anna.message_count, 2);
+        assert_eq!(anna.first_seen, Some(2_000));
+        assert_eq!(anna.last_seen, Some(3_000));
+        assert_eq!(anna.logo_domain.as_deref(), Some("example.org"));
+        let shop = store
+            .contact_by_email("news@shop.example.com")
+            .unwrap()
+            .unwrap();
+        assert_eq!(shop.kind, ContactKind::Company);
+        assert_eq!(shop.logo_domain.as_deref(), Some("example.com"));
+        let beat = store.contact_by_email("beat@gmail.com").unwrap().unwrap();
+        assert_eq!(beat.logo_domain, None, "free mail has no logo");
+        assert_eq!(beat.name, "Beat Beispiel");
+
+        let companies = store.contacts_list(ContactFilter::Companies, None).unwrap();
+        assert_eq!(companies.len(), 1);
+        let found = store
+            .contacts_list(ContactFilter::All, Some("ANNA"))
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        let none = store.contacts_list(ContactFilter::All, Some("%")).unwrap();
+        assert!(none.is_empty(), "LIKE wildcards are escaped");
+
+        let detail = store.contact_get(anna.id).unwrap();
+        assert_eq!(detail.account_ids, vec![acc.id]);
+        assert_eq!(detail.recent.len(), 2);
+    }
+
+    #[test]
+    fn patch_and_undo_via_mcp() {
+        let (store, acc) = store_with_account();
+        store
+            .messages_upsert(acc.inbox, &[msg(1, "Hallo", "anna@example.org", 1_000)])
+            .unwrap();
+        let anna = store.contact_by_email("anna@example.org").unwrap().unwrap();
+        let patch = ContactPatch {
+            name: Some("Anna M.".into()),
+            company: Some(Some("Muster AG".into())),
+            blocked: Some(true),
+            ..Default::default()
+        };
+        let updated = store.contact_update(anna.id, &patch, Actor::Mcp).unwrap();
+        assert_eq!(updated.name, "Anna M.");
+        assert!(updated.blocked);
+        assert!(
+            store
+                .contacts_list(ContactFilter::All, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .contacts_list(ContactFilter::Blocked, None)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let entries = store.activity_list(10).unwrap();
+        assert_eq!(entries.len(), 1);
+        store.activity_undo(entries[0].id, Actor::User).unwrap();
+        let restored = store.contact_by_email("anna@example.org").unwrap().unwrap();
+        assert!(!restored.blocked);
+        assert_eq!(restored.company, None);
+
+        // A locked name is not overwritten by later mail.
+        store
+            .messages_upsert(acc.inbox, &[msg(2, "Re", "anna@example.org", 5_000)])
+            .unwrap();
+        let after = store.contact_by_email("anna@example.org").unwrap().unwrap();
+        assert_eq!(after.name, restored.name);
+    }
+}
