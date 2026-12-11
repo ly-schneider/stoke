@@ -383,8 +383,8 @@ fn links_are_cleaned_and_marked() {
     );
     assert_eq!(
         result.html,
-        "<a href=\"https://shop.example.com/p?id=3\" data-stoke-host=\"shop.example.com\" target=\"_blank\" rel=\"noopener noreferrer\">Product</a> \
-         <a href=\"https://shop.example.com/\" target=\"_blank\" data-stoke-host=\"shop.example.com\" data-stoke-mismatch=\"true\" rel=\"noopener noreferrer\">paypal.com</a> \
+        "<a href=\"https://shop.example.com/p?id=3\" data-stoke-cleaned=\"true\" data-stoke-host=\"shop.example.com\" target=\"_blank\" rel=\"noopener noreferrer\">Product</a> \
+         <a href=\"https://shop.example.com/\" target=\"_blank\" data-stoke-cleaned=\"true\" data-stoke-host=\"shop.example.com\" data-stoke-mismatch=\"true\" rel=\"noopener noreferrer\">paypal.com</a> \
          <a href=\"mailto:help@shop.example.com\" rel=\"noopener noreferrer\">Mail</a> <a href=\"#top\" rel=\"noopener noreferrer\">Top</a>"
     );
     assert_eq!(result.report.links_cleaned, 2);

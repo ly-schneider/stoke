@@ -158,6 +158,7 @@ const TAG_ATTRIBUTES: &[(&str, &[&str])] = &[
             "target",
             "data-stoke-host",
             "data-stoke-mismatch",
+            "data-stoke-cleaned",
         ],
     ),
     (
@@ -481,6 +482,7 @@ impl FeaturePass<'_, '_> {
         };
         if cleaned.changed {
             self.report.links_cleaned = self.report.links_cleaned.saturating_add(1);
+            a.set_attr("data-stoke-cleaned", "true");
         }
         a.set_attr("href", &cleaned.url);
         if let Some(host) = &cleaned.host {
