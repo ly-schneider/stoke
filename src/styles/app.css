@@ -1,0 +1,211 @@
+@import "tailwindcss";
+@import "@fontsource-variable/figtree";
+@import "./tokens.css";
+
+@theme inline {
+  --color-*: initial;
+  --color-window: var(--bg-window);
+  --color-pane: var(--bg-pane);
+  --color-raised: var(--bg-raised);
+  --color-hover: var(--bg-hover);
+  --color-active: var(--bg-active);
+  --color-paper: var(--bg-inverse);
+  --color-scrim: var(--bg-scrim);
+  --color-ink-primary: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-tertiary: var(--ink-tertiary);
+  --color-ink-faint: var(--ink-faint);
+  --color-ink-inverse: var(--ink-inverse);
+  --color-line: var(--line-soft);
+  --color-ember: var(--ember);
+  --color-important: var(--status-important);
+  --color-important-bg: var(--status-important-bg);
+  --color-ok: var(--status-ok);
+  --color-ok-bg: var(--status-ok-bg);
+  --color-danger: var(--status-danger);
+  --color-danger-bg: var(--status-danger-bg);
+  --color-transparent: transparent;
+  --color-current: currentColor;
+
+  --font-sans: var(--font-sans);
+
+  --radius-window: var(--radius-window);
+  --radius-pane: var(--radius-pane);
+  --radius-card: var(--radius-card);
+  --radius-row: var(--radius-row);
+  --radius-control: var(--radius-control);
+  --radius-tile: var(--radius-tile);
+  --radius-pill: var(--radius-pill);
+}
+
+/* Type scale from design/README.md. */
+@theme {
+  --text-*: initial;
+  --text-display-xl: 56px;
+  --text-display-xl--line-height: 58px;
+  --text-display-xl--letter-spacing: -0.03em;
+  --text-display-xl--font-weight: 500;
+  --text-display-l: 40px;
+  --text-display-l--line-height: 44px;
+  --text-display-l--letter-spacing: -0.025em;
+  --text-display-l--font-weight: 500;
+  --text-display-m: 28px;
+  --text-display-m--line-height: 34px;
+  --text-display-m--letter-spacing: -0.02em;
+  --text-display-m--font-weight: 500;
+  --text-title: 20px;
+  --text-title--line-height: 26px;
+  --text-title--letter-spacing: -0.015em;
+  --text-title--font-weight: 500;
+  --text-heading: 15px;
+  --text-heading--line-height: 20px;
+  --text-heading--letter-spacing: -0.005em;
+  --text-heading--font-weight: 600;
+  --text-body-l: 15px;
+  --text-body-l--line-height: 24px;
+  --text-body: 14px;
+  --text-body--line-height: 20px;
+  --text-small: 13px;
+  --text-small--line-height: 18px;
+  --text-caption: 12px;
+  --text-caption--line-height: 16px;
+  --text-caption--font-weight: 500;
+  --text-micro: 11px;
+  --text-micro--line-height: 14px;
+  --text-micro--letter-spacing: 0.02em;
+  --text-micro--font-weight: 600;
+
+  --shadow-modal: 0 24px 64px rgb(0 0 0 / 0.45);
+  --shadow-popover: 0 12px 32px rgb(0 0 0 / 0.4);
+
+  --animate-pop: pop 120ms ease-out;
+  --animate-fade: fade 120ms ease-out;
+  --animate-rise: rise 160ms ease-out;
+}
+
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  html {
+    color-scheme: dark;
+    background: var(--bg-window);
+  }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 20px;
+    color: var(--ink-primary);
+    background: var(--bg-window);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    overflow: hidden;
+    user-select: none;
+    -webkit-user-select: none;
+    cursor: default;
+  }
+  input,
+  textarea,
+  [contenteditable="true"] {
+    user-select: text;
+    -webkit-user-select: text;
+    cursor: text;
+  }
+  button {
+    cursor: default;
+  }
+  ::selection {
+    background: var(--bg-active);
+  }
+  :focus {
+    outline: none;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ink-tertiary);
+    outline-offset: 2px;
+  }
+  input::placeholder,
+  textarea::placeholder {
+    color: var(--ink-tertiary);
+  }
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--bg-hover);
+    border-radius: 999px;
+    border: 3px solid transparent;
+    background-clip: padding-box;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+}
+
+@utility scrollbar-none {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+@utility tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Rich-text body in compose. */
+.compose-body p {
+  margin: 0 0 14px;
+}
+.compose-body p:last-child {
+  margin-bottom: 0;
+}
+.compose-body ul,
+.compose-body ol {
+  margin: 0 0 14px;
+  padding-left: 22px;
+}
+.compose-body ul {
+  list-style: disc;
+}
+.compose-body ol {
+  list-style: decimal;
+}
+.compose-body blockquote {
+  margin: 0 0 14px;
+  padding-left: 14px;
+  border-left: 2px solid var(--bg-active);
+  color: var(--ink-secondary);
+}
+.compose-body a {
+  color: var(--ink-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--ink-tertiary);
+}
+.compose-body b,
+.compose-body strong {
+  font-weight: 600;
+}

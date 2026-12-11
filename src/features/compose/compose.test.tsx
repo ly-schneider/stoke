@@ -1,0 +1,84 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it } from "vitest";
+import { renderApp } from "../../test/render";
+import { parseAddresses } from "./RecipientField";
+import { sanitizeComposeHtml, splitQuote } from "./composeHtml";
+
+async function openCompose() {
+  const user = userEvent.setup();
+  const app = renderApp();
+  await screen.findAllByText("Jonas Brunner");
+  await user.keyboard("n");
+  const dialog = await screen.findByRole("dialog");
+  return { user, dialog, ...app };
+}
+
+describe("compose", () => {
+  it("autosaves the draft after typing", async () => {
+    const { user, dialog, mock } = await openCompose();
+    expect(within(dialog).getByRole("heading", { name: "Neue Nachricht" })).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText("Betreff"), "Offerte Frühling");
+    await waitFor(() => expect([...mock.state.drafts.values()].some((d) => d.subject === "Offerte Frühling")).toBe(true), {
+      timeout: 3000,
+    });
+    expect(await within(dialog).findByText("Entwurf gespeichert")).toBeInTheDocument();
+  });
+
+  it("completes recipients from contacts and sends with ⌘↵", async () => {
+    const { user, dialog, mock } = await openCompose();
+    await user.type(within(dialog).getByLabelText("An"), "jonas");
+    await user.click(await within(dialog).findByRole("option", { name: /Jonas Brunner/ }));
+    expect(within(dialog).getByTitle("jonas@brunner-holzbau.ch")).toBeInTheDocument();
+    await user.type(within(dialog).getByLabelText("Betreff"), "Kurze Frage");
+    await user.keyboard("{Meta>}{Enter}{/Meta}");
+    expect(await screen.findByRole("status", { name: "" })).toHaveTextContent("Gesendet");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    const sent = [...mock.state.messages.values()].find((m) => m.subject === "Kurze Frage");
+    expect(sent?.draft).toBe(false);
+  });
+
+  it("deletes an untouched new draft on close", async () => {
+    const { user, mock } = await openCompose();
+    const before = mock.state.drafts.size;
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    await waitFor(() => expect(mock.state.drafts.size).toBe(before - 1));
+  });
+
+  it("shows the MCP banner on drafts Claude prepared", async () => {
+    const user = userEvent.setup();
+    const { mock } = renderApp();
+    await screen.findAllByText("Jonas Brunner");
+    const id = [...mock.state.drafts.values()].find((d) => d.origin === "mcp")!.id;
+    await user.click(screen.getAllByRole("button", { name: /Entwürfe/ })[0]);
+    const box = await screen.findByRole("listbox", { name: "Unterhaltungen" });
+    await user.click(await within(box).findByText(/Re: Offerte Website-Relaunch/));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/Von Claude über MCP vorbereitet/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("heading", { name: "Antwort" })).toBeInTheDocument();
+    expect(mock.state.drafts.has(id)).toBe(true);
+  });
+});
+
+describe("compose helpers", () => {
+  it("parses pasted address lists", () => {
+    expect(parseAddresses("Nora Aebi <nora@ruderclub-see.ch>, timo@wanderlog.app")).toEqual([
+      { name: "Nora Aebi", email: "nora@ruderclub-see.ch" },
+      { name: null, email: "timo@wanderlog.app" },
+    ]);
+  });
+
+  it("splits the quoted original from the reply", () => {
+    const { body, quote } = splitQuote('<p>Hoi</p><div data-stoke-quote=""><blockquote type="cite">alt</blockquote></div>');
+    expect(body).toBe("<p>Hoi</p>");
+    expect(quote).toContain("blockquote");
+  });
+
+  it("drops anything that could load remote content", () => {
+    const out = sanitizeComposeHtml(
+      '<p style="color:red" onclick="x()">Hi <img src="https://t.example/p.gif"><a href="javascript:alert(1)">a</a><a href="https://ok.example">b</a></p><style>p{}</style>',
+    );
+    expect(out).toBe('<p>Hi <a>a</a><a href="https://ok.example">b</a></p>');
+  });
+});
