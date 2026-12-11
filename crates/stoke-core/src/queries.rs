@@ -58,6 +58,8 @@ pub struct MessageRecord {
     pub list_unsubscribe: Option<String>,
     pub list_unsubscribe_post: Option<String>,
     pub list_id: Option<String>,
+    /// Raw `Authentication-Results` header as received, for callers that verify the sender themselves.
+    pub authentication_results: Option<String>,
 }
 
 impl MessageRecord {
@@ -690,6 +692,7 @@ fn record_from_row(r: &Row<'_>) -> rusqlite::Result<MessageRecord> {
         list_unsubscribe: r.get(31)?,
         list_unsubscribe_post: r.get(32)?,
         list_id: r.get(33)?,
+        authentication_results: auth,
     })
 }
 
