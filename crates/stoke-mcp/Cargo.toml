@@ -1,0 +1,11 @@
+[package]
+name = "stoke-mcp"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "stoke"
+path = "src/main.rs"
+
+[dependencies]

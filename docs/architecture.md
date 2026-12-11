@@ -1,0 +1,66 @@
+# Stoke architecture
+
+## Processes
+
+- **Stoke.app** (`src-tauri`, package `stoke-app`). Owns the sync engine, the network, the Keychain and the UI.
+- **`stoke` CLI** (`crates/stoke-mcp`). `stoke mcp` is a stdio MCP server. It opens the same database, reads directly, and makes changes by writing to the ops queue. It never talks to a mail server.
+
+Both share one SQLite database in WAL mode at `~/Library/Application Support/app.stokemail.desktop/stoke.db`. The app notices changes made by the CLI by polling `PRAGMA data_version`.
+
+## Crates and what they may depend on
+
+| Crate | Does | May depend on |
+|---|---|---|
+| `stoke-core` | Types, schema and migrations, queries, ops queue, activity log, FTS5 search, settings, rules model and matching, threading | nothing in the workspace |
+| `stoke-privacy` | Sanitise mail HTML, detect trackers, block or rewrite remote content, clean links, parse `List-Unsubscribe`, make text previews | nothing in the workspace |
+| `stoke-sync` | Account connections, Keychain, IMAP sync, IDLE, SMTP send, MIME parse and build, draining the ops queue | `stoke-core`, `stoke-privacy` |
+| `stoke-ai` | Heuristic classifier, OpenRouter client (classify, summarise, rewrite) | `stoke-core` |
+| `stoke-import` | Read Spark Desktop's local databases | `stoke-core` |
+| `stoke-mcp` | MCP tools over the store | `stoke-core`, `stoke-privacy` |
+| `stoke-app` | Tauri commands, events, custom protocols, background tasks | all of the above |
+
+`stoke-core` uses synchronous `rusqlite`. Async callers wrap calls in `spawn_blocking`.
+
+## Local-first data flow
+
+1. **Sync in.** `stoke-sync` lists folders, fetches envelopes, flags and structure newest first, then bodies on demand and for recent unread mail. It writes through `stoke-core`. New mail passes through the ingest pipeline: thread assignment, contact upsert, tracker scan, heuristic category, rules, then the optional AI call.
+2. **Read.** The UI calls Tauri commands that query `stoke-core`. Lists are paginated with opaque cursors. Nothing in the read path waits for the network.
+3. **Change.** Every change (archive, move, flag, draft save) is applied to the local database first and appended to the **ops queue**. The sync engine drains the queue against IMAP and marks each op done or failed. A failed op is rolled back locally and reported.
+4. **Notify.** After each write batch the app emits an event; the UI invalidates the affected queries.
+
+## Ops queue
+
+An op has: id, account, kind, payload (JSON), origin (`user`, `mcp`, `rule`), status (`pending`, `running`, `done`, `failed`), attempts, error, timestamps. Kinds: `setFlags`, `move`, `delete`, `appendDraft`, `deleteDraft`, `send`. The `send` kind can only be enqueued by a function that lives in `stoke-app`; `stoke-core` exposes no public way for `stoke-mcp` to enqueue it.
+
+## Activity log and undo
+
+Each change with origin `mcp` or `rule` writes an activity entry: actor, human-readable summary, affected items and the state before the change. Undo replays the inverse as new ops. Sent mail cannot be undone.
+
+## Mail rendering and privacy
+
+- `stoke-privacy::sanitize` returns safe HTML plus a report (trackers blocked, images blocked, links cleaned). It removes scripts, forms, iframes, event handlers and external stylesheets.
+- Remote images are replaced by a placeholder unless the message or the sender is trusted. When trusted, each `src` is rewritten to `stoke-remote://localhost/<token>`; the protocol handler in `stoke-app` fetches it in Rust, refuses blocklisted hosts and 1x1 pixels, and sends no cookies or referrer.
+- Inline `cid:` images and attachments are served by `stoke-att://`.
+- Sender logos are served by `stoke-logo://localhost/<domain>`: fetched once in Rust, cached on disk.
+- The UI shows mail HTML in an iframe with `sandbox` and no `allow-scripts`. Links open in the default browser after cleaning.
+- Unsubscribe uses RFC 8058 one-click POST when the sender supports it, then `mailto:`, then the cleaned link.
+
+## AI
+
+Heuristics run first and are free: `List-Unsubscribe` or `List-Id` means newsletter; `noreply` senders and `Auto-Submitted` mean notification; a known contact you have written to means person. Only mail the heuristics cannot place goes to OpenRouter, and only if the user enabled it. The request carries sender, subject and a trimmed text body, nothing else. The key is in the Keychain.
+
+## MCP
+
+Tools: list accounts, folders and threads; search; read a thread; list and read contacts; create, update and delete drafts; move, archive, trash, mark read or unread, star, set important; read the activity log. There is no send tool. Each tool checks the global toggles in settings and the per-account access level (`none`, `read`, `triage`).
+
+## IPC contract
+
+`src/lib/api/types.ts` is canonical. It defines every type and the `StokeApi` interface.
+
+- Each `StokeApi` method maps to one Tauri command named in snake_case (`threadsList` is `threads_list`). Arguments are passed as an object with the parameter names in camelCase.
+- Rust types that cross the boundary mirror the TypeScript types with `#[serde(rename_all = "camelCase")]`; tagged unions use `#[serde(tag = "kind")]` (or `tag = "type"` for events).
+- Commands return `Result<T, String>` where the string is a short German message fit to show to the user.
+- Events are emitted on the channel `stoke://event` with a `StokeEvent` payload.
+- Times are Unix milliseconds. Ids are integers.
+
+The frontend talks to the backend only through `src/lib/api`. It ships two adapters: `tauri` (real) and `mock` (fixtures, used by `pnpm dev` in a browser and by tests).

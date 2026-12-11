@@ -1,0 +1,490 @@
+// Canonical IPC contract between the React frontend and the Rust backend.
+// Rust mirrors these types with serde (camelCase). Change this file only via the orchestrator.
+
+export type Id = number;
+export type UnixMs = number;
+
+// ---------- Accounts ----------
+
+export type Security = "tls" | "starttls" | "none";
+export type McpAccess = "none" | "read" | "triage";
+
+export interface ServerConfig {
+  host: string;
+  port: number;
+  security: Security;
+  username: string;
+}
+
+export type AccountState =
+  | { kind: "ok" }
+  | { kind: "syncing"; done: number; total: number }
+  | { kind: "needsPassword" }
+  | { kind: "offline" }
+  | { kind: "error"; message: string };
+
+export interface Account {
+  id: Id;
+  name: string;
+  email: string;
+  displayName: string;
+  imap: ServerConfig;
+  smtp: ServerConfig;
+  sortOrder: number;
+  mcpAccess: McpAccess;
+  state: AccountState;
+  unreadCount: number;
+  lastSyncAt: UnixMs | null;
+}
+
+export interface AccountInput {
+  name: string;
+  email: string;
+  displayName: string;
+  imap: ServerConfig;
+  smtp: ServerConfig;
+}
+
+// ---------- Folders ----------
+
+export type FolderRole = "inbox" | "drafts" | "sent" | "archive" | "spam" | "trash" | "custom";
+
+export interface Folder {
+  id: Id;
+  accountId: Id;
+  parentId: Id | null;
+  name: string;
+  path: string;
+  role: FolderRole;
+  unreadCount: number;
+  totalCount: number;
+  sortOrder: number;
+}
+
+// ---------- Threads and messages ----------
+
+export type Category = "person" | "notification" | "newsletter" | "receipt" | "other";
+
+export interface Address {
+  name: string | null;
+  email: string;
+}
+
+export type UnifiedRole = "inbox" | "starred" | "drafts" | "sent" | "archive" | "spam" | "trash";
+
+export type MailboxView =
+  | { kind: "unified"; role: UnifiedRole }
+  | { kind: "folder"; folderId: Id };
+
+export type ThreadFilter = "all" | "important" | "people" | "newsletters" | "unread";
+
+export interface ThreadQuery {
+  view: MailboxView;
+  filter: ThreadFilter;
+  limit: number;
+  cursor: string | null;
+}
+
+export interface ThreadSummary {
+  id: Id;
+  accountId: Id;
+  subject: string;
+  snippet: string;
+  sender: Address;
+  participants: Address[];
+  /** Domain to show a sender logo for, or null to show initials. */
+  logoDomain: string | null;
+  date: UnixMs;
+  messageCount: number;
+  unread: boolean;
+  important: boolean;
+  starred: boolean;
+  hasAttachments: boolean;
+  category: Category;
+  isDraft: boolean;
+  snoozedUntil: UnixMs | null;
+}
+
+export interface ThreadPage {
+  threads: ThreadSummary[];
+  nextCursor: string | null;
+  total: number;
+  unread: number;
+  importantUnread: number;
+}
+
+export interface MessageFlags {
+  seen: boolean;
+  starred: boolean;
+  answered: boolean;
+  draft: boolean;
+}
+
+export interface PrivacyReport {
+  trackersBlocked: number;
+  imagesBlocked: number;
+  linksCleaned: number;
+}
+
+export interface MessageBody {
+  /** Sanitised HTML, safe to place in a sandboxed iframe. Null for plain-text mail. */
+  html: string | null;
+  text: string | null;
+  remoteImagesAllowed: boolean;
+}
+
+export interface Attachment {
+  id: Id;
+  filename: string;
+  mime: string;
+  size: number;
+  inline: boolean;
+}
+
+export interface UnsubscribeInfo {
+  method: "oneClick" | "mailto" | "link";
+  target: string;
+}
+
+export interface MessageDetail {
+  id: Id;
+  threadId: Id;
+  accountId: Id;
+  folderId: Id;
+  from: Address;
+  to: Address[];
+  cc: Address[];
+  bcc: Address[];
+  replyTo: Address | null;
+  subject: string;
+  date: UnixMs;
+  flags: MessageFlags;
+  category: Category;
+  important: boolean;
+  /** One-sentence AI summary, if summaries are enabled and one exists. */
+  summary: string | null;
+  logoDomain: string | null;
+  /** True when DKIM or SPF passed according to the receiving server. */
+  senderVerified: boolean;
+  body: MessageBody;
+  privacy: PrivacyReport;
+  attachments: Attachment[];
+  unsubscribe: UnsubscribeInfo | null;
+}
+
+export type ThreadAction =
+  | { kind: "archive" }
+  | { kind: "trash" }
+  | { kind: "spam" }
+  | { kind: "notSpam" }
+  | { kind: "markRead" }
+  | { kind: "markUnread" }
+  | { kind: "star" }
+  | { kind: "unstar" }
+  | { kind: "setImportant"; value: boolean }
+  | { kind: "move"; folderId: Id }
+  | { kind: "snooze"; until: UnixMs }
+  | { kind: "unsnooze" };
+
+export type RemoteImageScope = "once" | "sender";
+
+export interface UnsubscribeResult {
+  ok: boolean;
+  /** German text for the user: what happened, or what to do next. */
+  message: string;
+}
+
+// ---------- Contacts ----------
+
+export type ContactKind = "person" | "company";
+export type ContactFilter = "all" | "people" | "companies" | "blocked";
+
+export interface Contact {
+  id: Id;
+  name: string;
+  email: string;
+  kind: ContactKind;
+  company: string | null;
+  phone: string | null;
+  logoDomain: string | null;
+  important: boolean;
+  blocked: boolean;
+  spam: boolean;
+  trustImages: boolean;
+  messageCount: number;
+  firstSeen: UnixMs | null;
+  lastSeen: UnixMs | null;
+}
+
+export interface ContactDetail extends Contact {
+  accountIds: Id[];
+  recent: ThreadSummary[];
+  ruleIds: Id[];
+}
+
+export interface ContactPatch {
+  name?: string;
+  company?: string | null;
+  phone?: string | null;
+  important?: boolean;
+  blocked?: boolean;
+  spam?: boolean;
+  trustImages?: boolean;
+}
+
+// ---------- Drafts ----------
+
+export type ComposeMode = "new" | "reply" | "replyAll" | "forward";
+export type DraftOrigin = "user" | "mcp";
+
+export interface DraftAttachment {
+  id: Id;
+  filename: string;
+  mime: string;
+  size: number;
+}
+
+export interface Draft {
+  id: Id;
+  accountId: Id;
+  mode: ComposeMode;
+  /** The message this draft replies to or forwards. */
+  sourceMessageId: Id | null;
+  to: Address[];
+  cc: Address[];
+  bcc: Address[];
+  subject: string;
+  bodyHtml: string;
+  origin: DraftOrigin;
+  attachments: DraftAttachment[];
+  updatedAt: UnixMs;
+  sendAt: UnixMs | null;
+}
+
+export interface DraftInput {
+  id: Id;
+  accountId: Id;
+  to: Address[];
+  cc: Address[];
+  bcc: Address[];
+  subject: string;
+  bodyHtml: string;
+}
+
+// ---------- AI ----------
+
+export type RewriteStyle = "shorter" | "formal" | "friendly" | "proofread" | "translate";
+
+export interface RewriteRequest {
+  text: string;
+  style: RewriteStyle;
+  /** BCP 47 code, only for style "translate". */
+  targetLanguage: string | null;
+}
+
+// ---------- Rules ----------
+
+export type RuleField = "from" | "to" | "subject" | "listId" | "hasAttachment" | "category";
+export type RuleOp = "contains" | "equals" | "endsWith" | "is";
+
+export interface RuleCondition {
+  field: RuleField;
+  op: RuleOp;
+  value: string;
+}
+
+export type RuleAction =
+  | { kind: "move"; folderId: Id }
+  | { kind: "archive" }
+  | { kind: "trash" }
+  | { kind: "spam" }
+  | { kind: "markRead" }
+  | { kind: "star" }
+  | { kind: "setImportant"; value: boolean }
+  | { kind: "setCategory"; category: Category };
+
+export interface Rule {
+  id: Id;
+  name: string;
+  enabled: boolean;
+  accountId: Id | null;
+  match: "all" | "any";
+  conditions: RuleCondition[];
+  actions: RuleAction[];
+}
+
+export interface RuleInput {
+  id: Id | null;
+  name: string;
+  enabled: boolean;
+  accountId: Id | null;
+  match: "all" | "any";
+  conditions: RuleCondition[];
+  actions: RuleAction[];
+}
+
+// ---------- Settings ----------
+
+export interface AiSettings {
+  enabled: boolean;
+  hasApiKey: boolean;
+  model: string;
+  detectImportance: boolean;
+  categorize: boolean;
+  summaries: boolean;
+  writingHelp: boolean;
+  classifiedThisMonth: number;
+  costThisMonthUsd: number;
+}
+
+export interface McpSettings {
+  enabled: boolean;
+  allowRead: boolean;
+  allowDrafts: boolean;
+  allowOrganize: boolean;
+  allowContacts: boolean;
+  allowRules: boolean;
+  /** True when an MCP client used the server in the last minutes. */
+  connected: boolean;
+  /** The shell command to register with Claude, e.g. "stoke mcp". */
+  command: string;
+}
+
+export interface PrivacySettings {
+  blockTrackers: boolean;
+  blockRemoteImages: boolean;
+  cleanLinks: boolean;
+}
+
+export interface GeneralSettings {
+  notifications: boolean;
+  markReadOnOpen: boolean;
+}
+
+export interface Settings {
+  ai: AiSettings;
+  mcp: McpSettings;
+  privacy: PrivacySettings;
+  general: GeneralSettings;
+}
+
+export interface SettingsPatch {
+  ai?: Partial<Pick<AiSettings, "enabled" | "model" | "detectImportance" | "categorize" | "summaries" | "writingHelp">>;
+  mcp?: Partial<Pick<McpSettings, "enabled" | "allowRead" | "allowDrafts" | "allowOrganize" | "allowContacts" | "allowRules">>;
+  privacy?: Partial<PrivacySettings>;
+  general?: Partial<GeneralSettings>;
+}
+
+// ---------- Activity ----------
+
+export type Actor = "mcp" | "rule" | "user";
+
+export interface ActivityEntry {
+  id: Id;
+  actor: Actor;
+  summary: string;
+  accountId: Id | null;
+  at: UnixMs;
+  undoable: boolean;
+  undone: boolean;
+}
+
+// ---------- Spark import ----------
+
+export interface SparkAccount {
+  index: number;
+  name: string;
+  email: string;
+  displayName: string;
+  imap: ServerConfig;
+  smtp: ServerConfig;
+  alreadyAdded: boolean;
+}
+
+export interface SparkImportPreview {
+  found: boolean;
+  accounts: SparkAccount[];
+  folderCount: number;
+  contactCount: number;
+  blockedCount: number;
+}
+
+export interface SparkImportSelection {
+  index: number;
+  password: string;
+}
+
+export interface SparkImportResult {
+  index: number;
+  ok: boolean;
+  accountId: Id | null;
+  error: string | null;
+}
+
+// ---------- Events ----------
+
+export type StokeEvent =
+  | { type: "mailChanged"; accountIds: Id[] }
+  | { type: "accountsChanged" }
+  | { type: "syncState"; accountId: Id; state: AccountState }
+  | { type: "activity"; entry: ActivityEntry }
+  | { type: "settingsChanged" };
+
+// ---------- API ----------
+
+/** Each method is one Tauri command with the snake_case name (threadsList -> threads_list). */
+export interface StokeApi {
+  accountsList(): Promise<Account[]>;
+  accountTest(input: AccountInput, password: string): Promise<void>;
+  accountAdd(input: AccountInput, password: string): Promise<Account>;
+  accountUpdate(id: Id, input: AccountInput, password: string | null): Promise<Account>;
+  accountRemove(id: Id): Promise<void>;
+  accountSetMcpAccess(id: Id, access: McpAccess): Promise<void>;
+  syncNow(accountId: Id | null): Promise<void>;
+
+  foldersList(): Promise<Folder[]>;
+
+  threadsList(query: ThreadQuery): Promise<ThreadPage>;
+  threadGet(threadId: Id): Promise<MessageDetail[]>;
+  threadsAction(threadIds: Id[], action: ThreadAction): Promise<void>;
+  messageAllowRemoteImages(messageId: Id, scope: RemoteImageScope): Promise<MessageDetail>;
+  messageUnsubscribe(messageId: Id): Promise<UnsubscribeResult>;
+  attachmentOpen(attachmentId: Id): Promise<void>;
+  attachmentSave(attachmentId: Id): Promise<void>;
+  search(query: string, limit: number): Promise<ThreadSummary[]>;
+
+  contactsList(filter: ContactFilter, query: string | null): Promise<Contact[]>;
+  contactGet(id: Id): Promise<ContactDetail>;
+  contactUpdate(id: Id, patch: ContactPatch): Promise<Contact>;
+
+  /** Creates a draft, prefilled for reply and forward. accountId null picks the default account. */
+  draftCreate(mode: ComposeMode, accountId: Id | null, sourceMessageId: Id | null): Promise<Draft>;
+  draftGet(id: Id): Promise<Draft>;
+  draftSave(input: DraftInput): Promise<Draft>;
+  draftDelete(id: Id): Promise<void>;
+  /** Opens the native file picker and attaches the chosen files. */
+  draftAttach(id: Id): Promise<Draft>;
+  draftDetach(id: Id, attachmentId: Id): Promise<Draft>;
+  /** The only way mail leaves Stoke. sendAt null sends now. */
+  draftSend(id: Id, sendAt: UnixMs | null): Promise<void>;
+
+  aiRewrite(request: RewriteRequest): Promise<string>;
+
+  rulesList(): Promise<Rule[]>;
+  ruleSave(input: RuleInput): Promise<Rule>;
+  ruleDelete(id: Id): Promise<void>;
+
+  settingsGet(): Promise<Settings>;
+  settingsUpdate(patch: SettingsPatch): Promise<Settings>;
+  /** Stores the key in the Keychain. Null removes it. */
+  settingsSetOpenRouterKey(key: string | null): Promise<Settings>;
+
+  activityList(limit: number): Promise<ActivityEntry[]>;
+  activityUndo(id: Id): Promise<void>;
+
+  sparkImportPreview(): Promise<SparkImportPreview>;
+  sparkImportRun(selections: SparkImportSelection[]): Promise<SparkImportResult[]>;
+
+  /** Subscribes to backend events. Resolves to an unsubscribe function. */
+  onEvent(handler: (event: StokeEvent) => void): Promise<() => void>;
+}

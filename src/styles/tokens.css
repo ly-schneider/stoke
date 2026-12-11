@@ -1,0 +1,36 @@
+:root {
+  --bg-window: #121211;
+  --bg-pane: #1a1a19;
+  --bg-raised: #242423;
+  --bg-hover: #2e2e2c;
+  --bg-active: #3a3a38;
+  --bg-inverse: #f3f2ee;
+  --bg-scrim: #0a0a09;
+
+  --ink-primary: #f3f2ee;
+  --ink-secondary: #aba9a3;
+  --ink-tertiary: #8a8882;
+  --ink-faint: #5e5d59;
+  --ink-inverse: #161615;
+
+  --line-soft: #2c2c2a;
+
+  --ember: #f2b04c;
+
+  --status-important: #f2b04c;
+  --status-important-bg: #3a2f1b;
+  --status-ok: #86cfa3;
+  --status-ok-bg: #1d3327;
+  --status-danger: #f08c80;
+  --status-danger-bg: #3c2320;
+
+  --radius-window: 14px;
+  --radius-pane: 18px;
+  --radius-card: 16px;
+  --radius-row: 12px;
+  --radius-control: 10px;
+  --radius-tile: 10px;
+  --radius-pill: 999px;
+
+  --font-sans: "Figtree Variable", "Figtree", system-ui, sans-serif;
+}
