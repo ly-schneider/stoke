@@ -30,11 +30,17 @@ Both share one SQLite database in WAL mode at `~/Library/Application Support/app
 
 ## Ops queue
 
-An op has: id, account, kind, payload (JSON), origin (`user`, `mcp`, `rule`), status (`pending`, `running`, `done`, `failed`), attempts, error, timestamps. Kinds: `setFlags`, `move`, `delete`, `appendDraft`, `deleteDraft`, `send`. The `send` kind can only be enqueued by a function that lives in `stoke-app`; `stoke-core` exposes no public way for `stoke-mcp` to enqueue it.
+An op has: id, account, kind, payload (JSON), origin (`user`, `mcp`, `rule`), status (`pending`, `running`, `done`, `failed`), attempts, error, timestamps. Kinds: `setFlags`, `move`, `delete`, `appendDraft`, `deleteDraft`, `send`.
+
+The `send` kind can only be enqueued through `ops_enqueue_send`, which exists only when `stoke-core` is built with the cargo feature `send`. Only `stoke-app` enables it. Cargo unifies features across a workspace build, so the feature alone is not a guarantee: the `stoke` CLI is always built on its own (`cargo build -p stoke-mcp`), and a check asserts that `cargo tree -p stoke-mcp -e features -i stoke-core` does not list `send`.
+
+When an op fails for good, the store rolls the local change back and the app emits an `opFailed` event so the UI can tell the user.
 
 ## Activity log and undo
 
 Each change with origin `mcp` or `rule` writes an activity entry: actor, human-readable summary, affected items and the state before the change. Undo replays the inverse as new ops. Sent mail cannot be undone.
+
+The user's own thread actions are recorded the same way so the UI can offer undo: `threadsAction` returns an `undoId` for `activityUndo`. Those entries are kept out of `activityList`, which shows only what MCP and rules did.
 
 ## Mail rendering and privacy
 
@@ -44,6 +50,8 @@ Each change with origin `mcp` or `rule` writes an activity entry: actor, human-r
 - Sender logos are served by `stoke-logo://localhost/<domain>`: fetched once in Rust, cached on disk.
 - The UI shows mail HTML in an iframe with `sandbox` and no `allow-scripts`. Links open in the default browser after cleaning.
 - Unsubscribe uses RFC 8058 one-click POST when the sender supports it, then `mailto:`, then the cleaned link.
+- Draft bodies are untrusted too: MCP and other mail apps can write them. The app sanitises `Draft.bodyHtml` before the compose view loads it.
+- A message whose body is not downloaded yet is returned at once with `body.pending` set; the read path never waits for the network.
 
 ## AI
 
@@ -51,7 +59,7 @@ Heuristics run first and are free: `List-Unsubscribe` or `List-Id` means newslet
 
 ## MCP
 
-Tools: list accounts, folders and threads; search; read a thread; list and read contacts; create, update and delete drafts; move, archive, trash, mark read or unread, star, set important; read the activity log. There is no send tool. Each tool checks the global toggles in settings and the per-account access level (`none`, `read`, `triage`).
+Tools: list accounts, folders and threads; search; read a thread; list and read contacts; create, update and delete drafts; move, archive, trash, mark read or unread, star, set important; read the activity log. There is no send tool, and MCP cannot attach files to a draft (that could leak local files). Each tool checks the global toggles in settings and the per-account access level (`none`, `read`, `triage`).
 
 ## IPC contract
 

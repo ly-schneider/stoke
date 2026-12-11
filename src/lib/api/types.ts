@@ -70,7 +70,15 @@ export interface Address {
   email: string;
 }
 
-export type UnifiedRole = "inbox" | "starred" | "drafts" | "sent" | "archive" | "spam" | "trash";
+export type UnifiedRole =
+  | "inbox"
+  | "starred"
+  | "snoozed"
+  | "drafts"
+  | "sent"
+  | "archive"
+  | "spam"
+  | "trash";
 
 export type MailboxView =
   | { kind: "unified"; role: UnifiedRole }
@@ -86,7 +94,10 @@ export interface ThreadQuery {
 }
 
 export interface ThreadSummary {
+  /** Thread id. For a draft row this equals draftId, so never pass it to threadGet when isDraft is true. */
   id: Id;
+  /** Set when the row is a draft: open it with draftGet(draftId). */
+  draftId: Id | null;
   accountId: Id;
   subject: string;
   snippet: string;
@@ -105,6 +116,7 @@ export interface ThreadSummary {
   snoozedUntil: UnixMs | null;
 }
 
+/** Counts here are threads in the view with the filter applied. Account and Folder unreadCount count messages. */
 export interface ThreadPage {
   threads: ThreadSummary[];
   nextCursor: string | null;
@@ -131,6 +143,8 @@ export interface MessageBody {
   html: string | null;
   text: string | null;
   remoteImagesAllowed: boolean;
+  /** True while the body has not been downloaded yet. A mailChanged event follows when it arrives. */
+  pending: boolean;
 }
 
 export interface Attachment {
@@ -172,6 +186,10 @@ export interface MessageDetail {
   unsubscribe: UnsubscribeInfo | null;
 }
 
+/**
+ * markUnread marks the latest incoming message; star marks the latest message.
+ * trash also moves the sent copies of the thread. move to a folder of another account is an error.
+ */
 export type ThreadAction =
   | { kind: "archive" }
   | { kind: "trash" }
@@ -185,6 +203,11 @@ export type ThreadAction =
   | { kind: "move"; folderId: Id }
   | { kind: "snooze"; until: UnixMs }
   | { kind: "unsnooze" };
+
+export interface ActionResult {
+  /** Pass to activityUndo to revert the action. Null when it cannot be undone. */
+  undoId: Id | null;
+}
 
 export type RemoteImageScope = "once" | "sender";
 
@@ -254,6 +277,7 @@ export interface Draft {
   cc: Address[];
   bcc: Address[];
   subject: string;
+  /** Sanitised by the backend before it is returned: drafts can come from MCP or another mail app. */
   bodyHtml: string;
   origin: DraftOrigin;
   attachments: DraftAttachment[];
@@ -428,6 +452,8 @@ export type StokeEvent =
   | { type: "accountsChanged" }
   | { type: "syncState"; accountId: Id; state: AccountState }
   | { type: "activity"; entry: ActivityEntry }
+  /** A queued change failed on the server and was rolled back locally. message is German, for a toast. */
+  | { type: "opFailed"; accountId: Id; message: string }
   | { type: "settingsChanged" };
 
 // ---------- API ----------
@@ -446,7 +472,7 @@ export interface StokeApi {
 
   threadsList(query: ThreadQuery): Promise<ThreadPage>;
   threadGet(threadId: Id): Promise<MessageDetail[]>;
-  threadsAction(threadIds: Id[], action: ThreadAction): Promise<void>;
+  threadsAction(threadIds: Id[], action: ThreadAction): Promise<ActionResult>;
   messageAllowRemoteImages(messageId: Id, scope: RemoteImageScope): Promise<MessageDetail>;
   messageUnsubscribe(messageId: Id): Promise<UnsubscribeResult>;
   attachmentOpen(attachmentId: Id): Promise<void>;
@@ -479,7 +505,9 @@ export interface StokeApi {
   /** Stores the key in the Keychain. Null removes it. */
   settingsSetOpenRouterKey(key: string | null): Promise<Settings>;
 
+  /** Lists changes made by MCP and by rules. The user's own actions are not listed. */
   activityList(limit: number): Promise<ActivityEntry[]>;
+  /** Reverts an activity entry or the undoId returned by threadsAction. */
   activityUndo(id: Id): Promise<void>;
 
   sparkImportPreview(): Promise<SparkImportPreview>;
