@@ -9,7 +9,8 @@ use crate::queries;
 use crate::rules;
 use crate::store::Store;
 use crate::types::{
-    Address, Contact, ContactDetail, ContactFilter, ContactKind, ContactPatch, Id, Origin,
+    Address, Contact, ContactDetail, ContactFilter, ContactInput, ContactKind, ContactPatch, Id,
+    Origin,
 };
 use crate::util::{guess_contact_kind, logo_domain, normalize_email};
 
@@ -184,6 +185,62 @@ impl Store {
 
     pub fn contact_by_email(&self, email: &str) -> Result<Option<Contact>> {
         self.read(|c| contact_by_email(c, email))
+    }
+
+    /// Creates a contact by hand. Fails if the address is already known. With origin `mcp` or
+    /// `rule` the creation is logged and undoable.
+    pub fn contact_create(&self, input: &ContactInput, origin: Origin) -> Result<Contact> {
+        let email = normalize_email(&input.email);
+        let valid = email
+            .split_once('@')
+            .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
+            && !email.contains(char::is_whitespace);
+        if !valid {
+            return Err(Error::invalid("Bitte eine gültige E-Mail-Adresse angeben."));
+        }
+        let name = input.name.trim();
+        let clean = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        self.write(|tx| {
+            if contact_by_email(tx, &email)?.is_some() {
+                return Err(Error::invalid("Diesen Kontakt gibt es schon."));
+            }
+            let kind = guess_contact_kind(&Address::new(Some(name), &email), false);
+            tx.execute(
+                "INSERT INTO contacts (email, name, name_locked, kind, company, phone, logo_domain)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    email,
+                    name,
+                    !name.is_empty(),
+                    kind,
+                    clean(&input.company),
+                    clean(&input.phone),
+                    logo_domain(&email)
+                ],
+            )?;
+            let id = tx.last_insert_rowid();
+            if origin.is_logged() {
+                let label = if name.is_empty() {
+                    email.as_str()
+                } else {
+                    name
+                };
+                activity::record(
+                    tx,
+                    origin,
+                    &format!("Kontakt «{label}» erstellt"),
+                    None,
+                    self.now(),
+                    &Change::ContactCreated { contact_id: id },
+                )?;
+            }
+            contact_get(tx, id)
+        })
     }
 
     /// Applies a patch. With origin `mcp` or `rule` the change is logged and undoable.
@@ -382,5 +439,60 @@ mod tests {
             .unwrap();
         let after = store.contact_by_email("anna@example.org").unwrap().unwrap();
         assert_eq!(after.name, restored.name);
+    }
+
+    #[test]
+    fn create_by_hand_and_undo() {
+        let (store, acc) = store_with_account();
+        let input = ContactInput {
+            name: " Beat Beispiel ".into(),
+            email: "Beat@Example.net".into(),
+            company: Some("Beispiel AG".into()),
+            phone: Some("  ".into()),
+        };
+        let c = store.contact_create(&input, Actor::User).unwrap();
+        assert_eq!(c.email, "beat@example.net");
+        assert_eq!(c.name, "Beat Beispiel");
+        assert_eq!(c.company.as_deref(), Some("Beispiel AG"));
+        assert_eq!(c.phone, None);
+        assert_eq!(c.message_count, 0);
+        assert_eq!(c.logo_domain.as_deref(), Some("example.net"));
+        assert!(
+            store.activity_list(10).unwrap().is_empty(),
+            "user creation is not logged"
+        );
+        let dup = store.contact_create(&input, Actor::User).unwrap_err();
+        assert_eq!(dup.to_string(), "Diesen Kontakt gibt es schon.");
+        let bad = ContactInput {
+            email: "kein at".into(),
+            ..input.clone()
+        };
+        assert!(store.contact_create(&bad, Actor::User).is_err());
+
+        // The hand-set name survives later mail from the address.
+        store
+            .messages_upsert(acc.inbox, &[msg(1, "Hallo", "beat@example.net", 1_000)])
+            .unwrap();
+        let after = store.contact_by_email("beat@example.net").unwrap().unwrap();
+        assert_eq!(after.name, "Beat Beispiel");
+        assert_eq!(after.message_count, 1);
+
+        let mcp = ContactInput {
+            name: String::new(),
+            email: "carla@example.com".into(),
+            company: None,
+            phone: None,
+        };
+        let created = store.contact_create(&mcp, Actor::Mcp).unwrap();
+        let entry = store.activity_list(1).unwrap().remove(0);
+        assert_eq!(entry.summary, "Kontakt «carla@example.com» erstellt");
+        store.activity_undo(entry.id, Actor::User).unwrap();
+        assert!(
+            store
+                .contact_by_email("carla@example.com")
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.contact_get(created.id).is_err());
     }
 }

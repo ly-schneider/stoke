@@ -60,6 +60,9 @@ pub struct MessageRecord {
     pub list_id: Option<String>,
     /// Raw `Authentication-Results` header as received, for callers that verify the sender themselves.
     pub authentication_results: Option<String>,
+    /// The local draft this server copy belongs to, when the message is an editable draft.
+    #[serde(default)]
+    pub draft_id: Option<Id>,
 }
 
 impl MessageRecord {
@@ -97,6 +100,7 @@ impl MessageRecord {
             summary: self.summary,
             logo_domain: self.logo_domain,
             sender_verified: self.sender_verified,
+            draft_id: self.draft_id,
             body,
             privacy,
             attachments: self.attachments.into_iter().map(|a| a.attachment).collect(),
@@ -637,7 +641,8 @@ const RECORD_SELECT: &str = "SELECT m.id, m.thread_id, m.account_id, m.folder_id
      m.bcc_json, m.reply_to_json, m.subject, m.date, m.seen, m.starred, m.answered, m.draft, \
      m.category, m.important, m.summary, m.snippet, m.auth_results, b.message_id IS NOT NULL, \
      b.html, b.text, m.remote_images, coalesce(c.trust_images, 0), m.list_unsubscribe, \
-     m.list_unsubscribe_post, m.list_id \
+     m.list_unsubscribe_post, m.list_id, \
+     (SELECT d.id FROM drafts d WHERE d.server_message_id = m.id ORDER BY d.id LIMIT 1) \
      FROM messages m JOIN folders f ON f.id = m.folder_id \
      LEFT JOIN message_bodies b ON b.message_id = m.id \
      LEFT JOIN contacts c ON c.email = m.from_email";
@@ -693,6 +698,7 @@ fn record_from_row(r: &Row<'_>) -> rusqlite::Result<MessageRecord> {
         list_unsubscribe_post: r.get(32)?,
         list_id: r.get(33)?,
         authentication_results: auth,
+        draft_id: r.get(34)?,
     })
 }
 

@@ -37,6 +37,9 @@ pub(crate) enum Change {
         contact_id: Id,
         before: ContactPatch,
     },
+    ContactCreated {
+        contact_id: Id,
+    },
     RuleSaved {
         rule_id: Id,
         before: Option<Rule>,
@@ -197,6 +200,9 @@ impl Store {
                     {
                         contacts::apply_patch(tx, *contact_id, before)?;
                     }
+                }
+                Change::ContactCreated { contact_id } => {
+                    tx.execute("DELETE FROM contacts WHERE id = ?1", [contact_id])?;
                 }
                 Change::RuleSaved { rule_id, before } => match before {
                     Some(rule) => rules::restore(tx, rule, now)?,

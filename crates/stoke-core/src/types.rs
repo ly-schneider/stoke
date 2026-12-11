@@ -344,6 +344,9 @@ pub struct MessageDetail {
     pub summary: Option<String>,
     pub logo_domain: Option<String>,
     pub sender_verified: bool,
+    /// Set when the message is an editable draft: open it with `draft_get`.
+    #[serde(default)]
+    pub draft_id: Option<Id>,
     pub body: MessageBody,
     pub privacy: PrivacyReport,
     pub attachments: Vec<Attachment>,
@@ -441,6 +444,15 @@ pub struct ContactDetail {
     pub account_ids: Vec<Id>,
     pub recent: Vec<ThreadSummary>,
     pub rule_ids: Vec<Id>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactInput {
+    pub name: String,
+    pub email: String,
+    pub company: Option<String>,
+    pub phone: Option<String>,
 }
 
 /// `company` and `phone` distinguish "absent" (`None`, leave unchanged) from `null`
@@ -654,11 +666,29 @@ pub struct RuleInput {
 
 // ---------- Settings ----------
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiModel {
+    /// OpenRouter model id.
+    pub id: String,
+    pub name: String,
+    /// Only true when verified for this model and provider.
+    pub eu_hosted: bool,
+    pub zero_retention: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiSettings {
+    /// Derived: a key is stored and at least one feature is on. See `Settings::with_runtime`.
     pub enabled: bool,
     pub has_api_key: bool,
+    /// Last four characters of the stored key. Filled by the app at runtime.
+    #[serde(default)]
+    pub api_key_hint: Option<String>,
+    /// Result of the last key check; `None` until checked. Stored.
+    #[serde(default)]
+    pub api_key_valid: Option<bool>,
     pub model: String,
     pub detect_importance: bool,
     pub categorize: bool,
@@ -671,6 +701,7 @@ pub struct AiSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpSettings {
+    /// Derived: at least one permission is on.
     pub enabled: bool,
     pub allow_read: bool,
     pub allow_drafts: bool,
@@ -679,6 +710,23 @@ pub struct McpSettings {
     pub allow_rules: bool,
     pub connected: bool,
     pub command: String,
+}
+
+impl AiSettings {
+    /// At least one AI feature is switched on (the other half of `enabled` is the key).
+    pub fn any_feature_on(&self) -> bool {
+        self.detect_importance || self.categorize || self.summaries || self.writing_help
+    }
+}
+
+impl McpSettings {
+    pub fn any_permission_on(&self) -> bool {
+        self.allow_read
+            || self.allow_drafts
+            || self.allow_organize
+            || self.allow_contacts
+            || self.allow_rules
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -709,8 +757,6 @@ pub struct Settings {
 #[serde(rename_all = "camelCase")]
 pub struct AiSettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detect_importance: Option<bool>,
@@ -725,8 +771,6 @@ pub struct AiSettingsPatch {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpSettingsPatch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_read: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1045,8 +1089,8 @@ mod tests {
         assert_eq!(p.phone, Some(Some("+41 00 000 00 00".into())));
         assert_eq!(p.spam, Some(true));
         let p: SettingsPatch =
-            serde_json::from_value(json!({"ai": {"enabled": true}, "general": {}})).unwrap();
-        assert_eq!(p.ai.unwrap().enabled, Some(true));
+            serde_json::from_value(json!({"ai": {"model": "x"}, "general": {}})).unwrap();
+        assert_eq!(p.ai.unwrap().model.as_deref(), Some("x"));
     }
 
     fn keys(v: &serde_json::Value) -> Vec<&str> {
@@ -1147,6 +1191,7 @@ mod tests {
             summary: None,
             logo_domain: None,
             sender_verified: false,
+            draft_id: Some(7),
             body,
             privacy: PrivacyReport::default(),
             attachments: vec![],
@@ -1173,12 +1218,14 @@ mod tests {
                 "summary",
                 "logoDomain",
                 "senderVerified",
+                "draftId",
                 "body",
                 "privacy",
                 "attachments",
                 "unsubscribe",
             ])
         );
+        assert_eq!(v["draftId"], json!(7));
         assert_eq!(
             keys(&v["body"]),
             sorted(vec!["html", "text", "remoteImagesAllowed", "pending"])
@@ -1237,6 +1284,111 @@ mod tests {
             MailboxView::Unified {
                 role: UnifiedRole::Snoozed
             }
+        );
+    }
+
+    #[test]
+    fn contact_input_and_ai_model_match_typescript() {
+        let input: ContactInput = serde_json::from_value(json!({
+            "name": "Anna", "email": "anna@example.org", "company": null, "phone": "+41 00"
+        }))
+        .unwrap();
+        assert_eq!(input.company, None);
+        assert_eq!(
+            serde_json::to_value(&input).unwrap(),
+            json!({"name": "Anna", "email": "anna@example.org", "company": null, "phone": "+41 00"})
+        );
+        let model = AiModel {
+            id: "vendor/model".into(),
+            name: "Modell".into(),
+            eu_hosted: true,
+            zero_retention: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&model).unwrap(),
+            json!({"id": "vendor/model", "name": "Modell", "euHosted": true, "zeroRetention": false})
+        );
+    }
+
+    #[test]
+    fn settings_match_typescript() {
+        let s = crate::default_settings();
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(keys(&v), sorted(vec!["ai", "mcp", "privacy", "general"]));
+        assert_eq!(
+            keys(&v["ai"]),
+            sorted(vec![
+                "enabled",
+                "hasApiKey",
+                "apiKeyHint",
+                "apiKeyValid",
+                "model",
+                "detectImportance",
+                "categorize",
+                "summaries",
+                "writingHelp",
+                "classifiedThisMonth",
+                "costThisMonthUsd",
+            ])
+        );
+        assert_eq!(v["ai"]["apiKeyHint"], json!(null));
+        assert_eq!(v["ai"]["apiKeyValid"], json!(null));
+        assert_eq!(
+            keys(&v["mcp"]),
+            sorted(vec![
+                "enabled",
+                "allowRead",
+                "allowDrafts",
+                "allowOrganize",
+                "allowContacts",
+                "allowRules",
+                "connected",
+                "command",
+            ])
+        );
+        let back: Settings = serde_json::from_value(v).unwrap();
+        assert_eq!(back, s);
+
+        // SettingsPatch: `enabled` is not part of either section any more.
+        let patch = SettingsPatch {
+            ai: Some(AiSettingsPatch {
+                model: Some("m".into()),
+                detect_importance: Some(true),
+                categorize: Some(true),
+                summaries: Some(true),
+                writing_help: Some(true),
+            }),
+            mcp: Some(McpSettingsPatch {
+                allow_read: Some(true),
+                allow_drafts: Some(true),
+                allow_organize: Some(true),
+                allow_contacts: Some(true),
+                allow_rules: Some(true),
+            }),
+            privacy: None,
+            general: None,
+        };
+        let v = serde_json::to_value(&patch).unwrap();
+        assert_eq!(keys(&v), sorted(vec!["ai", "mcp"]));
+        assert_eq!(
+            keys(&v["ai"]),
+            sorted(vec![
+                "model",
+                "detectImportance",
+                "categorize",
+                "summaries",
+                "writingHelp"
+            ])
+        );
+        assert_eq!(
+            keys(&v["mcp"]),
+            sorted(vec![
+                "allowRead",
+                "allowDrafts",
+                "allowOrganize",
+                "allowContacts",
+                "allowRules"
+            ])
         );
     }
 }

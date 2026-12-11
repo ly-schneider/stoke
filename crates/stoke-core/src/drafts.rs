@@ -1087,6 +1087,29 @@ mod tests {
         assert_eq!(d.subject, "Notiz vom Handy");
         assert_eq!(d.body_html, "Milch kaufen");
         assert_eq!(view.threads[0].snippet, "Milch kaufen");
+
+        // The reader learns that the message is an editable draft.
+        let copy = store.message_id_for_uid(acc.drafts, 5).unwrap().unwrap();
+        let rec = store.message_get(copy).unwrap();
+        assert_eq!(rec.draft_id, Some(d.id));
+        let in_thread = store.thread_get(rec.thread_id).unwrap();
+        assert_eq!(in_thread[0].draft_id, Some(d.id));
+        let detail = rec.into_detail(
+            MessageBody {
+                html: None,
+                text: None,
+                remote_images_allowed: false,
+                pending: false,
+            },
+            PrivacyReport::default(),
+            None,
+        );
+        assert_eq!(detail.draft_id, Some(d.id));
+        let r = store
+            .messages_upsert(acc.inbox, &[msg(1, "Normal", "a@example.org", 1)])
+            .unwrap();
+        assert_eq!(store.message_get(r.inserted[0].id).unwrap().draft_id, None);
+
         // Deleted on the phone: the mirror goes too.
         store.messages_remove_uids(acc.drafts, &[5]).unwrap();
         assert_eq!(drafts_view(&store).total, 0);

@@ -1,5 +1,7 @@
-//! Settings, stored as JSON values under dotted keys (`ai.enabled`). Runtime fields
-//! (`ai.hasApiKey`, `mcp.connected`, `mcp.command`) are not stored; the app fills them in.
+//! Settings, stored as JSON values under dotted keys (`ai.model`). Runtime fields
+//! (`ai.hasApiKey`, `ai.apiKeyHint`, `mcp.connected`, `mcp.command`) are not stored; the app
+//! fills them in with [`Settings::with_runtime`], which also derives `ai.enabled`.
+//! `mcp.enabled` is derived from the permissions.
 
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value};
@@ -9,6 +11,33 @@ use crate::store::Store;
 use crate::types::{
     AiSettings, GeneralSettings, McpSettings, PrivacySettings, Settings, SettingsPatch,
 };
+
+/// What only the app knows: Keychain state and MCP liveness.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SettingsRuntime {
+    pub has_api_key: bool,
+    /// Last four characters of the stored key.
+    pub api_key_hint: Option<String>,
+    pub mcp_connected: bool,
+    /// `None` keeps [`DEFAULT_MCP_COMMAND`].
+    pub mcp_command: Option<String>,
+}
+
+impl Settings {
+    /// Fills the runtime fields and derives `ai.enabled` (key stored and a feature on) and
+    /// `mcp.enabled` (a permission on).
+    pub fn with_runtime(mut self, rt: &SettingsRuntime) -> Settings {
+        self.ai.has_api_key = rt.has_api_key;
+        self.ai.api_key_hint = rt.api_key_hint.clone();
+        self.ai.enabled = rt.has_api_key && self.ai.any_feature_on();
+        self.mcp.connected = rt.mcp_connected;
+        if let Some(cmd) = &rt.mcp_command {
+            self.mcp.command = cmd.clone();
+        }
+        self.mcp.enabled = self.mcp.any_permission_on();
+        self
+    }
+}
 use crate::util::month_key;
 
 /// OpenRouter model id used until the user picks another. WP-07 should confirm it.
@@ -20,6 +49,8 @@ pub fn default_settings() -> Settings {
         ai: AiSettings {
             enabled: false,
             has_api_key: false,
+            api_key_hint: None,
+            api_key_valid: None,
             model: DEFAULT_AI_MODEL.into(),
             detect_importance: true,
             categorize: true,
@@ -28,10 +59,11 @@ pub fn default_settings() -> Settings {
             classified_this_month: 0,
             cost_this_month_usd: 0.0,
         },
+        // MCP is off until the user grants a permission (`enabled` is derived from them).
         mcp: McpSettings {
             enabled: false,
-            allow_read: true,
-            allow_drafts: true,
+            allow_read: false,
+            allow_drafts: false,
             allow_organize: false,
             allow_contacts: false,
             allow_rules: false,
@@ -50,10 +82,17 @@ pub fn default_settings() -> Settings {
     }
 }
 
-const RUNTIME_KEYS: &[&str] = &[
+const API_KEY_VALID: &str = "ai.apiKeyValid";
+
+/// Keys that are derived, runtime-only or read separately; stored values are ignored.
+const NOT_OVERLAID: &[&str] = &[
+    "ai.enabled",
     "ai.hasApiKey",
+    "ai.apiKeyHint",
+    API_KEY_VALID,
     "ai.classifiedThisMonth",
     "ai.costThisMonthUsd",
+    "mcp.enabled",
     "mcp.connected",
     "mcp.command",
 ];
@@ -62,9 +101,14 @@ fn load(conn: &Connection, now: i64) -> Result<Settings> {
     let mut root = serde_json::to_value(default_settings())?;
     let mut stmt = conn.prepare_cached("SELECT key, value FROM settings")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut settings_valid = None;
     for row in rows {
         let (key, raw) = row?;
-        if RUNTIME_KEYS.contains(&key.as_str()) {
+        if key == API_KEY_VALID {
+            settings_valid = serde_json::from_str::<Option<bool>>(&raw).ok().flatten();
+            continue;
+        }
+        if NOT_OVERLAID.contains(&key.as_str()) {
             continue;
         }
         let Some((section, field)) = key.split_once('.') else {
@@ -92,7 +136,8 @@ fn load(conn: &Connection, now: i64) -> Result<Settings> {
         })?;
     settings.ai.classified_this_month = classified;
     settings.ai.cost_this_month_usd = cost;
-    Ok(settings)
+    settings.ai.api_key_valid = settings_valid;
+    Ok(settings.with_runtime(&SettingsRuntime::default()))
 }
 
 fn flatten(patch: &SettingsPatch) -> Result<Vec<(String, Value)>> {
@@ -112,8 +157,9 @@ fn flatten(patch: &SettingsPatch) -> Result<Vec<(String, Value)>> {
 }
 
 impl Store {
-    /// Stored settings over the defaults, with this month's AI usage. `hasApiKey` and
-    /// `connected` are always false here and `command` is the default; the app overrides them.
+    /// Stored settings over the defaults, with this month's AI usage and `mcp.enabled` derived.
+    /// Runtime fields are empty and `ai.enabled` is false here; the app finishes them with
+    /// [`Settings::with_runtime`].
     pub fn settings_get(&self) -> Result<Settings> {
         let now = self.now();
         self.read(|c| load(c, now))
@@ -142,6 +188,20 @@ impl Store {
         })
     }
 
+    /// Stores the result of the last OpenRouter key check; `None` when the key changed or was
+    /// removed and has not been checked yet.
+    pub fn settings_set_api_key_valid(&self, valid: Option<bool>) -> Result<Settings> {
+        let now = self.now();
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![API_KEY_VALID, serde_json::to_string(&valid)?],
+            )?;
+            load(tx, now)
+        })
+    }
+
     /// Adds to this month's AI usage counters (UTC months).
     pub fn ai_usage_add(&self, classified: i64, cost_usd: f64) -> Result<()> {
         let month = month_key(self.now());
@@ -166,14 +226,19 @@ mod tests {
     fn defaults_patch_and_usage() {
         let store = Store::open_in_memory().unwrap();
         assert_eq!(store.settings_get().unwrap(), default_settings());
+        let defaults = store.settings_get().unwrap();
+        assert!(!defaults.mcp.enabled, "MCP is off by default");
+        assert!(!defaults.ai.enabled);
+        // `enabled` is no longer patchable; an old client sending it is ignored.
         let patch: SettingsPatch = serde_json::from_value(serde_json::json!({
             "ai": {"enabled": true, "model": " openai/x "},
-            "mcp": {"allowOrganize": true},
+            "mcp": {"enabled": false, "allowOrganize": true},
             "general": {"markReadOnOpen": false}
         }))
         .unwrap();
         let s = store.settings_update(&patch).unwrap();
-        assert!(s.ai.enabled);
+        assert!(!s.ai.enabled, "derived: no key yet");
+        assert!(s.mcp.enabled, "derived from allowOrganize");
         assert_eq!(s.ai.model, "openai/x");
         assert!(s.mcp.allow_organize);
         assert!(!s.general.mark_read_on_open);
@@ -201,5 +266,35 @@ mod tests {
             ..Default::default()
         };
         assert!(store.settings_update(&bad).is_err());
+    }
+
+    #[test]
+    fn runtime_fields_and_key_check() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.settings_get().unwrap().ai.api_key_valid, None);
+        let s = store.settings_set_api_key_valid(Some(false)).unwrap();
+        assert_eq!(s.ai.api_key_valid, Some(false));
+        assert_eq!(store.settings_get().unwrap().ai.api_key_valid, Some(false));
+        store.settings_set_api_key_valid(None).unwrap();
+        assert_eq!(store.settings_get().unwrap().ai.api_key_valid, None);
+
+        let rt = SettingsRuntime {
+            has_api_key: true,
+            api_key_hint: Some("a1b2".into()),
+            mcp_connected: true,
+            mcp_command: Some("/Applications/Stoke.app/Contents/MacOS/stoke mcp".into()),
+        };
+        let s = store.settings_get().unwrap().with_runtime(&rt);
+        assert!(s.ai.enabled, "key stored and default features on");
+        assert_eq!(s.ai.api_key_hint.as_deref(), Some("a1b2"));
+        assert!(s.mcp.connected);
+        assert!(s.mcp.command.ends_with("stoke mcp"));
+
+        let off: SettingsPatch = serde_json::from_value(serde_json::json!({"ai": {
+            "detectImportance": false, "categorize": false, "summaries": false, "writingHelp": false
+        }}))
+        .unwrap();
+        let s = store.settings_update(&off).unwrap().with_runtime(&rt);
+        assert!(!s.ai.enabled, "no feature on");
     }
 }
