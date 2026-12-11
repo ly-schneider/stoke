@@ -178,6 +178,8 @@ impl Address {
 pub enum UnifiedRole {
     Inbox,
     Starred,
+    /// Threads snoozed until a time that has not come yet.
+    Snoozed,
     Drafts,
     Sent,
     Archive,
@@ -187,6 +189,7 @@ pub enum UnifiedRole {
 text_enum!(UnifiedRole {
     Inbox => "inbox",
     Starred => "starred",
+    Snoozed => "snoozed",
     Drafts => "drafts",
     Sent => "sent",
     Archive => "archive",
@@ -235,7 +238,11 @@ pub struct ThreadQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummary {
+    /// Thread id; for a draft row (unified drafts view) it equals `draft_id`.
     pub id: Id,
+    /// Set for draft rows: open them with `draft_get`.
+    #[serde(default)]
+    pub draft_id: Option<Id>,
     pub account_id: Id,
     pub subject: String,
     pub snippet: String,
@@ -287,6 +294,9 @@ pub struct MessageBody {
     pub html: Option<String>,
     pub text: Option<String>,
     pub remote_images_allowed: bool,
+    /// True while the body has not been downloaded; `MessageRecord::into_detail` sets it.
+    #[serde(default)]
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,6 +369,14 @@ pub enum ThreadAction {
     Move { folder_id: Id },
     Snooze { until: UnixMs },
     Unsnooze,
+}
+
+/// What `threadsAction` returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActionResult {
+    /// Pass to `activity_undo`; `None` when nothing changed.
+    pub undo_id: Option<Id>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -837,10 +855,22 @@ pub struct SparkImportResult {
     rename_all_fields = "camelCase"
 )]
 pub enum StokeEvent {
-    MailChanged { account_ids: Vec<Id> },
+    MailChanged {
+        account_ids: Vec<Id>,
+    },
     AccountsChanged,
-    SyncState { account_id: Id, state: AccountState },
-    Activity { entry: ActivityEntry },
+    SyncState {
+        account_id: Id,
+        state: AccountState,
+    },
+    Activity {
+        entry: ActivityEntry,
+    },
+    /// A queued change failed for good and was rolled back. `message` is German, for a toast.
+    OpFailed {
+        account_id: Id,
+        message: String,
+    },
     SettingsChanged,
 }
 
@@ -1017,5 +1047,196 @@ mod tests {
         let p: SettingsPatch =
             serde_json::from_value(json!({"ai": {"enabled": true}, "general": {}})).unwrap();
         assert_eq!(p.ai.unwrap().enabled, Some(true));
+    }
+
+    fn keys(v: &serde_json::Value) -> Vec<&str> {
+        let mut k: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        k.sort_unstable();
+        k
+    }
+
+    fn sorted(mut k: Vec<&str>) -> Vec<&str> {
+        k.sort_unstable();
+        k
+    }
+
+    fn summary(draft_id: Option<Id>) -> ThreadSummary {
+        ThreadSummary {
+            id: 5,
+            draft_id,
+            account_id: 1,
+            subject: "Betreff".into(),
+            snippet: "Text".into(),
+            sender: Address::new(Some("Anna"), "anna@example.org"),
+            participants: vec![],
+            logo_domain: None,
+            date: 1,
+            message_count: 1,
+            unread: false,
+            important: false,
+            starred: false,
+            has_attachments: false,
+            category: Category::Person,
+            is_draft: draft_id.is_some(),
+            snoozed_until: None,
+        }
+    }
+
+    /// Field lists copied from `src/lib/api/types.ts`.
+    #[test]
+    fn thread_summary_matches_typescript() {
+        let v = serde_json::to_value(summary(Some(5))).unwrap();
+        assert_eq!(
+            keys(&v),
+            sorted(vec![
+                "id",
+                "draftId",
+                "accountId",
+                "subject",
+                "snippet",
+                "sender",
+                "participants",
+                "logoDomain",
+                "date",
+                "messageCount",
+                "unread",
+                "important",
+                "starred",
+                "hasAttachments",
+                "category",
+                "isDraft",
+                "snoozedUntil",
+            ])
+        );
+        assert_eq!(v["draftId"], json!(5));
+        assert_eq!(
+            serde_json::to_value(summary(None)).unwrap()["draftId"],
+            json!(null)
+        );
+        let back: ThreadSummary = serde_json::from_value(v).unwrap();
+        assert_eq!(back, summary(Some(5)));
+    }
+
+    #[test]
+    fn message_body_and_detail_match_typescript() {
+        let body = MessageBody {
+            html: None,
+            text: Some("x".into()),
+            remote_images_allowed: false,
+            pending: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            json!({"html": null, "text": "x", "remoteImagesAllowed": false, "pending": true})
+        );
+        let detail = MessageDetail {
+            id: 1,
+            thread_id: 2,
+            account_id: 3,
+            folder_id: 4,
+            from: Address::new(None, "a@example.org"),
+            to: vec![],
+            cc: vec![],
+            bcc: vec![],
+            reply_to: None,
+            subject: String::new(),
+            date: 0,
+            flags: MessageFlags::default(),
+            category: Category::Other,
+            important: false,
+            summary: None,
+            logo_domain: None,
+            sender_verified: false,
+            body,
+            privacy: PrivacyReport::default(),
+            attachments: vec![],
+            unsubscribe: None,
+        };
+        let v = serde_json::to_value(&detail).unwrap();
+        assert_eq!(
+            keys(&v),
+            sorted(vec![
+                "id",
+                "threadId",
+                "accountId",
+                "folderId",
+                "from",
+                "to",
+                "cc",
+                "bcc",
+                "replyTo",
+                "subject",
+                "date",
+                "flags",
+                "category",
+                "important",
+                "summary",
+                "logoDomain",
+                "senderVerified",
+                "body",
+                "privacy",
+                "attachments",
+                "unsubscribe",
+            ])
+        );
+        assert_eq!(
+            keys(&v["body"]),
+            sorted(vec!["html", "text", "remoteImagesAllowed", "pending"])
+        );
+    }
+
+    #[test]
+    fn new_contract_types_match_typescript() {
+        assert_eq!(
+            serde_json::to_value(ActionResult { undo_id: Some(9) }).unwrap(),
+            json!({"undoId": 9})
+        );
+        assert_eq!(
+            serde_json::to_value(ActionResult::default()).unwrap(),
+            json!({"undoId": null})
+        );
+        assert_eq!(
+            serde_json::to_value(StokeEvent::OpFailed {
+                account_id: 2,
+                message: "Verschieben fehlgeschlagen.".into()
+            })
+            .unwrap(),
+            json!({"type": "opFailed", "accountId": 2, "message": "Verschieben fehlgeschlagen."})
+        );
+        assert_eq!(
+            serde_json::to_value(MailboxView::Unified {
+                role: UnifiedRole::Snoozed
+            })
+            .unwrap(),
+            json!({"kind": "unified", "role": "snoozed"})
+        );
+        let roles: Vec<serde_json::Value> = UnifiedRole::ALL
+            .iter()
+            .map(|r| serde_json::to_value(r).unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                json!("inbox"),
+                json!("starred"),
+                json!("snoozed"),
+                json!("drafts"),
+                json!("sent"),
+                json!("archive"),
+                json!("spam"),
+                json!("trash")
+            ]
+        );
+        let q: ThreadQuery = serde_json::from_value(json!({
+            "view": {"kind": "unified", "role": "snoozed"},
+            "filter": "all", "limit": 50, "cursor": null
+        }))
+        .unwrap();
+        assert_eq!(
+            q.view,
+            MailboxView::Unified {
+                role: UnifiedRole::Snoozed
+            }
+        );
     }
 }

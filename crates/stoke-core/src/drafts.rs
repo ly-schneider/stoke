@@ -1081,7 +1081,9 @@ mod tests {
         store.messages_upsert(acc.drafts, &[other]).unwrap();
         let view = drafts_view(&store);
         assert_eq!(view.total, 1);
-        let d = store.draft_get(view.threads[0].id).unwrap();
+        assert_eq!(view.threads[0].draft_id, Some(view.threads[0].id));
+        assert!(view.threads[0].is_draft);
+        let d = store.draft_get(view.threads[0].draft_id.unwrap()).unwrap();
         assert_eq!(d.subject, "Notiz vom Handy");
         assert_eq!(d.body_html, "Milch kaufen");
         assert_eq!(view.threads[0].snippet, "Milch kaufen");

@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
-const MIGRATIONS: &[&str] = &[V1];
+const MIGRATIONS: &[&str] = &[V1, V2];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -340,3 +340,104 @@ CREATE TABLE op_targets (
 ) WITHOUT ROWID;
 CREATE INDEX op_targets_message ON op_targets(message_id);
 "#;
+
+const V2: &str = r#"
+-- Kept by triggers so the body-fetch queue is an index range instead of an anti-join.
+ALTER TABLE messages ADD COLUMN has_body INTEGER NOT NULL DEFAULT 0;
+UPDATE messages SET has_body = 1 WHERE id IN (SELECT message_id FROM message_bodies);
+CREATE TRIGGER message_bodies_ai AFTER INSERT ON message_bodies BEGIN
+  UPDATE messages SET has_body = 1 WHERE id = NEW.message_id;
+END;
+CREATE TRIGGER message_bodies_ad AFTER DELETE ON message_bodies BEGIN
+  UPDATE messages SET has_body = 0 WHERE id = OLD.message_id;
+END;
+CREATE INDEX messages_missing_body ON messages(account_id, seen, date DESC)
+  WHERE has_body = 0 AND uid IS NOT NULL;
+
+CREATE INDEX activity_actor ON activity(actor, id);
+"#;
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use crate::Store;
+    use crate::ingest::{BodyInput, MISSING_BODY_SQL};
+    use crate::testutil::*;
+
+    #[test]
+    fn v2_backfills_has_body_on_an_existing_v1_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(super::V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute_batch(
+                "INSERT INTO accounts (id, name, email, display_name, imap_host, imap_port,
+                   imap_security, imap_username, smtp_host, smtp_port, smtp_security,
+                   smtp_username, created_at)
+                 VALUES (1, 'a', 'a@example.org', 'A', 'h', 993, 'tls', 'u', 'h', 465, 'tls', 'u', 0);
+                 INSERT INTO folders (id, account_id, name, path, role) VALUES (1, 1, 'INBOX', 'INBOX', 'inbox');
+                 INSERT INTO threads (id, account_id) VALUES (1, 1);
+                 INSERT INTO messages (id, account_id, folder_id, remote_folder_id, uid, thread_id, date, created_at)
+                 VALUES (1, 1, 1, 1, 1, 1, 0, 0), (2, 1, 1, 1, 2, 1, 0, 0);
+                 INSERT INTO message_bodies (message_id, text, fetched_at) VALUES (1, 'x', 0);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), super::SCHEMA_VERSION);
+        let missing: Vec<i64> = store
+            .messages_missing_body(1, 10)
+            .unwrap()
+            .iter()
+            .map(|l| l.message_id)
+            .collect();
+        assert_eq!(missing, vec![2]);
+    }
+
+    #[test]
+    fn missing_body_queue_uses_its_index_and_follows_bodies() {
+        let (store, acc) = store_with_account();
+        let mut seen_old = msg(1, "alt gelesen", "a@example.org", 1_000);
+        seen_old.flags.seen = true;
+        let unseen_old = msg(2, "alt", "a@example.org", 2_000);
+        let unseen_new = msg(3, "neu", "a@example.org", 3_000);
+        let with_body = msg(4, "mit Text", "a@example.org", 4_000);
+        let r = store
+            .messages_upsert(acc.inbox, &[seen_old, unseen_old, unseen_new, with_body])
+            .unwrap();
+        store
+            .message_store_body(
+                r.inserted[3].id,
+                &BodyInput {
+                    html: None,
+                    text: Some("Hallo".into()),
+                },
+            )
+            .unwrap();
+        let order: Vec<Option<u32>> = store
+            .messages_missing_body(acc.id, 10)
+            .unwrap()
+            .iter()
+            .map(|l| l.uid)
+            .collect();
+        assert_eq!(
+            order,
+            vec![Some(3), Some(2), Some(1)],
+            "unread first, newest first"
+        );
+
+        let plan: Vec<String> = store
+            .read(|c| {
+                let mut s = c.prepare(&format!("EXPLAIN QUERY PLAN {MISSING_BODY_SQL}"))?;
+                let rows = s.query_map([1, 10], |r| r.get::<_, String>(3))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("messages_missing_body"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+}

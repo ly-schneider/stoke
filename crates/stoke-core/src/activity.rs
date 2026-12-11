@@ -56,6 +56,18 @@ impl Change {
     }
 }
 
+/// The user's own undo entries kept; older ones are deleted as new ones arrive.
+pub const USER_UNDO_KEEP: i64 = 200;
+
+pub(crate) fn prune_user_entries(conn: &Connection) -> Result<()> {
+    conn.prepare_cached(
+        "DELETE FROM activity WHERE actor = 'user' AND id < coalesce(
+           (SELECT id FROM activity WHERE actor = 'user' ORDER BY id DESC LIMIT 1 OFFSET ?1), 0)",
+    )?
+    .execute([USER_UNDO_KEEP - 1])?;
+    Ok(())
+}
+
 pub(crate) fn record(
     conn: &Connection,
     actor: Actor,
@@ -101,11 +113,13 @@ pub(crate) fn entry_get(conn: &Connection, id: Id) -> Result<ActivityEntry> {
 }
 
 impl Store {
-    /// The newest entries first.
+    /// Changes made by MCP and rules, newest first. The user's own undo entries are left out.
     pub fn activity_list(&self, limit: u32) -> Result<Vec<ActivityEntry>> {
         self.read(|c| {
-            let sql =
-                format!("SELECT {ENTRY_COLS} FROM activity ORDER BY at DESC, id DESC LIMIT ?1");
+            let sql = format!(
+                "SELECT {ENTRY_COLS} FROM activity WHERE actor <> 'user'
+                 ORDER BY at DESC, id DESC LIMIT ?1"
+            );
             let mut stmt = c.prepare_cached(&sql)?;
             let rows = stmt.query_map([limit], entry_from_row)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)

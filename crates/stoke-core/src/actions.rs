@@ -25,7 +25,7 @@ use crate::ops::{self, ImapFlag, OpPayload, Rollback, mask};
 use crate::rules::RuleHit;
 use crate::store::Store;
 use crate::threading;
-use crate::types::{Category, FolderRole, Id, Origin, RuleAction, ThreadAction};
+use crate::types::{ActionResult, Category, FolderRole, Id, Origin, RuleAction, ThreadAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +65,19 @@ pub struct ActionOutcome {
     pub thread_ids: Vec<Id>,
     pub messages_changed: usize,
     pub op_ids: Vec<Id>,
+    /// Entry to pass to `activity_undo`, whatever the origin; `None` when nothing changed.
+    /// For origin `user` the entry is hidden from `activity_list`.
+    #[serde(default)]
+    pub undo_id: Option<Id>,
+}
+
+impl ActionOutcome {
+    /// The IPC result of `threadsAction`.
+    pub fn result(&self) -> ActionResult {
+        ActionResult {
+            undo_id: self.undo_id,
+        }
+    }
 }
 
 struct Row {
@@ -600,6 +613,7 @@ fn outcome(
     conn: &Connection,
     op_ids: Vec<Id>,
     activity_id: Option<Id>,
+    undo_id: Option<Id>,
 ) -> Result<ActionOutcome> {
     let mut accounts: Vec<Id> = changes
         .iter()
@@ -619,6 +633,7 @@ fn outcome(
         thread_ids: threads,
         messages_changed: changes.len(),
         op_ids,
+        undo_id,
     })
 }
 
@@ -683,8 +698,8 @@ impl Store {
 
             let label = thread_label(tx, &existing)?;
             let op_ids = commit(tx, &changes, &snoozes, origin, true, now)?;
-            let activity_id = if origin.is_logged() && (!changes.is_empty() || !snoozes.is_empty())
-            {
+            // Every origin gets an undo entry; the user's own are hidden from the log.
+            let entry_id = if !changes.is_empty() || !snoozes.is_empty() {
                 let summary = match action {
                     ThreadAction::Unstar => format!("Stern bei {label} entfernt"),
                     _ => format!("{label} {}", verb(tx, action)?),
@@ -703,7 +718,11 @@ impl Store {
             } else {
                 None
             };
-            outcome(&changes, &snoozes, tx, op_ids, activity_id)
+            if origin == Origin::User {
+                activity::prune_user_entries(tx)?;
+            }
+            let activity_id = entry_id.filter(|_| origin.is_logged());
+            outcome(&changes, &snoozes, tx, op_ids, activity_id, entry_id)
         })
     }
 
@@ -762,7 +781,7 @@ impl Store {
                     },
                 )?)
             };
-            outcome(&changes, &[], tx, op_ids, activity_id)
+            outcome(&changes, &[], tx, op_ids, activity_id, activity_id)
         })
     }
 
@@ -821,6 +840,7 @@ impl Store {
                 thread_ids: threads,
                 messages_changed: ids.len(),
                 op_ids,
+                undo_id: None,
             })
         })
     }
@@ -908,14 +928,75 @@ mod tests {
     }
 
     #[test]
-    fn user_actions_are_not_logged() {
+    fn user_actions_are_undoable_but_not_listed() {
         let (store, acc) = store_with_account();
-        let (tid, _, _) = conversation(&store, &acc);
+        let (tid, inbox_msg, _) = conversation(&store, &acc);
         let out = store
             .apply_thread_action(&[tid], &ThreadAction::Archive, Actor::User)
             .unwrap();
         assert_eq!(out.activity_id, None);
+        let undo_id = out.undo_id.expect("undo entry");
+        assert_eq!(
+            out.result(),
+            ActionResult {
+                undo_id: Some(undo_id)
+            }
+        );
         assert!(store.activity_list(10).unwrap().is_empty());
+        assert_eq!(folder_of(&store, inbox_msg), acc.archive);
+
+        let undo = store.activity_undo(undo_id, Actor::User).unwrap();
+        assert_eq!(undo.account_ids, vec![acc.id]);
+        assert_eq!(folder_of(&store, inbox_msg), acc.inbox);
+        assert!(store.activity_get(undo_id).unwrap().undone);
+        assert!(store.activity_list(10).unwrap().is_empty());
+
+        // No change, nothing to undo.
+        let out = store
+            .apply_thread_action(&[tid], &ThreadAction::NotSpam, Actor::User)
+            .unwrap();
+        assert_eq!(out.undo_id, None);
+
+        // MCP entries carry the same id in both fields.
+        let out = store
+            .apply_thread_action(&[tid], &ThreadAction::Archive, Actor::Mcp)
+            .unwrap();
+        assert!(out.activity_id.is_some());
+        assert_eq!(out.undo_id, out.activity_id);
+    }
+
+    #[test]
+    fn user_undo_entries_are_pruned() {
+        let (store, acc) = store_with_account();
+        let (tid, _, _) = conversation(&store, &acc);
+        store
+            .apply_thread_action(&[tid], &ThreadAction::Archive, Actor::Mcp)
+            .unwrap();
+        let mut last = None;
+        let runs = crate::activity::USER_UNDO_KEEP + 30;
+        for i in 0..runs {
+            let action = if i % 2 == 0 {
+                ThreadAction::Star
+            } else {
+                ThreadAction::Unstar
+            };
+            last = store
+                .apply_thread_action(&[tid], &action, Actor::User)
+                .unwrap()
+                .undo_id;
+        }
+        let (users, others): (i64, i64) = store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT sum(actor = 'user'), sum(actor <> 'user') FROM activity",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(users, crate::activity::USER_UNDO_KEEP);
+        assert_eq!(others, 1, "MCP entries are never pruned this way");
+        assert!(store.activity_get(last.unwrap()).is_ok());
     }
 
     #[test]

@@ -22,6 +22,13 @@ use crate::util::{
 
 const SNIPPET_CHARS: usize = 200;
 
+/// Served by the partial index `messages_missing_body` (schema V2); a test checks the plan.
+pub(crate) const MISSING_BODY_SQL: &str =
+    "SELECT m.id, m.account_id, m.remote_folder_id, f.path, m.uid
+     FROM messages m JOIN folders f ON f.id = m.remote_folder_id
+     WHERE m.account_id = ?1 AND m.uid IS NOT NULL AND m.has_body = 0
+     ORDER BY m.seen, m.date DESC LIMIT ?2";
+
 /// The headers the store keeps. Pass raw header values; the store parses Message-IDs.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -376,13 +383,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<MessageLocation>> {
         self.read(|c| {
-            let mut stmt = c.prepare_cached(
-                "SELECT m.id, m.account_id, m.remote_folder_id, f.path, m.uid
-                 FROM messages m JOIN folders f ON f.id = m.remote_folder_id
-                 WHERE m.account_id = ?1 AND m.uid IS NOT NULL
-                   AND NOT EXISTS (SELECT 1 FROM message_bodies b WHERE b.message_id = m.id)
-                 ORDER BY m.seen, m.date DESC LIMIT ?2",
-            )?;
+            let mut stmt = c.prepare_cached(MISSING_BODY_SQL)?;
             let rows = stmt.query_map(params![account_id, limit], location_from_row)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })

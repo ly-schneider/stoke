@@ -65,13 +65,18 @@ impl MessageRecord {
         self.remote_images_message || self.remote_images_sender
     }
 
-    /// Builds the IPC type from the sanitised body and the privacy report.
+    /// Builds the IPC type from the sanitised body and the privacy report. `body.pending` is
+    /// set from `body_fetched`, whatever the caller passed.
     pub fn into_detail(
         self,
         body: MessageBody,
         privacy: PrivacyReport,
         unsubscribe: Option<UnsubscribeInfo>,
     ) -> MessageDetail {
+        let body = MessageBody {
+            pending: !self.body_fetched,
+            ..body
+        };
         MessageDetail {
             id: self.id,
             thread_id: self.thread_id,
@@ -144,6 +149,7 @@ fn summary_from_row(r: &Row<'_>) -> rusqlite::Result<ThreadSummary> {
     let unread: i64 = r.get(16)?;
     Ok(ThreadSummary {
         id: r.get(0)?,
+        draft_id: None,
         account_id: r.get(1)?,
         subject: r.get(2)?,
         snippet: r.get(3)?,
@@ -197,14 +203,25 @@ fn filter_sql(filter: ThreadFilter, alias: &str) -> String {
 
 impl Store {
     /// One page of a mailbox view. `total`, `unread` and `importantUnread` count threads in the
-    /// view with the filter applied. Snoozed threads stay out of inbox views until due.
+    /// view with the filter applied. Snoozed threads stay out of inbox views until due and are
+    /// listed in the `snoozed` view meanwhile.
     pub fn threads_list(&self, query: &ThreadQuery) -> Result<ThreadPage> {
         let now = self.now();
         let limit = query.limit.clamp(1, MAX_PAGE);
         let cursor = query.cursor.as_deref().map(Cursor::decode).transpose()?;
         self.read(|c| match query.view {
             MailboxView::Unified { role } => match role {
-                UnifiedRole::Starred => list_starred(c, query.filter, limit, cursor),
+                UnifiedRole::Starred => list_threads_where(
+                    c,
+                    "t.starred = 1 AND ?1 IS NOT NULL",
+                    now,
+                    query.filter,
+                    limit,
+                    cursor,
+                ),
+                UnifiedRole::Snoozed => {
+                    list_threads_where(c, "t.snoozed_until > ?1", now, query.filter, limit, cursor)
+                }
                 UnifiedRole::Drafts => list_drafts(c, query.filter, limit, cursor),
                 UnifiedRole::Inbox => list_membership(
                     c,
@@ -500,8 +517,12 @@ fn page_cursor(threads: &mut Vec<ThreadSummary>, limit: u32) -> Option<String> {
     }
 }
 
-fn list_starred(
+/// Thread-level views (starred, snoozed) read `threads` directly. `base` may use `?1`, which
+/// is bound to `now`.
+fn list_threads_where(
     c: &Connection,
+    base: &str,
+    now: i64,
     filter: ThreadFilter,
     limit: u32,
     cursor: Option<Cursor>,
@@ -510,27 +531,29 @@ fn list_starred(
     let (c_date, c_id) = cursor.map_or((i64::MAX, i64::MAX), |c| (c.date, c.id));
     let sql = format!(
         "SELECT {SUMMARY_COLS}, t.last_date, t.unread_count FROM threads t
-         WHERE t.starred = 1{filter_sql} AND (t.last_date, t.id) < (?1, ?2)
-         ORDER BY t.last_date DESC, t.id DESC LIMIT ?3"
+         WHERE {base}{filter_sql} AND (t.last_date, t.id) < (?2, ?3)
+         ORDER BY t.last_date DESC, t.id DESC LIMIT ?4"
     );
     let mut threads: Vec<ThreadSummary> = c
         .prepare_cached(&sql)?
         .query_map(
-            params![c_date, c_id, i64::from(limit) + 1],
+            params![now, c_date, c_id, i64::from(limit) + 1],
             summary_from_row,
         )?
         .collect::<rusqlite::Result<_>>()?;
     let next_cursor = page_cursor(&mut threads, limit);
-    let count_sql = format!("SELECT count(*) FROM threads t WHERE t.starred = 1{filter_sql}");
-    let total: i64 = c.prepare_cached(&count_sql)?.query_row([], |r| r.get(0))?;
+    let count_sql = format!("SELECT count(*) FROM threads t WHERE {base}{filter_sql}");
+    let total: i64 = c
+        .prepare_cached(&count_sql)?
+        .query_row([now], |r| r.get(0))?;
     let unread: i64 = c
         .prepare_cached(&format!("{count_sql} AND t.unread_count > 0"))?
-        .query_row([], |r| r.get(0))?;
+        .query_row([now], |r| r.get(0))?;
     let important_unread: i64 = c
         .prepare_cached(&format!(
             "{count_sql} AND t.unread_count > 0 AND t.important = 1"
         ))?
-        .query_row([], |r| r.get(0))?;
+        .query_row([now], |r| r.get(0))?;
     Ok(ThreadPage {
         threads,
         next_cursor,
@@ -541,7 +564,7 @@ fn list_starred(
 }
 
 /// The unified drafts view lists local drafts (server drafts are mirrored into the drafts
-/// table on ingest, so nothing appears twice). Here `ThreadSummary.id` is the draft id.
+/// table on ingest, so nothing appears twice). Here `id` and `draft_id` are the draft id.
 fn list_drafts(
     c: &Connection,
     filter: ThreadFilter,
@@ -574,8 +597,10 @@ fn list_drafts(
             let mut participants: Vec<Address> = serde_json::from_str(&to).unwrap_or_default();
             participants.extend(serde_json::from_str::<Vec<Address>>(&cc).unwrap_or_default());
             let display: String = r.get(4)?;
+            let id: Id = r.get(0)?;
             Ok(ThreadSummary {
-                id: r.get(0)?,
+                id,
+                draft_id: Some(id),
                 account_id: r.get(1)?,
                 subject: r.get(2)?,
                 snippet: crate::util::make_snippet(&crate::util::html_to_text(&body), 200),
@@ -846,7 +871,24 @@ mod tests {
         let p = page(&store, INBOX, ThreadFilter::All, 50, None);
         assert_eq!(p.total, 1);
         assert_eq!(p.threads[0].subject, "Jetzt");
+        let snoozed = MailboxView::Unified {
+            role: UnifiedRole::Snoozed,
+        };
+        let s = page(&store, snoozed, ThreadFilter::All, 50, None);
+        assert_eq!((s.total, s.unread), (1, 1));
+        assert_eq!(s.threads[0].id, later);
+        assert_eq!(s.threads[0].snoozed_until, Some(20_000));
+        assert_eq!(s.threads[0].draft_id, None);
+        assert_eq!(
+            page(&store, snoozed, ThreadFilter::Newsletters, 50, None).total,
+            0
+        );
         store.set_clock(Some(20_000));
+        assert_eq!(
+            page(&store, snoozed, ThreadFilter::All, 50, None).total,
+            0,
+            "due threads leave the snoozed view"
+        );
         let p = page(&store, INBOX, ThreadFilter::All, 50, None);
         assert_eq!(
             p.total, 2,
@@ -857,6 +899,39 @@ mod tests {
         assert_eq!(p.threads[0].id, later, "woken thread moves to the top");
         assert_eq!(p.threads[0].date, 20_000);
         assert_eq!(p.threads[0].snoozed_until, None);
+    }
+
+    #[test]
+    fn snoozed_view_paginates() {
+        let (store, acc) = store_with_account();
+        store.set_clock(Some(1_000));
+        let batch: Vec<_> = (0..5u32)
+            .map(|i| msg(i + 1, &format!("T{i}"), "a@example.org", 100))
+            .collect();
+        let r = store.messages_upsert(acc.inbox, &batch).unwrap();
+        let ids: Vec<Id> = r.inserted.iter().map(|m| m.thread_id).collect();
+        store
+            .apply_thread_action(&ids, &ThreadAction::Snooze { until: 5_000 }, Actor::User)
+            .unwrap();
+        let view = MailboxView::Unified {
+            role: UnifiedRole::Snoozed,
+        };
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        loop {
+            let p = page(&store, view, ThreadFilter::All, 2, cursor);
+            assert_eq!(p.total, 5);
+            seen.extend(p.threads.iter().map(|t| t.id));
+            cursor = p.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        seen.sort_unstable();
+        let mut expected = ids.clone();
+        expected.sort_unstable();
+        assert_eq!(seen, expected);
+        assert_eq!(page(&store, INBOX, ThreadFilter::All, 50, None).total, 0);
     }
 
     #[test]
@@ -967,11 +1042,37 @@ mod tests {
                 html: None,
                 text: Some("x".into()),
                 remote_images_allowed: rec.remote_images_allowed(),
+                pending: false,
             },
             PrivacyReport::default(),
             None,
         );
         assert_eq!(detail.attachments.len(), 2);
+        assert!(detail.body.pending, "no body fetched yet");
+
+        store
+            .message_store_body(
+                rec.id,
+                &crate::BodyInput {
+                    html: None,
+                    text: Some("Hallo".into()),
+                },
+            )
+            .unwrap();
+        let fetched = store.message_get(rec.id).unwrap();
+        let body = MessageBody {
+            html: None,
+            text: fetched.text.clone(),
+            remote_images_allowed: false,
+            pending: true,
+        };
+        let detail = fetched.into_detail(body, PrivacyReport::default(), None);
+        assert!(!detail.body.pending);
+        let json = serde_json::to_value(&detail.body).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"html": null, "text": "Hallo", "remoteImagesAllowed": false, "pending": false})
+        );
 
         let rec2 = store
             .message_allow_remote_images(rec.id, RemoteImageScope::Sender)
