@@ -1,0 +1,34 @@
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  .receipt { font-family: -apple-system, 'Segoe UI', Roboto, sans-serif; color: #1d1d1f; }
+  .receipt td.amount { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .total td { border-top: 2px solid #1d1d1f; font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="receipt" style="max-width: 560px; margin: 0 auto; padding: 24px;">
+  <img src="cid:logo.7f3a@roesterei-aare.example" alt="Kaffeerösterei Aare" width="120" height="40">
+  <h2 style="font-weight: 500;">Danke für Ihre Bestellung</h2>
+  <p>Bestellnummer <strong>RA-20461</strong> vom 9. Dezember 2026</p>
+  <table width="100%" cellpadding="6" cellspacing="0">
+    <thead>
+      <tr><th align="left">Artikel</th><th>Menge</th><th align="right">Betrag</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Espresso Aareblau, 500 g</td><td align="center">2</td><td class="amount">CHF 39.00</td></tr>
+      <tr><td>Filterkaffee Gurten, 250 g</td><td align="center">1</td><td class="amount">CHF 14.50</td></tr>
+      <tr><td>Versand</td><td></td><td class="amount">CHF 7.00</td></tr>
+      <tr class="total"><td>Total inkl. MWST</td><td></td><td class="amount">CHF 60.50</td></tr>
+    </tbody>
+  </table>
+  <p>Bezahlt mit TWINT. Den Beleg finden Sie auch im Kundenkonto.</p>
+  <p><img src="data:image/png;base64,iVBORw0KGgoAAAANSUHEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==" width="96" height="96" alt="QR-Code zur Bestellung"></p>
+  <p><a href="https://roesterei-aare.example/konto/bestellungen/RA-20461?utm_source=transactional&amp;utm_campaign=receipt&amp;_hsenc=p2ANqtz">Bestellung ansehen</a></p>
+  <p>Fragen? <a href="mailto:hallo@roesterei-aare.example?subject=Bestellung%20RA-20461">hallo@roesterei-aare.example</a> oder <a href="tel:+41000000000">000 000 00 00</a></p>
+  <p style="font-size: 12px; color: #86868b;">Kaffeerösterei Aare GmbH · Beispielgasse 5 · 3011 Bern</p>
+</div>
+<img src="https://click.roesterei-aare.example/open.aspx?ffcb10-fe8b1&amp;d=40" width="1" height="1">
+</body>
+</html>

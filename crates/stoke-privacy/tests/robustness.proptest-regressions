@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 6f13abc0d52331609f45ff4b7b5e8b66240d5ac66db763bc0bca331494d6588e # shrinks to input = "https://t.example/a.png"
+cc 4186c56512f379d00f94d25f6379e734f0fab51affbb7ba5a938106e362add3d # shrinks to input = ["</style>", "https://t.example/a.png"]
+cc 246557ecef44e6fcce6d345c5b82fbed21c43867a33f33df5e831982aef67f0d # shrinks to input = ["display:none", "\"", "url(https://t.example/u)"]
+cc 2ee43ad401ac41398788e6fbe601b6bb54ed55dad2c33f311072b0dbb3c2b5a3 # shrinks to input = ["javascript:", "behavior:", ">"]
