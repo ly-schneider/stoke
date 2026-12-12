@@ -1,5 +1,4 @@
 use crate::engine::EngineError;
-use crate::secrets::SecretError;
 
 /// Errors of the command layer. `Display` is a short German message for the user; commands
 /// return it as their error string.
@@ -11,8 +10,12 @@ pub enum AppError {
     #[error("{0}")]
     Engine(#[from] EngineError),
 
+    /// The Keychain or the sync engine; `stoke-sync` keeps passwords out of its messages.
     #[error("{0}")]
-    Secret(#[from] SecretError),
+    Sync(#[from] stoke_sync::Error),
+
+    #[error("{0}")]
+    Import(#[from] stoke_import::ImportError),
 
     #[error("{0}")]
     Invalid(String),

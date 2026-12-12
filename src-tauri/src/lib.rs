@@ -2,7 +2,8 @@
 //!
 //! - `commands`: one command per `StokeApi` method, thin wrappers around `Core`.
 //! - `core` and `service`: the command logic, testable without a window.
-//! - `engine`: the seam for the sync engine ([`MailEngine`]).
+//! - `engine`: the seam for the mail engine ([`MailEngine`]); `sync` puts `stoke-sync` behind
+//!   it and forwards its events, `ingest` is where new mail arrives.
 //! - `protocols` and `net`: `stoke-remote`, `stoke-att`, `stoke-logo` and their guards.
 //! - `background`: snooze wake-ups and noticing writes by the `stoke` CLI.
 //! - `demo`: sample data and a pretend server for `STOKE_DEMO=1`.
@@ -15,12 +16,13 @@ mod desktop;
 mod engine;
 mod error;
 mod events;
+mod ingest;
 mod net;
 mod paths;
 mod protocols;
 mod render;
-mod secrets;
 mod service;
+mod sync;
 #[cfg(test)]
 mod testutil;
 
@@ -28,17 +30,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use stoke_core::Store;
-use tauri::{App, Manager, WebviewWindowBuilder};
+use stoke_sync::imap::real::ImapConnector;
+use stoke_sync::smtp::SmtpMailer;
+use stoke_sync::{EngineConfig, Keychain, MemorySecrets, SecretStore};
+use tauri::{App, Manager, RunEvent, WebviewWindowBuilder};
 
-pub use engine::{EngineError, EngineFuture, MailEngine, OfflineEngine};
+pub use engine::{EngineError, EngineFuture, MailEngine};
 pub use events::{EVENT_CHANNEL, EventSink};
-pub use secrets::{KEYCHAIN_SERVICE, OPENROUTER_KEY, SecretStore, account_password_key};
 
 use crate::core::{Core, CoreParts};
 use crate::desktop::TauriDesktop;
 use crate::events::TauriEvents;
 use crate::paths::Paths;
-use crate::secrets::{Keychain, MemorySecrets};
 
 const MAIN_WINDOW: &str = "main";
 
@@ -86,31 +89,40 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let demo = env_flag("STOKE_DEMO");
     let paths = resolve_paths(app)?;
     paths.create_all()?;
+    // The sync engine puts ops left running back into the queue when it starts.
     let store = Arc::new(Store::open(paths.db())?);
-    let reset = store.ops_reset_running()?;
-    if reset > 0 {
-        tracing::info!(reset, "ops left running were queued again");
-    }
 
     let events: Arc<dyn EventSink> = Arc::new(TauriEvents(app.handle().clone()));
-    // Demo mode never touches the real Keychain.
-    let secrets: Arc<dyn SecretStore> = if demo {
-        Arc::new(MemorySecrets::default())
-    } else {
-        Arc::new(Keychain)
-    };
-    let engine: Arc<dyn MailEngine> = if demo {
+    // Demo mode never touches the real Keychain or a mail server.
+    let (engine, secrets, sync_engine): (Arc<dyn MailEngine>, Arc<dyn SecretStore>, _) = if demo {
+        store.ops_reset_running()?;
         if demo::seed(&store, &paths.attachments())? {
             tracing::info!(db = %paths.db().display(), "demo data written");
         }
-        demo::DemoEngine::start(
-            Arc::clone(&store),
-            Arc::clone(&secrets),
-            Arc::clone(&events),
-            paths.attachments(),
-        )
+        let demo =
+            demo::DemoEngine::start(Arc::clone(&store), Arc::clone(&events), paths.attachments());
+        (Arc::new(demo), Arc::new(MemorySecrets::default()), None)
     } else {
-        Arc::new(OfflineEngine::new(Arc::clone(&store), Arc::clone(&secrets)))
+        // STOKE_MEMORY_SECRETS=1 keeps passwords in memory only (smoke tests, a throwaway
+        // profile); otherwise the login Keychain, shared with `stoke-sync` by name.
+        let secrets: Arc<dyn SecretStore> = if env_flag("STOKE_MEMORY_SECRETS") {
+            Arc::new(MemorySecrets::default())
+        } else {
+            Arc::new(Keychain::default())
+        };
+        let engine = stoke_sync::Engine::with_parts(
+            Arc::clone(&store),
+            paths.cache_dir.clone(),
+            Arc::clone(&secrets),
+            ImapConnector,
+            SmtpMailer,
+            EngineConfig::default(),
+        );
+        (
+            Arc::new(sync::SyncEngine::new(engine.clone())),
+            secrets,
+            Some(engine),
+        )
     };
 
     let core = Arc::new(Core::new(CoreParts {
@@ -122,12 +134,23 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         paths,
         http: net::client(net::UNSUBSCRIBE_TIMEOUT)?,
         mcp_command: mcp_command(),
+        spark_dir: stoke_import::locate,
     }));
     core.startup_cleanup();
     app.manage(Arc::clone(&core));
     app.manage(Arc::new(protocols::Fetchers::new()?));
     background::start(Arc::clone(&core));
-    core.kick(&core.all_account_ids());
+    match sync_engine {
+        Some(engine) => {
+            // Subscribe before starting, so the first sync's events are not missed.
+            tauri::async_runtime::spawn(sync::forward_events(
+                engine.subscribe(),
+                Arc::clone(&core),
+            ));
+            sync::start(engine);
+        }
+        None => core.engine.ops_changed(None),
+    }
 
     // The window is created only now, so no command can arrive before the state exists.
     let config = app
@@ -148,7 +171,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init());
-    let result = protocols::register(builder)
+    let app = protocols::register(builder)
         .invoke_handler(tauri::generate_handler![
             commands::accounts_list,
             commands::account_test,
@@ -191,9 +214,22 @@ pub fn run() {
             commands::spark_import_run,
         ])
         .setup(setup)
-        .run(tauri::generate_context!());
-    if let Err(e) = result {
-        tracing::error!(error = %e, "Stoke could not start");
-        std::process::exit(1);
-    }
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(app) => app,
+        Err(e) => {
+            tracing::error!(error = %e, "Stoke could not start");
+            std::process::exit(1);
+        }
+    };
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event
+            && let Some(core) = handle.try_state::<Arc<Core>>()
+        {
+            // Closes IMAP connections and lets a running send finish its bookkeeping.
+            if let Err(e) = tauri::async_runtime::block_on(core.engine.stop()) {
+                tracing::warn!(error = %e, "stop engine");
+            }
+        }
+    });
 }

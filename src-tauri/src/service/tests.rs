@@ -5,7 +5,10 @@ use stoke_core::{
     ThreadAction, UnsubscribeMethod,
 };
 
-use crate::secrets::{OPENROUTER_KEY, SecretStore};
+use stoke_sync::SecretStore;
+use stoke_sync::account_password_name;
+use stoke_sync::secrets::OPENROUTER_KEY;
+
 use crate::testutil::{ACCOUNT_EMAIL, GOOD_PASSWORD, TestApp, account_input, inbox_message};
 
 const NEWSLETTER: &str = r#"<p>Neue Angebote</p>
@@ -262,7 +265,10 @@ fn thread_actions_notify_kick_and_undo() {
         app.archive
     );
     assert!(mail_changed_for(&app.take_events(), app.account));
-    assert_eq!(app.engine.kicked.lock().unwrap().as_slice(), [app.account]);
+    assert_eq!(
+        app.engine.kicked.lock().unwrap().as_slice(),
+        [Some(app.account)]
+    );
 
     app.core.activity_undo(undo).unwrap();
     assert_eq!(
@@ -341,7 +347,7 @@ fn attachments_open_from_the_cache_but_never_programs() {
         .attachment_set_local_path(atts[0].attachment.id, None)
         .unwrap();
     let err = app.core.attachment_open(atts[0].attachment.id).unwrap_err();
-    assert!(err.to_string().starts_with("Noch nicht verbunden"));
+    assert_eq!(err.to_string(), "Der Server antwortet nicht.");
 }
 
 // ---------- Drafts ----------
@@ -411,7 +417,7 @@ fn reply_save_and_send_queue_exactly_one_send() {
         .collect();
     assert_eq!(sends.len(), 1);
     assert!(mail_changed_for(&app.take_events(), app.account));
-    assert!(app.engine.kicked.lock().unwrap().contains(&app.account));
+    assert!(app.engine.kicked_account(app.account));
 
     let empty = app.core.draft_create(ComposeMode::New, None, None).unwrap();
     let err = app.core.draft_send(empty.id, None).unwrap_err();
@@ -529,7 +535,11 @@ fn settings_carry_the_key_hint_and_derived_flags() {
     assert_eq!(s.ai.api_key_valid, None);
     assert!(s.ai.enabled, "key stored and features on by default");
     assert_eq!(
-        app.secrets.get(OPENROUTER_KEY).unwrap().as_deref(),
+        app.secrets
+            .get(OPENROUTER_KEY)
+            .unwrap()
+            .map(|k| k.expose().to_owned())
+            .as_deref(),
         Some("sk-or-v1-abcdef1234")
     );
     assert!(
@@ -540,7 +550,7 @@ fn settings_carry_the_key_hint_and_derived_flags() {
 
     let s = app.core.settings_set_open_router_key(None).unwrap();
     assert!(!s.ai.has_api_key);
-    assert_eq!(app.secrets.get(OPENROUTER_KEY).unwrap(), None);
+    assert!(app.secrets.get(OPENROUTER_KEY).unwrap().is_none());
 
     let s = app
         .core
@@ -549,13 +559,6 @@ fn settings_carry_the_key_hint_and_derived_flags() {
         )
         .unwrap();
     assert!(s.mcp.enabled, "derived from the permissions");
-}
-
-#[test]
-fn mcp_counts_as_connected_after_a_heartbeat() {
-    let app = TestApp::new();
-    std::fs::write(app.core.paths.mcp_heartbeat(), b"").unwrap();
-    assert!(app.core.settings_get().unwrap().mcp.connected);
 }
 
 #[test]
@@ -593,7 +596,7 @@ fn rules_round_trip() {
 }
 
 #[test]
-fn accounts_are_checked_stored_and_handed_to_the_engine() {
+fn accounts_are_checked_and_their_password_goes_to_the_keychain() {
     let app = TestApp::new();
     let mut bad = account_input("kein-at-zeichen");
     assert_eq!(
@@ -608,41 +611,213 @@ fn accounts_are_checked_stored_and_handed_to_the_engine() {
     assert!(app.core.account_add(&bad, GOOD_PASSWORD).is_err());
 
     let input = account_input("neu@example.org");
-    assert!(app.core.account_test(&input, Some("falsch")).is_err());
-    app.core.account_test(&input, Some(GOOD_PASSWORD)).unwrap();
-    assert!(
-        app.core.account_test(&input, None).is_err(),
-        "no stored password for a new address"
+    assert_eq!(
+        app.core
+            .account_test(&input, Some("falsch"))
+            .unwrap_err()
+            .to_string(),
+        "Anmeldung am Posteingangsserver (IMAP) fehlgeschlagen."
     );
-    app.core
-        .account_test(&account_input(ACCOUNT_EMAIL), None)
-        .unwrap();
+    app.core.account_test(&input, Some(GOOD_PASSWORD)).unwrap();
 
     app.take_events();
     let account = app.core.account_add(&input, GOOD_PASSWORD).unwrap();
     assert!(app.take_events().contains(&StokeEvent::AccountsChanged));
+    let name = account_password_name(account.id);
     assert_eq!(
-        app.engine.connected.lock().unwrap().as_slice(),
-        [(account.id, true)]
+        app.secrets.get(&name).unwrap().unwrap().expose(),
+        GOOD_PASSWORD
     );
+    assert_eq!(*app.engine.reloads.lock().unwrap(), 1);
+    assert_eq!(
+        app.engine.synced.lock().unwrap().as_slice(),
+        [Some(account.id)]
+    );
+    assert_eq!(
+        app.core
+            .account_add(&input, GOOD_PASSWORD)
+            .unwrap_err()
+            .to_string(),
+        "Dieses Konto ist schon eingerichtet."
+    );
+
+    // Editing without retyping keeps the password and does not force a sync.
     app.core.account_update(account.id, &input, None).unwrap();
-    assert_eq!(app.engine.connected.lock().unwrap()[1], (account.id, false));
+    assert_eq!(*app.engine.reloads.lock().unwrap(), 2);
+    assert_eq!(app.engine.synced.lock().unwrap().len(), 1);
+    app.core
+        .account_update(account.id, &input, Some("neu-und-richtig"))
+        .unwrap();
+    assert_eq!(
+        app.secrets.get(&name).unwrap().unwrap().expose(),
+        "neu-und-richtig"
+    );
+    assert_eq!(app.engine.synced.lock().unwrap().len(), 2);
+
     app.core
         .account_set_mcp_access(account.id, stoke_core::McpAccess::Triage)
         .unwrap();
     app.core.account_remove(account.id).unwrap();
+    assert!(
+        app.secrets.get(&name).unwrap().is_none(),
+        "ids can be reused"
+    );
     assert_eq!(app.core.accounts_list().unwrap().len(), 1);
+    app.core.sync_now(None).unwrap();
+    assert_eq!(app.engine.synced.lock().unwrap().last(), Some(&None));
+}
+
+#[test]
+fn testing_without_a_password_uses_the_stored_one() {
+    let app = TestApp::new();
+    let existing = account_input(ACCOUNT_EMAIL);
+    assert_eq!(
+        app.core
+            .account_test(&existing, None)
+            .unwrap_err()
+            .to_string(),
+        "Für dieses Konto ist kein Passwort gespeichert. Bitte gib es ein."
+    );
+    app.secrets
+        .set(&account_password_name(app.account), GOOD_PASSWORD)
+        .unwrap();
+    let mut edited = existing.clone();
+    edited.imap.port = 143;
+    app.core.account_test(&edited, None).unwrap();
+    assert_eq!(
+        app.engine.tested.lock().unwrap().as_slice(),
+        [GOOD_PASSWORD]
+    );
+
+    let unknown = account_input("fremd@example.org");
+    assert_eq!(
+        app.core
+            .account_test(&unknown, None)
+            .unwrap_err()
+            .to_string(),
+        "Bitte das Passwort angeben."
+    );
+}
+
+fn spark_data() -> stoke_import::SparkData {
+    let account = |id: i64, email: &str| stoke_import::SparkAccountData {
+        id,
+        name: String::new(),
+        email: email.into(),
+        display_name: "Mara Keller".into(),
+        imap: account_input(email).imap,
+        smtp: account_input(email).smtp,
+        folder_count: 6,
+    };
+    stoke_import::SparkData {
+        accounts: vec![
+            account(41, "privat@kellerpost.example"),
+            account(42, "verein@ruderclub-see.example"),
+        ],
+        folder_count: 12,
+        contacts: vec![
+            stoke_import::SparkContact {
+                name: "Reto Vogel".into(),
+                email: "reto@vogelnest.example".into(),
+                blocked: false,
+            },
+            stoke_import::SparkContact {
+                name: "Werbung".into(),
+                email: "promo@gewinn-aktion.example".into(),
+                blocked: true,
+            },
+        ],
+        notes: Vec::new(),
+    }
+}
+
+#[test]
+fn spark_import_adds_what_works_and_reports_the_rest() {
+    let app = TestApp::new();
+    let data = spark_data();
+    let results = app
+        .core
+        .import_spark(
+            &data,
+            &[
+                stoke_core::SparkImportSelection {
+                    index: 41,
+                    password: GOOD_PASSWORD.into(),
+                },
+                stoke_core::SparkImportSelection {
+                    index: 42,
+                    password: "vertippt".into(),
+                },
+                stoke_core::SparkImportSelection {
+                    index: 99,
+                    password: GOOD_PASSWORD.into(),
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(results[0].ok);
+    let added = results[0].account_id.unwrap();
+    assert_eq!(results[0].error, None);
+    assert!(!results[1].ok);
+    assert_eq!(results[1].account_id, None);
+    assert_eq!(
+        results[1].error.as_deref(),
+        Some("Anmeldung am Posteingangsserver (IMAP) fehlgeschlagen.")
+    );
+    assert_eq!(
+        results[2].error.as_deref(),
+        Some("Dieses Konto gibt es in Spark nicht mehr.")
+    );
+    for r in &results {
+        let shown = format!("{r:?}");
+        assert!(!shown.contains(GOOD_PASSWORD) && !shown.contains("vertippt"));
+    }
+
+    let accounts = app.core.accounts_list().unwrap();
+    assert_eq!(accounts.len(), 2, "only the account whose login worked");
+    let imported = accounts.iter().find(|a| a.id == added).unwrap();
+    assert_eq!(
+        imported.name, "privat@kellerpost.example",
+        "empty names fall back"
+    );
+    assert_eq!(
+        app.secrets
+            .get(&account_password_name(added))
+            .unwrap()
+            .unwrap()
+            .expose(),
+        GOOD_PASSWORD
+    );
+    let blocked = app
+        .core
+        .contacts_list(ContactFilter::Blocked, None)
+        .unwrap();
+    assert_eq!(blocked.len(), 1);
     assert!(
         app.core
-            .sync_now(None)
-            .unwrap_err()
-            .to_string()
-            .starts_with("Noch nicht verbunden")
+            .contacts_list(ContactFilter::All, Some("reto"))
+            .unwrap()
+            .len()
+            == 1
+    );
+    assert!(app.take_events().contains(&StokeEvent::AccountsChanged));
+}
+
+#[test]
+fn without_spark_the_preview_says_so() {
+    let app = TestApp::new();
+    let preview = app.core.spark_import_preview().unwrap();
+    assert!(!preview.found);
+    assert!(preview.accounts.is_empty());
+    assert_eq!(
+        app.core.spark_import_run(&[]).unwrap_err().to_string(),
+        "Spark wurde auf diesem Mac nicht gefunden."
     );
 }
 
 #[test]
-fn next_wave_features_answer_clearly() {
+fn ai_is_still_stubbed() {
     let app = TestApp::new();
     let request = stoke_core::RewriteRequest {
         text: "Hallo".into(),
@@ -653,11 +828,6 @@ fn next_wave_features_answer_clearly() {
         app.core.ai_rewrite(&request).unwrap_err().to_string(),
         "Die Schreibhilfe ist noch nicht verfügbar."
     );
-    assert_eq!(
-        app.core.spark_import_preview().unwrap_err().to_string(),
-        "Der Import aus Spark ist noch nicht verfügbar."
-    );
-    assert!(app.core.spark_import_run(&[]).is_err());
     assert!(app.core.ai_models().unwrap().is_empty());
 }
 
@@ -684,8 +854,74 @@ fn writes_by_another_process_refresh_the_ui_and_report_activity() {
     assert!(events.iter().any(
         |e| matches!(e, StokeEvent::Activity { entry } if entry.actor == stoke_core::Actor::Mcp)
     ));
-    assert!(app.engine.kicked.lock().unwrap().contains(&app.account));
-    assert!(app.core.settings_get().unwrap().mcp.connected);
+    assert!(
+        app.engine.kicked.lock().unwrap().contains(&None),
+        "MCP's ops reach the server promptly"
+    );
 
     assert!(!app.core.check_external_writes(&mut state).unwrap());
+}
+
+#[test]
+fn mcp_presence_follows_the_heartbeat() {
+    use crate::core::now_ms;
+    use crate::service::prefs::heartbeat_fresh;
+    let app = TestApp::new();
+    let path = app.core.paths.mcp_heartbeat();
+    let now = now_ms();
+    assert!(!heartbeat_fresh(&path, now), "missing");
+    std::fs::write(&path, (now - 10_000).to_string()).unwrap();
+    assert!(heartbeat_fresh(&path, now), "fresh");
+    std::fs::write(&path, (now - 46_000).to_string()).unwrap();
+    assert!(!heartbeat_fresh(&path, now), "stale");
+    std::fs::write(&path, "kaputt").unwrap();
+    assert!(!heartbeat_fresh(&path, now), "garbage");
+
+    let mut state = crate::background::WatchState::default();
+    assert!(!app.core.check_mcp_presence(&mut state), "baseline");
+    std::fs::write(&path, now_ms().to_string()).unwrap();
+    app.take_events();
+    assert!(app.core.check_mcp_presence(&mut state));
+    assert_eq!(app.take_events(), vec![StokeEvent::SettingsChanged]);
+    assert!(app.core.settings_get().unwrap().mcp.connected);
+    assert!(
+        !app.core.check_mcp_presence(&mut state),
+        "no flip, no event"
+    );
+    std::fs::remove_file(&path).unwrap();
+    assert!(app.core.check_mcp_presence(&mut state));
+    assert!(!app.core.settings_get().unwrap().mcp.connected);
+}
+
+#[test]
+fn missing_bodies_are_requested_once_per_message() {
+    let app = TestApp::new();
+    let mut later = inbox_message(1, "Noch nicht geladen", "kasse@ruderclub-see.example");
+    later.snippet = Some("Die Rechnungen sind bereit".into());
+    let (message, thread) = app.deliver(later);
+    let failed = || {
+        matches!(
+            app.core.fetching.lock().unwrap().get(&message),
+            Some(crate::core::BodyFetch::Failed(_))
+        )
+    };
+    assert!(app.core.thread_get(thread).unwrap()[0].body.pending);
+    assert!(
+        app.core.thread_get(thread).unwrap()[0].body.pending,
+        "never waits"
+    );
+    for _ in 0..200 {
+        if failed() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(failed());
+    app.core.thread_get(thread).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(
+        *app.engine.bodies.lock().unwrap(),
+        1,
+        "one request for three renders, none right after a failure"
+    );
 }

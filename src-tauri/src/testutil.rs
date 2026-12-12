@@ -4,9 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use stoke_sync::MemorySecrets;
+
 use stoke_core::{
-    Account, AccountInput, Address, FolderInput, FolderRole, Id, IncomingMessage, Security,
-    ServerConfig, StokeEvent, Store,
+    AccountInput, Address, FolderInput, FolderRole, Id, IncomingMessage, Security, ServerConfig,
+    StokeEvent, Store,
 };
 
 use crate::core::{Core, CoreParts};
@@ -14,62 +16,70 @@ use crate::desktop::Desktop;
 use crate::engine::{EngineError, EngineFuture, MailEngine};
 use crate::events::RecordedEvents;
 use crate::paths::Paths;
-use crate::secrets::MemorySecrets;
 
 pub const GOOD_PASSWORD: &str = "richtig";
 
 #[derive(Default)]
 pub struct FakeEngine {
-    pub kicked: Mutex<Vec<Id>>,
-    pub connected: Mutex<Vec<(Id, bool)>>,
+    /// `ops_changed` calls; `None` means all accounts.
+    pub kicked: Mutex<Vec<Option<Id>>>,
+    pub synced: Mutex<Vec<Option<Id>>>,
+    pub reloads: Mutex<usize>,
+    /// Passwords `test_account` was called with (fake only; the real one never keeps them).
+    pub tested: Mutex<Vec<String>>,
+    pub bodies: Mutex<usize>,
+}
+
+impl FakeEngine {
+    pub fn kicked_account(&self, id: Id) -> bool {
+        self.kicked.lock().unwrap().contains(&Some(id))
+    }
 }
 
 impl MailEngine for FakeEngine {
     fn test_account<'a>(
         &'a self,
         _input: &'a AccountInput,
-        password: Option<&'a str>,
+        password: &'a str,
     ) -> EngineFuture<'a, ()> {
         Box::pin(async move {
-            match password {
-                Some(GOOD_PASSWORD) | None => Ok(()),
-                Some(_) => Err(EngineError::Failed("Anmeldung fehlgeschlagen.".into())),
+            self.tested.lock().unwrap().push(password.to_owned());
+            if password == GOOD_PASSWORD {
+                Ok(())
+            } else {
+                Err(EngineError(
+                    "Anmeldung am Posteingangsserver (IMAP) fehlgeschlagen.".into(),
+                ))
             }
         })
     }
 
-    fn connect_account<'a>(
-        &'a self,
-        account: &'a Account,
-        password: Option<&'a str>,
-    ) -> EngineFuture<'a, ()> {
+    fn accounts_changed(&self) -> EngineFuture<'_, ()> {
         Box::pin(async move {
-            self.connected
-                .lock()
-                .unwrap()
-                .push((account.id, password.is_some()));
+            *self.reloads.lock().unwrap() += 1;
             Ok(())
         })
     }
 
-    fn disconnect_account(&self, _account_id: Id) -> EngineFuture<'_, ()> {
-        Box::pin(async { Ok(()) })
+    fn sync_now(&self, account_id: Option<Id>) {
+        self.synced.lock().unwrap().push(account_id);
     }
 
-    fn sync_now(&self, _account_id: Option<Id>) -> EngineFuture<'_, ()> {
-        Box::pin(async { Err(EngineError::NotConnected) })
+    fn ops_changed(&self, account_id: Option<Id>) {
+        self.kicked.lock().unwrap().push(account_id);
     }
 
     fn fetch_body(&self, _message_id: Id) -> EngineFuture<'_, ()> {
-        Box::pin(async { Err(EngineError::NotConnected) })
+        *self.bodies.lock().unwrap() += 1;
+        Box::pin(async { Err(EngineError("Der Server antwortet nicht.".into())) })
     }
 
     fn fetch_attachment(&self, _attachment_id: Id) -> EngineFuture<'_, PathBuf> {
-        Box::pin(async { Err(EngineError::NotConnected) })
+        Box::pin(async { Err(EngineError("Der Server antwortet nicht.".into())) })
     }
 
-    fn ops_enqueued(&self, account_id: Id) {
-        self.kicked.lock().unwrap().push(account_id);
+    fn stop(&self) -> EngineFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -186,6 +196,7 @@ impl TestApp {
             paths,
             http: crate::net::client(crate::net::UNSUBSCRIBE_TIMEOUT).unwrap(),
             mcp_command: None,
+            spark_dir: || None,
         });
         TestApp {
             core,

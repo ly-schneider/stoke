@@ -1,4 +1,5 @@
-//! Timers: wake snoozed threads, and notice what the `stoke` CLI (MCP) wrote to the database.
+//! Timers: wake snoozed threads, notice what the `stoke` CLI (MCP) wrote to the database, and
+//! follow its heartbeat.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +18,7 @@ const KEEP_FINISHED_OPS_MS: i64 = 7 * 24 * 3600 * 1000;
 pub struct WatchState {
     data_version: Option<i64>,
     last_activity: Id,
+    mcp_connected: Option<bool>,
 }
 
 impl Core {
@@ -48,10 +50,8 @@ impl Core {
         if !changed {
             return Ok(false);
         }
-        self.note_external_write(now_ms());
-        let accounts = self.all_account_ids();
         self.emit(StokeEvent::MailChanged {
-            account_ids: accounts.clone(),
+            account_ids: self.all_account_ids(),
         });
         let mut fresh: Vec<_> = self
             .store
@@ -64,8 +64,22 @@ impl Core {
             state.last_activity = state.last_activity.max(entry.id);
             self.emit(StokeEvent::Activity { entry });
         }
-        self.kick(&accounts);
+        self.engine.ops_changed(None);
         Ok(true)
+    }
+
+    /// Emits `settingsChanged` when an MCP client comes or goes (`mcp.connected`). The first
+    /// look only sets the baseline: the UI reads the settings when it starts.
+    pub fn check_mcp_presence(&self, state: &mut WatchState) -> bool {
+        let connected = self.mcp_connected();
+        let flipped = state
+            .mcp_connected
+            .is_some_and(|before| before != connected);
+        state.mcp_connected = Some(connected);
+        if flipped {
+            self.emit(StokeEvent::SettingsChanged);
+        }
+        flipped
     }
 
     /// Housekeeping once per start.
@@ -104,6 +118,7 @@ pub fn start(core: Arc<Core>) {
             tick.tick().await;
             let result = blocking(&core, move |c| {
                 let r = c.check_external_writes(&mut state);
+                c.check_mcp_presence(&mut state);
                 (r, state)
             })
             .await;

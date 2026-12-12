@@ -18,7 +18,6 @@ use stoke_core::{
 use crate::core::now_ms;
 use crate::engine::{EngineError, EngineFuture, MailEngine};
 use crate::events::EventSink;
-use crate::secrets::{SecretStore, account_password_key};
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
@@ -26,7 +25,7 @@ const DAY: i64 = 24 * HOUR;
 const ME: &str = "Mara Keller";
 
 fn fail(e: impl std::fmt::Display) -> EngineError {
-    EngineError::Failed(e.to_string())
+    EngineError::from_display(e)
 }
 
 // ---------- Images and files ----------
@@ -752,32 +751,32 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
 /// lands in Sent, missing bodies and attachments arrive after a short delay.
 pub struct DemoEngine {
     store: Arc<Store>,
-    secrets: Arc<dyn SecretStore>,
     attachments: PathBuf,
-    wake: tokio::sync::mpsc::UnboundedSender<Id>,
+    /// Accounts whose ops to drain; `None` drains all.
+    wake: tokio::sync::mpsc::UnboundedSender<Option<Id>>,
 }
 
 impl DemoEngine {
-    pub fn start(
-        store: Arc<Store>,
-        secrets: Arc<dyn SecretStore>,
-        events: Arc<dyn EventSink>,
-        attachments: PathBuf,
-    ) -> Arc<Self> {
-        let (wake, mut rx) = tokio::sync::mpsc::unbounded_channel::<Id>();
+    pub fn start(store: Arc<Store>, events: Arc<dyn EventSink>, attachments: PathBuf) -> Self {
+        let (wake, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<Id>>();
         let worker_store = Arc::clone(&store);
         tauri::async_runtime::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(10));
             loop {
-                let accounts: Vec<Id> = tokio::select! {
-                    Some(id) = rx.recv() => vec![id],
-                    _ = tick.tick() => {
-                        worker_store.accounts_list().map(|a| a.into_iter().map(|a| a.id).collect()).unwrap_or_default()
-                    }
+                let target = tokio::select! {
+                    Some(target) = rx.recv() => target,
+                    _ = tick.tick() => None,
                 };
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 let store = Arc::clone(&worker_store);
-                let drained = tauri::async_runtime::spawn_blocking(move || {
+                let drained = tokio::task::spawn_blocking(move || {
+                    let accounts: Vec<Id> = match target {
+                        Some(id) => vec![id],
+                        None => store
+                            .accounts_list()
+                            .map(|a| a.into_iter().map(|a| a.id).collect())
+                            .unwrap_or_default(),
+                    };
                     accounts
                         .into_iter()
                         .filter(|&a| drain(&store, a) > 0)
@@ -792,12 +791,33 @@ impl DemoEngine {
                 }
             }
         });
-        Arc::new(DemoEngine {
+        DemoEngine {
             store,
-            secrets,
             attachments,
             wake,
-        })
+        }
+    }
+
+    fn mark_synced(&self, account_id: Option<Id>) -> Result<(), EngineError> {
+        let ids: Vec<Id> = match account_id {
+            Some(id) => vec![id],
+            None => self
+                .store
+                .accounts_list()
+                .map_err(fail)?
+                .into_iter()
+                .map(|a| a.id)
+                .collect(),
+        };
+        for id in ids {
+            self.store
+                .account_set_state(id, &AccountState::Ok)
+                .map_err(fail)?;
+            self.store
+                .account_set_last_sync(id, now_ms())
+                .map_err(fail)?;
+        }
+        Ok(())
     }
 }
 
@@ -863,7 +883,7 @@ impl MailEngine for DemoEngine {
     fn test_account<'a>(
         &'a self,
         _input: &'a stoke_core::AccountInput,
-        _password: Option<&'a str>,
+        _password: &'a str,
     ) -> EngineFuture<'a, ()> {
         Box::pin(async {
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -871,55 +891,19 @@ impl MailEngine for DemoEngine {
         })
     }
 
-    fn connect_account<'a>(
-        &'a self,
-        account: &'a stoke_core::Account,
-        password: Option<&'a str>,
-    ) -> EngineFuture<'a, ()> {
-        Box::pin(async move {
-            if let Some(p) = password {
-                self.secrets
-                    .set(&account_password_key(account.id), p)
-                    .map_err(fail)?;
-            }
-            self.store
-                .account_set_state(account.id, &AccountState::Ok)
-                .map_err(fail)?;
-            self.store
-                .account_set_last_sync(account.id, now_ms())
-                .map_err(fail)
-        })
+    fn accounts_changed(&self) -> EngineFuture<'_, ()> {
+        Box::pin(async move { self.mark_synced(None) })
     }
 
-    fn disconnect_account(&self, account_id: Id) -> EngineFuture<'_, ()> {
-        Box::pin(async move {
-            self.secrets
-                .delete(&account_password_key(account_id))
-                .map_err(fail)
-        })
+    fn sync_now(&self, account_id: Option<Id>) {
+        if let Err(e) = self.mark_synced(account_id) {
+            tracing::warn!(error = %e, "demo sync");
+        }
+        let _ = self.wake.send(account_id);
     }
 
-    fn sync_now(&self, account_id: Option<Id>) -> EngineFuture<'_, ()> {
-        Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let ids: Vec<Id> = match account_id {
-                Some(id) => vec![id],
-                None => self
-                    .store
-                    .accounts_list()
-                    .map_err(fail)?
-                    .into_iter()
-                    .map(|a| a.id)
-                    .collect(),
-            };
-            for id in ids {
-                self.store
-                    .account_set_last_sync(id, now_ms())
-                    .map_err(fail)?;
-                let _ = self.wake.send(id);
-            }
-            Ok(())
-        })
+    fn ops_changed(&self, account_id: Option<Id>) {
+        let _ = self.wake.send(account_id);
     }
 
     fn fetch_body(&self, message_id: Id) -> EngineFuture<'_, ()> {
@@ -960,8 +944,8 @@ impl MailEngine for DemoEngine {
         })
     }
 
-    fn ops_enqueued(&self, account_id: Id) {
-        let _ = self.wake.send(account_id);
+    fn stop(&self) -> EngineFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
     }
 }
 

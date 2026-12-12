@@ -3,18 +3,23 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use stoke_core::util::text_to_html;
 use stoke_core::{
     ActionResult, Address, ComposeMode, DraftInput, Folder, Id, MessageDetail, Origin,
-    RemoteImageScope, ThreadAction, ThreadPage, ThreadQuery, ThreadSummary, UnsubscribeResult,
+    RemoteImageScope, StokeEvent, ThreadAction, ThreadPage, ThreadQuery, ThreadSummary,
+    UnsubscribeResult,
 };
 use stoke_privacy::{UnsubscribeAction, clean_link};
 
-use crate::core::Core;
+use crate::core::{BodyFetch, Core};
 use crate::error::{AppError, AppResult};
 use crate::paths::file_inside;
 use crate::render::{message_detail, unsubscribe_of};
+
+/// A body download that failed (offline, server error) is not retried on every render.
+const BODY_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Extensions that run code when opened. Such attachments can only be saved.
 const NEVER_OPEN: &[&str] = &[
@@ -100,7 +105,9 @@ impl Core {
         Ok(details)
     }
 
-    fn fetch_bodies_later(&self, messages: Vec<(Id, Id)>) {
+    /// Asks the engine for missing bodies, once per message: not again while a download runs,
+    /// and after a failure only when [`BODY_RETRY_AFTER`] has passed.
+    pub(crate) fn fetch_bodies_later(&self, messages: Vec<(Id, Id)>) {
         let fresh: Vec<(Id, Id)> = {
             let mut fetching = self
                 .fetching
@@ -108,7 +115,14 @@ impl Core {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             messages
                 .into_iter()
-                .filter(|(id, _)| fetching.insert(*id))
+                .filter(|(id, _)| match fetching.get(id) {
+                    Some(BodyFetch::Running) => false,
+                    Some(BodyFetch::Failed(at)) if at.elapsed() < BODY_RETRY_AFTER => false,
+                    _ => {
+                        fetching.insert(*id, BodyFetch::Running);
+                        true
+                    }
+                })
                 .collect()
         };
         if fresh.is_empty() {
@@ -119,16 +133,23 @@ impl Core {
         let fetching = Arc::clone(&self.fetching);
         tauri::async_runtime::spawn(async move {
             for (message_id, account_id) in fresh {
-                match engine.fetch_body(message_id).await {
-                    Ok(()) => events.emit(stoke_core::StokeEvent::MailChanged {
-                        account_ids: vec![account_id],
-                    }),
-                    Err(e) => tracing::debug!(message_id, error = %e, "fetch body"),
-                }
-                fetching
+                let result = engine.fetch_body(message_id).await;
+                let mut state = fetching
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&message_id);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match result {
+                    Ok(()) => {
+                        state.remove(&message_id);
+                        drop(state);
+                        events.emit(StokeEvent::MailChanged {
+                            account_ids: vec![account_id],
+                        });
+                    }
+                    Err(e) => {
+                        state.insert(message_id, BodyFetch::Failed(Instant::now()));
+                        tracing::debug!(message_id, error = %e, "fetch body");
+                    }
+                }
             }
         });
     }

@@ -34,7 +34,9 @@ thiserror = "2"
 percent-encoding = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
-keyring = { version = "3", features = ["apple-native"] }
+stoke-sync = { version = "0.1.0", path = "../crates/stoke-sync" }
+stoke-import = { version = "0.1.0", path = "../crates/stoke-import" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { version = "1", features = ["test-util", "macros", "rt"] }

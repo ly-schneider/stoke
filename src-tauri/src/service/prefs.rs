@@ -1,20 +1,19 @@
 //! Settings, rules, the activity log, and the features of the next wave.
 
-use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime};
+use std::path::Path;
+use std::time::Duration;
 
-use crate::core::now_ms;
 use stoke_core::{
     ActivityEntry, AiModel, Id, Origin, RewriteRequest, Rule, RuleInput, Settings, SettingsPatch,
-    SettingsRuntime, SparkImportPreview, SparkImportResult, SparkImportSelection, StokeEvent,
+    SettingsRuntime, StokeEvent,
 };
+use stoke_sync::secrets::OPENROUTER_KEY;
 
-use crate::core::Core;
+use crate::core::{Core, now_ms};
 use crate::error::{AppError, AppResult};
-use crate::secrets::OPENROUTER_KEY;
 
-/// How long after its last sign of life an MCP client counts as connected.
-const MCP_CONNECTED_FOR: Duration = Duration::from_secs(5 * 60);
+/// `stoke mcp` beats every 15 s; three missed beats mean it is gone.
+const MCP_STALE_AFTER: Duration = Duration::from_secs(45);
 const MAX_ACTIVITY: u32 = 500;
 
 impl Core {
@@ -30,7 +29,7 @@ impl Core {
         // Read once: every Keychain read of an unsigned dev build can prompt the user.
         match self.secrets.get(OPENROUTER_KEY) {
             Ok(key) => {
-                let hint = key.as_deref().map(key_hint);
+                let hint = key.as_ref().map(|k| key_hint(k.expose()));
                 *cached = Some(hint.clone());
                 hint
             }
@@ -38,15 +37,8 @@ impl Core {
         }
     }
 
-    fn mcp_connected(&self) -> bool {
-        let window = MCP_CONNECTED_FOR.as_millis() as i64;
-        let heartbeat = std::fs::metadata(self.paths.mcp_heartbeat())
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| SystemTime::now().duration_since(t).ok())
-            .is_some_and(|age| age < MCP_CONNECTED_FOR);
-        let wrote = now_ms() - self.last_external_write.load(Ordering::Relaxed) < window;
-        heartbeat || wrote
+    pub(crate) fn mcp_connected(&self) -> bool {
+        heartbeat_fresh(&self.paths.mcp_heartbeat(), now_ms())
     }
 
     /// Fills what the store cannot know and derives the `enabled` flags.
@@ -137,21 +129,20 @@ impl Core {
     pub fn ai_rewrite(&self, _request: &RewriteRequest) -> AppResult<String> {
         Err(AppError::NotYet("Die Schreibhilfe"))
     }
-
-    pub fn spark_import_preview(&self) -> AppResult<SparkImportPreview> {
-        Err(AppError::NotYet("Der Import aus Spark"))
-    }
-
-    pub fn spark_import_run(
-        &self,
-        _selections: &[SparkImportSelection],
-    ) -> AppResult<Vec<SparkImportResult>> {
-        Err(AppError::NotYet("Der Import aus Spark"))
-    }
 }
 
 /// The last four characters, for "sk-…abcd" in the settings.
 fn key_hint(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
     chars[chars.len().saturating_sub(4)..].iter().collect()
+}
+
+/// True while `mcp.heartbeat` holds a Unix ms timestamp younger than [`MCP_STALE_AFTER`]. A
+/// clock that jumped back by less than that still counts.
+pub(crate) fn heartbeat_fresh(path: &Path, now: i64) -> bool {
+    let limit = MCP_STALE_AFTER.as_millis() as i64;
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .is_some_and(|beat| (-limit..=limit).contains(&(now - beat)))
 }

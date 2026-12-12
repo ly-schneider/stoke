@@ -5,22 +5,24 @@
 //! commands run them on the blocking thread pool, never on the main thread or inside an
 //! async task.
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use stoke_core::{Id, StokeEvent, Store};
+use stoke_sync::SecretStore;
 
 use crate::desktop::Desktop;
 use crate::engine::{EngineError, EngineFuture, MailEngine};
 use crate::events::EventSink;
 use crate::paths::Paths;
 use crate::render::RemoteImages;
-use crate::secrets::SecretStore;
 
 pub struct Core {
     pub store: Arc<Store>,
     pub engine: Arc<dyn MailEngine>,
+    /// The Keychain (names from `stoke_sync::secrets`); blocking calls.
     pub secrets: Arc<dyn SecretStore>,
     pub desktop: Arc<dyn Desktop>,
     pub events: Arc<dyn EventSink>,
@@ -32,10 +34,17 @@ pub struct Core {
     pub(crate) mcp_command: Option<String>,
     /// Cached hint of the OpenRouter key: outer `None` until the Keychain was read.
     pub(crate) api_key_hint: Mutex<Option<Option<String>>>,
-    /// When the poller last saw a write by another process (the `stoke` CLI), Unix ms.
-    pub(crate) last_external_write: AtomicI64,
-    /// Messages whose body is being downloaded, so a re-render does not ask twice.
-    pub(crate) fetching: Arc<Mutex<HashSet<Id>>>,
+    /// Body downloads by message: running, or failed at a time. A render asks once per
+    /// message, not once per render.
+    pub(crate) fetching: Arc<Mutex<HashMap<Id, BodyFetch>>>,
+    /// Where Spark keeps its data, looked up when the import screen asks.
+    pub(crate) spark_dir: fn() -> Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyFetch {
+    Running,
+    Failed(Instant),
 }
 
 pub struct CoreParts {
@@ -47,6 +56,7 @@ pub struct CoreParts {
     pub paths: Paths,
     pub http: reqwest::Client,
     pub mcp_command: Option<String>,
+    pub spark_dir: fn() -> Option<PathBuf>,
 }
 
 impl Core {
@@ -62,8 +72,8 @@ impl Core {
             http: parts.http,
             mcp_command: parts.mcp_command,
             api_key_hint: Mutex::new(None),
-            last_external_write: AtomicI64::new(0),
             fetching: Arc::default(),
+            spark_dir: parts.spark_dir,
         }
     }
 
@@ -99,13 +109,12 @@ impl Core {
 
     /// Tells the engine that ops are waiting.
     pub(crate) fn kick(&self, account_ids: &[Id]) {
-        for &id in account_ids {
-            self.engine.ops_enqueued(id);
+        let mut ids = account_ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            self.engine.ops_changed(Some(id));
         }
-    }
-
-    pub(crate) fn note_external_write(&self, at: i64) {
-        self.last_external_write.store(at, Ordering::Relaxed);
     }
 }
 
