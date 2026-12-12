@@ -67,6 +67,7 @@ pub fn not_found_preview() -> SparkImportPreview {
         folder_count: 0,
         contact_count: 0,
         blocked_count: 0,
+        notes: Vec::new(),
     }
 }
 
@@ -94,6 +95,7 @@ pub fn preview(data: &SparkData, store: &Store) -> Result<SparkImportPreview, Im
         folder_count: data.folder_count,
         contact_count: len_i64(data.contacts.len()),
         blocked_count: len_i64(data.contacts.iter().filter(|c| c.blocked).count()),
+        notes: data.notes.clone(),
     })
 }
 

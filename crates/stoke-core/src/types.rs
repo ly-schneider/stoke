@@ -886,6 +886,9 @@ pub struct SparkImportPreview {
     pub folder_count: i64,
     pub contact_count: i64,
     pub blocked_count: i64,
+    /// What could not be read or was skipped, as German sentences for the import screen.
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

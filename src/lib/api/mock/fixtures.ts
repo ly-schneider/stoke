@@ -219,7 +219,7 @@ class Builder {
       rules: [],
       settings: defaultSettings(),
       activity: [],
-      spark: { found: true, accounts: [], folderCount: 63, contactCount: 312, blockedCount: 6 },
+      spark: { found: true, accounts: [], folderCount: 63, contactCount: 312, blockedCount: 6, notes: [] },
       hiddenAccounts: [],
       nextId: 10_000,
     };

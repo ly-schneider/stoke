@@ -459,6 +459,8 @@ export interface SparkImportPreview {
   folderCount: number;
   contactCount: number;
   blockedCount: number;
+  /** What could not be read or was skipped (for example accounts that are not IMAP), as German sentences. */
+  notes: string[];
 }
 
 export interface SparkImportSelection {
