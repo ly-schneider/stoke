@@ -12,17 +12,33 @@
   "app": {
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "Stoke",
         "width": 1440,
         "height": 900,
         "minWidth": 1100,
         "minHeight": 700,
         "titleBarStyle": "Overlay",
-        "hiddenTitle": true
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 23, "y": 32 },
+        "backgroundColor": "#121211"
       }
     ],
     "security": {
-      "csp": null
+      "csp": {
+        "default-src": "'self'",
+        "script-src": "'self'",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' data: stoke-remote: stoke-att: stoke-logo:",
+        "font-src": "'self'",
+        "connect-src": "ipc: http://ipc.localhost",
+        "media-src": "'none'",
+        "object-src": "'none'",
+        "base-uri": "'none'",
+        "form-action": "'none'"
+      },
+      "dangerousDisableAssetCspModification": ["style-src"]
     }
   },
   "bundle": {
