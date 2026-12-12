@@ -680,7 +680,8 @@ pub struct AiModel {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiSettings {
-    /// Derived: a key is stored and at least one feature is on. See `Settings::with_runtime`.
+    /// Derived: a key is stored, a feature is on and the region requirement can be met. See
+    /// `Settings::with_runtime`.
     pub enabled: bool,
     pub has_api_key: bool,
     /// Last four characters of the stored key. Filled by the app at runtime.
@@ -689,6 +690,12 @@ pub struct AiSettings {
     /// Result of the last key check; `None` until checked. Stored.
     #[serde(default)]
     pub api_key_valid: Option<bool>,
+    /// Requests go only through OpenRouter's EU region and fail when that is not possible.
+    pub eu_only: bool,
+    /// Whether the stored key may use the EU region (it needs a Business plan); `None` until
+    /// checked. Stored.
+    #[serde(default)]
+    pub eu_available: Option<bool>,
     pub model: String,
     pub detect_importance: bool,
     pub categorize: bool,
@@ -716,6 +723,11 @@ impl AiSettings {
     /// At least one AI feature is switched on (the other half of `enabled` is the key).
     pub fn any_feature_on(&self) -> bool {
         self.detect_importance || self.categorize || self.summaries || self.writing_help
+    }
+
+    /// False when EU-only is on and the key is known not to reach the EU region.
+    pub fn region_ok(&self) -> bool {
+        !(self.eu_only && self.eu_available == Some(false))
     }
 }
 
@@ -758,6 +770,8 @@ pub struct Settings {
 pub struct AiSettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eu_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detect_importance: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1322,6 +1336,8 @@ mod tests {
                 "hasApiKey",
                 "apiKeyHint",
                 "apiKeyValid",
+                "euOnly",
+                "euAvailable",
                 "model",
                 "detectImportance",
                 "categorize",
@@ -1333,6 +1349,8 @@ mod tests {
         );
         assert_eq!(v["ai"]["apiKeyHint"], json!(null));
         assert_eq!(v["ai"]["apiKeyValid"], json!(null));
+        assert_eq!(v["ai"]["euOnly"], json!(true));
+        assert_eq!(v["ai"]["euAvailable"], json!(null));
         assert_eq!(
             keys(&v["mcp"]),
             sorted(vec![
@@ -1353,6 +1371,7 @@ mod tests {
         let patch = SettingsPatch {
             ai: Some(AiSettingsPatch {
                 model: Some("m".into()),
+                eu_only: Some(false),
                 detect_importance: Some(true),
                 categorize: Some(true),
                 summaries: Some(true),
@@ -1374,6 +1393,7 @@ mod tests {
             keys(&v["ai"]),
             sorted(vec![
                 "model",
+                "euOnly",
                 "detectImportance",
                 "categorize",
                 "summaries",

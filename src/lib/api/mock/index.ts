@@ -381,7 +381,8 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
   function derive(next: Settings): Settings {
     const ai = next.ai;
     const mcp = next.mcp;
-    const aiOn = ai.hasApiKey && (ai.detectImportance || ai.categorize || ai.summaries || ai.writingHelp);
+    const regionOk = !(ai.euOnly && ai.euAvailable === false);
+    const aiOn = ai.hasApiKey && regionOk && (ai.detectImportance || ai.categorize || ai.summaries || ai.writingHelp);
     const mcpOn = mcp.allowRead || mcp.allowDrafts || mcp.allowOrganize || mcp.allowContacts || mcp.allowRules;
     return { ...next, ai: { ...ai, enabled: aiOn }, mcp: { ...mcp, enabled: mcpOn, connected: mcpOn && mcp.connected } };
   }
@@ -896,6 +897,8 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
           apiKeyHint: k ? k.slice(-4) : null,
           // The mock "checks" the key against OpenRouter by its shape.
           apiKeyValid: k ? /^sk-or-v1-[A-Za-z0-9]{16,}$/.test(k) : null,
+          // A key ending in "nonEU" stands for an account without the EU region.
+          euAvailable: k ? !k.endsWith("nonEU") : null,
         },
       });
       emit({ type: "settingsChanged" });

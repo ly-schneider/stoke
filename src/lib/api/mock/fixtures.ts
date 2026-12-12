@@ -391,6 +391,8 @@ export function defaultSettings(): Settings {
       hasApiKey: true,
       apiKeyHint: "3f9a",
       apiKeyValid: true,
+      euOnly: true,
+      euAvailable: true,
       model: "mistralai/mistral-small-3.2-24b-instruct",
       detectImportance: true,
       categorize: true,

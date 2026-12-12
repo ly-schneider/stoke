@@ -368,13 +368,17 @@ export interface AiModel {
 }
 
 export interface AiSettings {
-  /** Derived: true when a key is stored and at least one feature below is on. Not patchable. */
+  /** Derived: a key is stored, a feature below is on and the region requirement can be met. Not patchable. */
   enabled: boolean;
   hasApiKey: boolean;
   /** Last four characters of the stored key, for display. */
   apiKeyHint: string | null;
   /** Result of the last check against OpenRouter. Null when not checked yet. */
   apiKeyValid: boolean | null;
+  /** Requests go only through OpenRouter's EU region and fail when that is not possible. Default true. */
+  euOnly: boolean;
+  /** Whether the stored key may use the EU region (it needs an OpenRouter Business plan). Null when not checked yet. */
+  euAvailable: boolean | null;
   model: string;
   detectImportance: boolean;
   categorize: boolean;
@@ -417,7 +421,7 @@ export interface Settings {
 }
 
 export interface SettingsPatch {
-  ai?: Partial<Pick<AiSettings, "model" | "detectImportance" | "categorize" | "summaries" | "writingHelp">>;
+  ai?: Partial<Pick<AiSettings, "model" | "euOnly" | "detectImportance" | "categorize" | "summaries" | "writingHelp">>;
   mcp?: Partial<Pick<McpSettings, "allowRead" | "allowDrafts" | "allowOrganize" | "allowContacts" | "allowRules">>;
   privacy?: Partial<PrivacySettings>;
   general?: Partial<GeneralSettings>;

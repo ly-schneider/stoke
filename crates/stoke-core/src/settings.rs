@@ -24,12 +24,12 @@ pub struct SettingsRuntime {
 }
 
 impl Settings {
-    /// Fills the runtime fields and derives `ai.enabled` (key stored and a feature on) and
-    /// `mcp.enabled` (a permission on).
+    /// Fills the runtime fields and derives `ai.enabled` (key stored, a feature on, region
+    /// requirement met) and `mcp.enabled` (a permission on).
     pub fn with_runtime(mut self, rt: &SettingsRuntime) -> Settings {
         self.ai.has_api_key = rt.has_api_key;
         self.ai.api_key_hint = rt.api_key_hint.clone();
-        self.ai.enabled = rt.has_api_key && self.ai.any_feature_on();
+        self.ai.enabled = rt.has_api_key && self.ai.any_feature_on() && self.ai.region_ok();
         self.mcp.connected = rt.mcp_connected;
         if let Some(cmd) = &rt.mcp_command {
             self.mcp.command = cmd.clone();
@@ -40,7 +40,8 @@ impl Settings {
 }
 use crate::util::month_key;
 
-/// OpenRouter model id used until the user picks another. WP-07 should confirm it.
+/// OpenRouter model id used until the user picks another. Checked on 2026-12-12: served in the
+/// EU region and by zero-retention endpoints.
 pub const DEFAULT_AI_MODEL: &str = "anthropic/claude-haiku-5.5";
 pub const DEFAULT_MCP_COMMAND: &str = "stoke mcp";
 
@@ -51,6 +52,8 @@ pub fn default_settings() -> Settings {
             has_api_key: false,
             api_key_hint: None,
             api_key_valid: None,
+            eu_only: true,
+            eu_available: None,
             model: DEFAULT_AI_MODEL.into(),
             detect_importance: true,
             categorize: true,
@@ -83,6 +86,7 @@ pub fn default_settings() -> Settings {
 }
 
 const API_KEY_VALID: &str = "ai.apiKeyValid";
+const EU_AVAILABLE: &str = "ai.euAvailable";
 
 /// Keys that are derived, runtime-only or read separately; stored values are ignored.
 const NOT_OVERLAID: &[&str] = &[
@@ -90,6 +94,7 @@ const NOT_OVERLAID: &[&str] = &[
     "ai.hasApiKey",
     "ai.apiKeyHint",
     API_KEY_VALID,
+    EU_AVAILABLE,
     "ai.classifiedThisMonth",
     "ai.costThisMonthUsd",
     "mcp.enabled",
@@ -102,10 +107,15 @@ fn load(conn: &Connection, now: i64) -> Result<Settings> {
     let mut stmt = conn.prepare_cached("SELECT key, value FROM settings")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
     let mut settings_valid = None;
+    let mut eu_available = None;
     for row in rows {
         let (key, raw) = row?;
         if key == API_KEY_VALID {
             settings_valid = serde_json::from_str::<Option<bool>>(&raw).ok().flatten();
+            continue;
+        }
+        if key == EU_AVAILABLE {
+            eu_available = serde_json::from_str::<Option<bool>>(&raw).ok().flatten();
             continue;
         }
         if NOT_OVERLAID.contains(&key.as_str()) {
@@ -137,7 +147,17 @@ fn load(conn: &Connection, now: i64) -> Result<Settings> {
     settings.ai.classified_this_month = classified;
     settings.ai.cost_this_month_usd = cost;
     settings.ai.api_key_valid = settings_valid;
+    settings.ai.eu_available = eu_available;
     Ok(settings.with_runtime(&SettingsRuntime::default()))
+}
+
+fn set_flag(conn: &Connection, key: &str, value: Option<bool>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, serde_json::to_string(&value)?],
+    )?;
+    Ok(())
 }
 
 fn flatten(patch: &SettingsPatch) -> Result<Vec<(String, Value)>> {
@@ -189,15 +209,24 @@ impl Store {
     }
 
     /// Stores the result of the last OpenRouter key check; `None` when the key changed or was
-    /// removed and has not been checked yet.
+    /// removed and has not been checked yet, which also forgets what was known about the EU
+    /// region.
     pub fn settings_set_api_key_valid(&self, valid: Option<bool>) -> Result<Settings> {
         let now = self.now();
         self.write(|tx| {
-            tx.execute(
-                "INSERT INTO settings (key, value) VALUES (?1, ?2)
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                params![API_KEY_VALID, serde_json::to_string(&valid)?],
-            )?;
+            set_flag(tx, API_KEY_VALID, valid)?;
+            if valid.is_none() {
+                set_flag(tx, EU_AVAILABLE, None)?;
+            }
+            load(tx, now)
+        })
+    }
+
+    /// Stores whether the key may use OpenRouter's EU region; `None` when not checked.
+    pub fn settings_set_eu_available(&self, available: Option<bool>) -> Result<Settings> {
+        let now = self.now();
+        self.write(|tx| {
+            set_flag(tx, EU_AVAILABLE, available)?;
             load(tx, now)
         })
     }
@@ -296,5 +325,37 @@ mod tests {
         .unwrap();
         let s = store.settings_update(&off).unwrap().with_runtime(&rt);
         assert!(!s.ai.enabled, "no feature on");
+    }
+
+    #[test]
+    fn eu_region_gates_ai() {
+        let store = Store::open_in_memory().unwrap();
+        let rt = SettingsRuntime {
+            has_api_key: true,
+            ..Default::default()
+        };
+        let s = store.settings_get().unwrap();
+        assert!(s.ai.eu_only, "EU-only is the default");
+        assert_eq!(s.ai.eu_available, None);
+        assert!(s.with_runtime(&rt).ai.enabled, "not checked yet: allowed");
+
+        store.settings_set_api_key_valid(Some(true)).unwrap();
+        let s = store.settings_set_eu_available(Some(false)).unwrap();
+        assert_eq!(s.ai.eu_available, Some(false));
+        assert!(!s.with_runtime(&rt).ai.enabled, "EU-only without EU access");
+
+        let patch: SettingsPatch =
+            serde_json::from_value(serde_json::json!({"ai": {"euOnly": false}})).unwrap();
+        let s = store.settings_update(&patch).unwrap();
+        assert!(!s.ai.eu_only);
+        assert_eq!(
+            s.ai.eu_available,
+            Some(false),
+            "a patch cannot change the check result"
+        );
+        assert!(s.with_runtime(&rt).ai.enabled);
+
+        let s = store.settings_set_api_key_valid(None).unwrap();
+        assert_eq!(s.ai.eu_available, None, "a new key forgets the old check");
     }
 }
