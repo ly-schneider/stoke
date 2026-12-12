@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { handleEvent } from "../../lib/query";
 import { renderApp } from "../../test/render";
-import { prepareMailHtml, linkMismatch } from "./prepareMail";
+import { MAIL_CSP, placeholderSize, prepareMailHtml } from "./prepareMail";
 
 async function list() {
   const box = await screen.findByRole("listbox", { name: "Unterhaltungen" });
@@ -75,12 +75,23 @@ describe("mailbox", () => {
     await waitFor(() => expect(jonasUnread()).toBe(true));
   });
 
-  it("shows the Später view in the sidebar and an error toast when a queued change fails", async () => {
+  it("shows Später only while something is snoozed", async () => {
     const user = userEvent.setup();
     renderApp();
+    const box = await list();
+    expect(screen.queryByRole("button", { name: "Später" })).not.toBeInTheDocument();
+    await user.keyboard("j");
+    await readerTitle("Offerte Website-Relaunch: zwei Rückfragen");
+    await user.click(screen.getByRole("button", { name: "Zurückstellen" }));
+    await user.click(screen.getByRole("menuitem", { name: /^Morgen/ }));
+    await waitFor(() => expect(within(box).queryByText("Jonas Brunner")).not.toBeInTheDocument());
+    await user.click(await screen.findByRole("button", { name: /^Später/ }));
+    expect(await within(box).findByText("Jonas Brunner")).toBeInTheDocument();
+  });
+
+  it("shows a failed queued change as an error toast", async () => {
+    renderApp();
     await list();
-    await user.click(screen.getByRole("button", { name: "Später" }));
-    expect(await screen.findByText("Nichts für später")).toBeInTheDocument();
     act(() => handleEvent({ type: "opFailed", accountId: 1, message: "Verschieben auf dem Server fehlgeschlagen." }));
     expect(await screen.findByText("Verschieben auf dem Server fehlgeschlagen.")).toBeInTheDocument();
   });
@@ -98,26 +109,48 @@ describe("mailbox", () => {
 });
 
 describe("mail html", () => {
-  it("swaps blocked images for tiles and marks cleaned links", () => {
-    const { srcdoc, light } = prepareMailHtml(
-      '<p>Hallo</p><img data-stoke-blocked alt="Bild" width="600" height="200"><a href="https://www.sbb.ch/x" data-stoke-cleaned="1">Fahrplan</a>',
-    );
-    expect(light).toBe(false);
-    expect(srcdoc).toContain('class="stoke-blocked"');
-    expect(srcdoc).toContain("Bild blockiert");
-    expect(srcdoc).toContain("sbb.ch · Tracking-Parameter entfernt");
-    expect(srcdoc).not.toContain("<script");
+  const placeholder =
+    '<span data-stoke-placeholder="blocked" style="display:inline-block;width:600px;aspect-ratio:600/200;max-width:100%;box-sizing:border-box;overflow:hidden" title="Zug">Zug</span>';
+  const cleanedLink =
+    '<a href="https://www.sbb.ch/x" data-stoke-cleaned="true" data-stoke-host="www.sbb.ch" target="_blank" rel="noopener noreferrer">Fahrplan</a>';
+
+  it("wraps mail in its own CSP and a no-referrer policy", () => {
+    const { srcdoc } = prepareMailHtml("<p>Hallo</p>");
+    expect(srcdoc).toContain(`<meta http-equiv="Content-Security-Policy" content="${MAIL_CSP}">`);
+    expect(MAIL_CSP).toContain("default-src 'none'");
+    expect(MAIL_CSP).toContain("img-src stoke-remote: stoke-att: data:");
+    expect(srcdoc).toContain('<meta name="referrer" content="no-referrer">');
+  });
+
+  it("turns sanitiser placeholders into tiles and keeps the alt text for screen readers", () => {
+    const doc = new DOMParser().parseFromString(prepareMailHtml(`<p>Hallo</p>${placeholder}`).srcdoc, "text/html");
+    const tile = doc.querySelector("[data-stoke-placeholder]")!;
+    expect(tile.getAttribute("aria-label")).toBe("Bild blockiert: Zug");
+    expect(tile.textContent).toBe("Zug");
+    expect(tile.getAttribute("style")).toBe("width:100%;height:130px;box-sizing:border-box");
+  });
+
+  it("keeps the sanitiser's sizing inside mail with its own layout", () => {
+    const html = `<table bgcolor="#fff"><tr><td>${placeholder}</td></tr></table>`;
+    const doc = new DOMParser().parseFromString(prepareMailHtml(html).srcdoc, "text/html");
+    expect(doc.querySelector("[data-stoke-placeholder]")!.getAttribute("style")).toContain("aspect-ratio:600/200");
+  });
+
+  it("reads placeholder sizes from width with aspect ratio or explicit height", () => {
+    expect(placeholderSize("display:inline-block;width:600px;aspect-ratio:600/200")).toEqual({ width: 600, height: 200 });
+    expect(placeholderSize("display:inline-block;width:24px;height:24px")).toEqual({ width: 24, height: 24 });
+    expect(placeholderSize("display:inline-block;width:50%")).toEqual({ width: null, height: null });
+  });
+
+  it("adds the tracking pill only to links the sanitiser cleaned", () => {
+    const { srcdoc } = prepareMailHtml(`${cleanedLink} <a href="https://github.com" data-stoke-host="github.com">GitHub</a>`);
+    const hints = new DOMParser().parseFromString(srcdoc, "text/html").querySelectorAll("span.stoke-link-hint");
+    expect([...hints].map((h) => h.textContent)).toEqual(["sbb.ch · Tracking-Parameter entfernt"]);
   });
 
   it("puts mail with its own backgrounds on a light card", () => {
     expect(prepareMailHtml('<table bgcolor="#f6f9fc"><tr><td>x</td></tr></table>').light).toBe(true);
     expect(prepareMailHtml('<div style="background-color: #fff">x</div>').light).toBe(true);
     expect(prepareMailHtml('<div style="background: transparent">x</div>').light).toBe(false);
-  });
-
-  it("warns when link text names another site than the target", () => {
-    expect(linkMismatch("www.ubs.com", "https://login.evil.example/ubs")).toBe("login.evil.example");
-    expect(linkMismatch("sbb.ch", "https://www.sbb.ch/fahrplan")).toBeNull();
-    expect(linkMismatch("Hier klicken", "https://example.org")).toBeNull();
   });
 });

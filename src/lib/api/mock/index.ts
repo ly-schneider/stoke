@@ -24,7 +24,7 @@ import type {
   ThreadQuery,
   ThreadSummary,
 } from "../types";
-import { createFixtures, makeSnippet, quoteBlock, type ActivityRec, type MockState, type MsgRec } from "./fixtures";
+import { AI_MODELS, createFixtures, makeSnippet, quoteBlock, stripQuote, type ActivityRec, type MockState, type MsgRec } from "./fixtures";
 import { rewrite } from "./rewrite";
 
 export interface MockOptions {
@@ -217,6 +217,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       summary: s.settings.ai.enabled && s.settings.ai.summaries ? m.summary : null,
       logoDomain: t.logoDomain,
       senderVerified: m.senderVerified,
+      draftId: m.draft && s.drafts.has(m.id) ? m.id : null,
       body: {
         html: allowed && m.htmlLoaded ? m.htmlLoaded : m.html,
         text: m.text,
@@ -337,7 +338,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     m.bcc = d.bcc;
     m.subject = d.subject;
     m.html = d.bodyHtml;
-    m.snippet = makeSnippet(null, d.bodyHtml.replace(/<div data-stoke-quote[\s\S]*$/, ""));
+    m.snippet = makeSnippet(null, stripQuote(d.bodyHtml));
     m.date = d.updatedAt;
     m.attachments = d.attachments.map((a) => ({ ...a, inline: false }));
     if (m.accountId !== d.accountId) {
@@ -376,6 +377,15 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
   ];
   let attachCounter = 0;
 
+  /** enabled is derived, as in the backend: a key plus any feature for the AI, any permission for MCP. */
+  function derive(next: Settings): Settings {
+    const ai = next.ai;
+    const mcp = next.mcp;
+    const aiOn = ai.hasApiKey && (ai.detectImportance || ai.categorize || ai.summaries || ai.writingHelp);
+    const mcpOn = mcp.allowRead || mcp.allowDrafts || mcp.allowOrganize || mcp.allowContacts || mcp.allowRules;
+    return { ...next, ai: { ...ai, enabled: aiOn }, mcp: { ...mcp, enabled: mcpOn, connected: mcpOn && mcp.connected } };
+  }
+
   // ---------- API ----------
 
   const impl: StokeApi = {
@@ -386,6 +396,8 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       }));
     },
     async accountTest(input, password) {
+      if (password === null && !s.accounts.some((a) => a.email === input.email && !hidden.has(a.id)))
+        throw new ApiError("Für diese Adresse ist kein Passwort gespeichert.");
       checkLogin(input, password);
     },
     async accountAdd(input, password) {
@@ -648,6 +660,32 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       return { ...c, accountIds: c.accountIds.filter((a) => !hidden.has(a)), recent, ruleIds };
     },
 
+    async contactCreate(input) {
+      const email = input.email.trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new ApiError("Die E-Mail-Adresse ist ungültig.");
+      if (contactByEmail(email)) throw new ApiError("Diesen Kontakt gibt es schon.");
+      const c = {
+        id: Math.max(...s.contacts.map((x) => x.id)) + 1,
+        name: input.name.trim() || email,
+        email,
+        kind: "person" as const,
+        company: input.company?.trim() || null,
+        phone: input.phone?.trim() || null,
+        logoDomain: null,
+        important: false,
+        blocked: false,
+        spam: false,
+        trustImages: false,
+        messageCount: 0,
+        firstSeen: Date.now(),
+        lastSeen: null,
+        accountIds: [],
+      };
+      s.contacts.push(c);
+      const { accountIds: _ignored, ...contact } = c;
+      return contact;
+    },
+
     async contactUpdate(id, patch) {
       const c = s.contacts.find((x) => x.id === id);
       if (!c) throw new ApiError("Kontakt nicht gefunden.");
@@ -806,6 +844,10 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       mailChanged(d.accountId);
     },
 
+    async aiModels() {
+      return AI_MODELS;
+    },
+
     async aiRewrite(request: RewriteRequest) {
       const ai = s.settings.ai;
       if (!ai.enabled || !ai.writingHelp) throw new ApiError("Die Schreibhilfe ist ausgeschaltet.");
@@ -834,20 +876,28 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     },
     async settingsUpdate(patch) {
       const cur = s.settings;
-      const next: Settings = {
+      s.settings = derive({
         ai: { ...cur.ai, ...patch.ai },
         mcp: { ...cur.mcp, ...patch.mcp },
         privacy: { ...cur.privacy, ...patch.privacy },
         general: { ...cur.general, ...patch.general },
-      };
-      if (!next.mcp.enabled) next.mcp.connected = false;
-      s.settings = next;
+      });
       emit({ type: "settingsChanged" });
-      return next;
+      return s.settings;
     },
     async settingsSetOpenRouterKey(key) {
-      if (key !== null && !/^sk-or-/.test(key.trim())) throw new ApiError("Das sieht nicht nach einem OpenRouter-Schlüssel aus.");
-      s.settings = { ...s.settings, ai: { ...s.settings.ai, hasApiKey: key !== null } };
+      const k = key?.trim() ?? null;
+      if (k !== null && !/^sk-or-/.test(k)) throw new ApiError("Das sieht nicht nach einem OpenRouter-Schlüssel aus.");
+      s.settings = derive({
+        ...s.settings,
+        ai: {
+          ...s.settings.ai,
+          hasApiKey: k !== null,
+          apiKeyHint: k ? k.slice(-4) : null,
+          // The mock "checks" the key against OpenRouter by its shape.
+          apiKeyValid: k ? /^sk-or-v1-[A-Za-z0-9]{16,}$/.test(k) : null,
+        },
+      });
       emit({ type: "settingsChanged" });
       return s.settings;
     },

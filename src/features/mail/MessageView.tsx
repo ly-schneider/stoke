@@ -14,13 +14,14 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Fragment } from "react";
 import { SenderAvatar } from "../../components/Avatar";
 import { Button, cn, IconButton, Pill } from "../../components/ui";
-import { api, errorMessage, type Address, type Attachment, type Category, type MessageDetail } from "../../lib/api";
+import { api, errorMessage, type Address, type Attachment, type Category, type Id, type MessageDetail } from "../../lib/api";
 import { displayName, domainOf, formatBytes, fullDate, plural, relativeTime } from "../../lib/format";
 import { openExternal } from "../../lib/links";
 import { keys, queryClient } from "../../lib/query";
 import { toast } from "../../lib/store";
 import { openDraft, openNewCompose } from "../compose/openCompose";
 import { MailFrame, type LinkTarget } from "./MailFrame";
+import { hostOf } from "./prepareMail";
 
 const CATEGORY_LABEL: Partial<Record<Category, string>> = {
   newsletter: "Newsletter",
@@ -121,7 +122,7 @@ function PlainText({ text, onLink }: { text: string; onLink: (l: LinkTarget) => 
                   key={j}
                   type="button"
                   className="font-semibold text-ink-primary hover:underline"
-                  onClick={() => onLink({ href: part, text: part })}
+                  onClick={() => onLink({ href: part, text: part, host: hostOf(part), mismatch: false })}
                 >
                   {part}
                 </button>
@@ -227,8 +228,8 @@ export function CollapsedMessage({ m, onExpand }: { m: MessageDetail; onExpand: 
   );
 }
 
-export function DraftRow({ m }: { m: MessageDetail }) {
-  const { data: draft } = useQuery({ queryKey: keys.draft(m.id), queryFn: () => api.draftGet(m.id), staleTime: 5_000 });
+export function DraftRow({ m, draftId }: { m: MessageDetail; draftId: Id }) {
+  const { data: draft } = useQuery({ queryKey: keys.draft(draftId), queryFn: () => api.draftGet(draftId), staleTime: 5_000 });
   const to = m.to.map(displayName).join(", ");
   return (
     <div className="flex items-center gap-3 rounded-card bg-raised py-3 pr-3 pl-4">
@@ -244,7 +245,7 @@ export function DraftRow({ m }: { m: MessageDetail }) {
           {draft?.sendAt ? `Wird gesendet: ${fullDate(draft.sendAt)}` : `Zuletzt bearbeitet ${relativeTime(draft?.updatedAt ?? m.date)}`}
         </div>
       </div>
-      <Button variant="soft" onClick={() => void openDraft(m.id)}>
+      <Button variant="soft" onClick={() => void openDraft(draftId)}>
         Weiter bearbeiten
       </Button>
     </div>

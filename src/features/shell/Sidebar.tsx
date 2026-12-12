@@ -177,7 +177,8 @@ export function Sidebar() {
   const screen = useUi((s) => s.screen);
   const view = useUi((s) => s.view);
   const expanded = useUi((s) => s.expandedAccounts);
-  // Folders carry no snoozed count, so the row asks the view itself.
+  // The approved design has four unified rows; "Später" joins them only while
+  // something is snoozed (or its view is open). Folders carry no snoozed count.
   const snoozed = useQuery({
     queryKey: keys.snoozedCount,
     queryFn: () => api.threadsList({ view: { kind: "unified", role: "snoozed" }, filter: "all", limit: 1, cursor: null }),
@@ -212,18 +213,20 @@ export function Sidebar() {
       </button>
 
       <div className="mt-[18px] flex flex-col gap-0.5">
-        {UNIFIED.map((u) => (
-          <NavRow
-            key={u.role}
-            icon={u.icon}
-            label={u.label}
-            count={
-              u.role === "inbox" ? counts.inbox : u.role === "drafts" ? counts.drafts : u.role === "snoozed" ? snoozed.data : undefined
-            }
-            selected={screen === "mail" && sameView(view, { kind: "unified", role: u.role })}
-            onClick={() => openView({ kind: "unified", role: u.role })}
-          />
-        ))}
+        {UNIFIED.filter((u) => u.role !== "snoozed" || (snoozed.data ?? 0) > 0 || sameView(view, { kind: "unified", role: "snoozed" })).map(
+          (u) => (
+            <NavRow
+              key={u.role}
+              icon={u.icon}
+              label={u.label}
+              count={
+                u.role === "inbox" ? counts.inbox : u.role === "drafts" ? counts.drafts : u.role === "snoozed" ? snoozed.data : undefined
+              }
+              selected={screen === "mail" && sameView(view, { kind: "unified", role: u.role })}
+              onClick={() => openView({ kind: "unified", role: u.role })}
+            />
+          ),
+        )}
       </div>
 
       <div className="mt-5 mb-2 pl-2.5 text-caption font-normal text-ink-tertiary">Konten</div>

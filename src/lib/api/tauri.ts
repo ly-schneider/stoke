@@ -34,6 +34,7 @@ export function createTauriApi(): StokeApi {
 
     contactsList: (filter, query) => call("contacts_list", { filter, query }),
     contactGet: (id) => call("contact_get", { id }),
+    contactCreate: (input) => call("contact_create", { input }),
     contactUpdate: (id, patch) => call("contact_update", { id, patch }),
 
     draftCreate: (mode, accountId, sourceMessageId) => call("draft_create", { mode, accountId, sourceMessageId }),
@@ -45,6 +46,7 @@ export function createTauriApi(): StokeApi {
     draftSend: (id, sendAt) => call("draft_send", { id, sendAt }),
 
     aiRewrite: (request) => call("ai_rewrite", { request }),
+    aiModels: () => call("ai_models"),
 
     rulesList: () => call("rules_list"),
     ruleSave: (input) => call("rule_save", { input }),

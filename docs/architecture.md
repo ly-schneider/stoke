@@ -50,12 +50,23 @@ The user's own thread actions are recorded the same way so the UI can offer undo
 - Sender logos are served by `stoke-logo://localhost/<domain>`: fetched once in Rust, cached on disk.
 - The UI shows mail HTML in an iframe with `sandbox` and no `allow-scripts`. Links open in the default browser after cleaning.
 - Unsubscribe uses RFC 8058 one-click POST when the sender supports it, then `mailto:`, then the cleaned link.
+- The sanitiser marks its output for the frontend, and strips any `data-*` attribute a sender supplied so these cannot be faked:
+  - a blocked or missing image becomes `<span data-stoke-placeholder="blocked|missing">` carrying the image's size;
+  - a link gets `data-stoke-host` (the real destination), `data-stoke-mismatch="true"` when its text names another site, and `data-stoke-cleaned="true"` when tracking parameters or a redirect wrapper were removed.
+- Quoted mail in a reply or forward is a `<blockquote type="cite">`.
+- The frontend wraps mail HTML for the iframe with its own CSP (`default-src 'none'; img-src stoke-remote: stoke-att: data:; style-src 'unsafe-inline'; font-src 'self'`) and a `no-referrer` meta as a second line of defence, and catches link clicks itself. `font-src 'self'` only lets the frame use the Figtree files bundled with the app; it reaches nothing outside the app's own origin.
 - Draft bodies are untrusted too: MCP and other mail apps can write them. The app sanitises `Draft.bodyHtml` before the compose view loads it.
 - A message whose body is not downloaded yet is returned at once with `body.pending` set; the read path never waits for the network.
 
 ## AI
 
 Heuristics run first and are free: `List-Unsubscribe` or `List-Id` means newsletter; `noreply` senders and `Auto-Submitted` mean notification; a known contact you have written to means person. Only mail the heuristics cannot place goes to OpenRouter, and only if the user enabled it. The request carries sender, subject and a trimmed text body, nothing else. The key is in the Keychain.
+
+Routing (checked against the live API on 2026-12-12):
+
+- Requests go to OpenRouter's EU region, `https://eu.openrouter.ai/api/v1`, with `provider: { zdr: true, data_collection: "deny" }`. OpenRouter then refuses the request when no zero-retention endpoint in Europe (EU/EEA, UK, Switzerland) can serve it. Stoke never falls back to another region on its own.
+- The EU region needs an OpenRouter Business or Enterprise plan and costs about 10% more. When the stored key cannot use it, the app says so; the user may then switch EU-only off, which keeps zero retention but drops the region guarantee.
+- `aiModels` is built from two public lists, not from a table in the code: `eu.openrouter.ai/api/v1/models` (models served in the EU region) and `openrouter.ai/api/v1/endpoints/zdr` (endpoints with zero retention, `safety_retention: false`). A pill in the UI is shown only when the lists say so.
 
 ## MCP
 

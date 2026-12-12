@@ -23,6 +23,7 @@ import {
   githubHtml,
   infomaniakHtml,
   newsletterHtml,
+  spamHtml,
   sbbHtml,
   sbbHtmlLoaded,
   stripeHtml,
@@ -189,6 +190,11 @@ function stripHtml(html: string): string {
 export function makeSnippet(text: string | null, html: string | null): string {
   const plain = text ? text.replace(/\s+/g, " ").trim() : html ? stripHtml(html) : "";
   return plain.slice(0, 160);
+}
+
+/** Drops the quoted original ("Am … schrieb …:" plus the cite blockquote) from draft HTML. */
+export function stripQuote(html: string): string {
+  return html.replace(/(<p>[^<]*:<\/p>\s*)?<blockquote type="cite">[\s\S]*$/, "");
 }
 
 export function textToHtml(text: string): string {
@@ -383,6 +389,8 @@ export function defaultSettings(): Settings {
     ai: {
       enabled: true,
       hasApiKey: true,
+      apiKeyHint: "3f9a",
+      apiKeyValid: true,
       model: "mistralai/mistral-small-3.2-24b-instruct",
       detectImportance: true,
       categorize: true,
@@ -902,7 +910,9 @@ export function createFixtures(now = Date.now()): MockState {
       {
         from: p(BLOCKED[1][0], BLOCKED[1][1]),
         date: at(-2, "03:12", now),
-        text: "Herzlichen Glückwunsch, klicken Sie hier, um Ihren Preis abzuholen.",
+        html: spamHtml,
+        privacy: { trackersBlocked: 1, imagesBlocked: 1, linksCleaned: 0 },
+        verified: false,
       },
     ],
   });
@@ -1153,7 +1163,14 @@ export function quoteBlock(m: MsgRec): string {
   const time = d.toLocaleTimeString("de-CH", { hour: "2-digit", minute: "2-digit" });
   const who = m.from.name ? `${m.from.name} &lt;${m.from.email}&gt;` : m.from.email;
   const quoted = m.text ? textToHtml(m.text) : (m.html ?? "");
-  return `<div data-stoke-quote=""><p>Am ${date} um ${time} schrieb ${who}:</p><blockquote type="cite">${quoted}</blockquote></div>`;
+  return `<p>Am ${date} um ${time} schrieb ${who}:</p><blockquote type="cite">${quoted}</blockquote>`;
 }
 
 export const SELF = me;
+
+/** The models offered in the mock, with privacy flags as the backend would verify them. */
+export const AI_MODELS = [
+  { id: "mistralai/mistral-small-3.2-24b-instruct", name: "Mistral Small", euHosted: true, zeroRetention: true },
+  { id: "mistralai/mistral-medium-3.1", name: "Mistral Medium", euHosted: true, zeroRetention: true },
+  { id: "google/gemini-2.5-flash-lite", name: "Gemini Flash Lite", euHosted: false, zeroRetention: false },
+];

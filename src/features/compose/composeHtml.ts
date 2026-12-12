@@ -35,10 +35,16 @@ export function sanitizeComposeHtml(html: string): string {
 export function splitQuote(html: string): { body: string; quote: string } {
   const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
   const root = doc.body.firstElementChild as HTMLElement;
-  const quote = root.querySelector(":scope > [data-stoke-quote]") ?? root.querySelector(":scope > blockquote[type='cite']");
-  if (!quote) return { body: html, quote: "" };
-  const quoteHtml = quote.outerHTML;
-  quote.remove();
+  const cites = root.querySelectorAll(":scope > blockquote[type='cite']");
+  const cite = cites[cites.length - 1];
+  if (!cite) return { body: html, quote: "" };
+  // The attribution line ("Am … schrieb …:") belongs to the quote.
+  const before = cite.previousElementSibling;
+  const start = before && /:\s*$/.test(before.textContent ?? "") ? before : cite;
+  const quoted: Element[] = [];
+  for (let el: Element | null = start; el; el = el.nextElementSibling) quoted.push(el);
+  const quoteHtml = quoted.map((el) => el.outerHTML).join("");
+  quoted.forEach((el) => el.remove());
   return { body: root.innerHTML, quote: quoteHtml };
 }
 

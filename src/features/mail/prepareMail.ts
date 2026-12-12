@@ -7,6 +7,13 @@ export interface PreparedMail {
   light: boolean;
 }
 
+/**
+ * Second line of defence around the sanitised HTML (docs/architecture.md).
+ * font-src 'self' is the one addition: it lets the iframe use the bundled
+ * Figtree, so simple mail reads in the app's type.
+ */
+export const MAIL_CSP = "default-src 'none'; img-src stoke-remote: stoke-att: data:; style-src 'unsafe-inline'; font-src 'self'";
+
 // Phosphor "Image" and "Link" (regular), drawn into the mail document because
 // it has no access to the app's icon components.
 const IMAGE_ICON =
@@ -19,6 +26,7 @@ function iconUrl(path: string, color: string): string {
   return `url("data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}")`;
 }
 
+/** The iframe cannot see the app's CSS variables, so their values are copied in. */
 function tokens() {
   const style = typeof document !== "undefined" ? getComputedStyle(document.documentElement) : null;
   const v = (name: string, fallback: string) => style?.getPropertyValue(name).trim() || fallback;
@@ -46,15 +54,28 @@ export function hasOwnBackground(doc: Document): boolean {
   return false;
 }
 
-function blockedHeight(img: Element): number {
-  const h = Number(img.getAttribute("height"));
-  if (!Number.isFinite(h) || h <= 0) return 130;
-  return Math.round(Math.min(260, Math.max(96, h * 0.65)));
+/** The natural size of the image a placeholder stands for, read from the sanitiser's inline style. */
+export function placeholderSize(style: string): { width: number | null; height: number | null } {
+  const px = (prop: string) => {
+    const m = style.match(new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([\\d.]+)px`, "i"));
+    return m ? Number(m[1]) : null;
+  };
+  const width = px("width");
+  let height = px("height");
+  const ratio = style.match(/aspect-ratio\s*:\s*([\d.]+)\s*\/\s*([\d.]+)/i);
+  if (height === null && ratio && width !== null) height = (width * Number(ratio[2])) / Number(ratio[1]);
+  return { width, height };
 }
 
-function hostOf(href: string): string | null {
+const SMALL_IMAGE = 120;
+
+export function displayHost(host: string): string {
+  return host.replace(/^www\./, "");
+}
+
+export function hostOf(href: string): string | null {
   try {
-    return new URL(href).hostname.replace(/^www\./, "");
+    return new URL(href).hostname || null;
   } catch {
     return null;
   }
@@ -65,18 +86,25 @@ function css(light: boolean): string {
   const fonts = `
 @font-face{font-family:"Figtree Variable";font-style:normal;font-display:swap;font-weight:300 900;src:url(${figtreeLatin}) format("woff2-variations");unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 @font-face{font-family:"Figtree Variable";font-style:normal;font-display:swap;font-weight:300 900;src:url(${figtreeLatinExt}) format("woff2-variations");unicode-range:U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF}`;
+  // Placeholders keep the alt text in the DOM for screen readers; visually they show the tile label.
   const shared = `
 html,body{margin:0;padding:0}
 body{-webkit-font-smoothing:antialiased;overflow-wrap:anywhere;overflow:hidden}
 img{max-width:100%;height:auto}
 table{max-width:100%}
-.stoke-blocked{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;margin:0 0 16px;border-radius:16px;background:${t.raised} !important;color:${t.tertiary} !important;font:500 12px/16px "Figtree Variable",system-ui,sans-serif}
-.stoke-blocked::before{content:"";width:18px;height:18px;background:${iconUrl(IMAGE_ICON, t.tertiary)} center/contain no-repeat}
-.stoke-link-hint{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px;margin-left:12px;border-radius:999px;background:${t.raised} !important;color:${t.tertiary} !important;font:500 12px/16px "Figtree Variable",system-ui,sans-serif;vertical-align:1px;white-space:nowrap}
+[data-stoke-placeholder]{display:inline-flex !important;flex-direction:column;align-items:center;justify-content:center;gap:8px;vertical-align:top;border-radius:16px;background:${t.raised} !important;color:transparent !important;font-size:0 !important;line-height:0 !important;text-decoration:none !important}
+[data-stoke-placeholder]::before{content:"";width:18px;height:18px;flex:none;background:${iconUrl(IMAGE_ICON, t.tertiary)} center/contain no-repeat}
+[data-stoke-placeholder]::after{content:"Bild blockiert";font:500 12px/16px "Figtree Variable",system-ui,sans-serif;color:${t.tertiary}}
+[data-stoke-placeholder="missing"]::after{content:"Bild fehlt"}
+[data-stoke-placeholder].stoke-small{border-radius:6px}
+[data-stoke-placeholder].stoke-small::after{content:none}
+[data-stoke-placeholder].stoke-small::before{width:12px;height:12px}
+.stoke-link-hint{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px;margin-left:12px;border-radius:999px;background:${t.raised} !important;color:${t.tertiary} !important;font:500 12px/16px "Figtree Variable",system-ui,sans-serif;vertical-align:1px;white-space:nowrap;text-decoration:none !important}
 .stoke-link-hint::before{content:"";width:12px;height:12px;background:${iconUrl(LINK_ICON, t.tertiary)} center/contain no-repeat}`;
   if (light) {
     return `${fonts}${shared}
-body{font:15px/1.5 "Figtree Variable",system-ui,sans-serif;color:${t.inverse};background:transparent}`;
+body{font:15px/1.5 "Figtree Variable",system-ui,sans-serif;color:${t.inverse};background:transparent}
+.stoke-link-hint{background:color-mix(in srgb, ${t.inverse} 7%, transparent) !important;color:color-mix(in srgb, ${t.inverse} 62%, transparent) !important}`;
   }
   return `${fonts}${shared}
 body{font:400 15px/24px "Figtree Variable",system-ui,sans-serif;color:${t.secondary};background:transparent}
@@ -89,52 +117,53 @@ h1,h2{font-size:20px !important;line-height:26px !important;font-weight:500 !imp
 h3,h4,h5,h6{font-size:15px !important;line-height:20px !important;font-weight:600 !important;margin:15px 0 17px;color:${t.primary} !important}
 b,strong{font-weight:600;color:${t.primary} !important}
 a{color:${t.primary} !important;font-weight:600;text-decoration:none}
-a:hover{text-decoration:underline;text-underline-offset:3px}
 blockquote{margin:0 0 16px;padding:0 0 0 14px;border-left:2px solid ${t.active} !important}
 hr{border:0;border-top:1px solid ${t.active} !important;margin:24px 0}
 img{border-radius:12px}
+[data-stoke-placeholder]:not(.stoke-small){display:flex !important;margin:0 0 16px}
 .stoke-link-hint{font-weight:500}`;
 }
 
+/**
+ * Turns sanitised mail HTML into a self-contained iframe document. The
+ * sanitiser's markers (docs/architecture.md) drive the presentation:
+ * placeholders become tiles, cleaned links get the "Tracking-Parameter
+ * entfernt" pill.
+ */
 export function prepareMailHtml(html: string): PreparedMail {
   const doc = new DOMParser().parseFromString(html, "text/html");
-
-  for (const img of doc.querySelectorAll("img[data-stoke-blocked]")) {
-    const tile = doc.createElement("div");
-    tile.className = "stoke-blocked";
-    tile.setAttribute("role", "img");
-    const alt = img.getAttribute("alt");
-    tile.setAttribute("aria-label", alt ? `Bild blockiert: ${alt}` : "Bild blockiert");
-    tile.style.height = `${blockedHeight(img)}px`;
-    tile.textContent = "Bild blockiert";
-    img.replaceWith(tile);
-  }
-
   const light = hasOwnBackground(doc);
 
-  for (const a of doc.querySelectorAll<HTMLAnchorElement>("a[data-stoke-cleaned]")) {
-    const host = hostOf(a.getAttribute("href") ?? "");
-    if (!host) continue;
+  for (const ph of doc.querySelectorAll<HTMLElement>("[data-stoke-placeholder]")) {
+    const { width, height } = placeholderSize(ph.getAttribute("style") ?? "");
+    const small = (width !== null && width < SMALL_IMAGE) || (height !== null && height < 48);
+    if (small) {
+      ph.classList.add("stoke-small");
+    } else if (!light) {
+      // In adopted mail the tile spans the text column, like the design, at a calmer height.
+      const tile = height === null ? 130 : Math.round(Math.min(260, Math.max(96, height * 0.65)));
+      ph.setAttribute("style", `width:100%;height:${tile}px;box-sizing:border-box`);
+    }
+    const label = ph.getAttribute("data-stoke-placeholder") === "missing" ? "Bild fehlt" : "Bild blockiert";
+    const alt = ph.textContent?.trim();
+    ph.setAttribute("role", "img");
+    ph.setAttribute("aria-label", alt ? `${label}: ${alt}` : label);
+  }
+
+  for (const a of doc.querySelectorAll<HTMLAnchorElement>('a[data-stoke-cleaned="true"][data-stoke-host]')) {
     const hint = doc.createElement("span");
     hint.className = "stoke-link-hint";
-    hint.textContent = `${host} · Tracking-Parameter entfernt`;
+    hint.setAttribute("aria-hidden", "true");
+    hint.textContent = `${displayHost(a.getAttribute("data-stoke-host")!)} · Tracking-Parameter entfernt`;
     a.after(hint);
   }
 
-  const srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta name="color-scheme" content="${light ? "light" : "dark"}"><style>${css(light)}</style></head><body>${doc.body.innerHTML}</body></html>`;
-  return { srcdoc, light };
+  const head = [
+    `<meta charset="utf-8">`,
+    `<meta http-equiv="Content-Security-Policy" content="${MAIL_CSP}">`,
+    `<meta name="referrer" content="no-referrer">`,
+    `<meta name="color-scheme" content="${light ? "light" : "dark"}">`,
+    `<style>${css(light)}</style>`,
+  ].join("");
+  return { srcdoc: `<!doctype html><html><head>${head}</head><body>${doc.body.innerHTML}</body></html>`, light };
 }
-
-/** Link text that names a different site than the target is a classic phishing trick. */
-export function linkMismatch(text: string, href: string): string | null {
-  const target = hostOf(href);
-  const shown = text
-    .trim()
-    .match(/^(?:https?:\/\/)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?:[/?#]|$)/i)?.[1]
-    ?.toLowerCase()
-    .replace(/^www\./, "");
-  if (!target || !shown) return null;
-  return target === shown || target.endsWith(`.${shown}`) ? null : target;
-}
-
-export { hostOf };

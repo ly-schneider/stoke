@@ -180,6 +180,8 @@ export interface MessageDetail {
   logoDomain: string | null;
   /** True when DKIM or SPF passed according to the receiving server. */
   senderVerified: boolean;
+  /** Set when this message is an editable draft: open it with draftGet(draftId). */
+  draftId: Id | null;
   body: MessageBody;
   privacy: PrivacyReport;
   attachments: Attachment[];
@@ -243,6 +245,13 @@ export interface ContactDetail extends Contact {
   accountIds: Id[];
   recent: ThreadSummary[];
   ruleIds: Id[];
+}
+
+export interface ContactInput {
+  name: string;
+  email: string;
+  company: string | null;
+  phone: string | null;
 }
 
 export interface ContactPatch {
@@ -349,9 +358,23 @@ export interface RuleInput {
 
 // ---------- Settings ----------
 
+export interface AiModel {
+  /** OpenRouter model id. */
+  id: string;
+  name: string;
+  /** Only true when verified for this model and provider; the UI shows the pill only then. */
+  euHosted: boolean;
+  zeroRetention: boolean;
+}
+
 export interface AiSettings {
+  /** Derived: true when a key is stored and at least one feature below is on. Not patchable. */
   enabled: boolean;
   hasApiKey: boolean;
+  /** Last four characters of the stored key, for display. */
+  apiKeyHint: string | null;
+  /** Result of the last check against OpenRouter. Null when not checked yet. */
+  apiKeyValid: boolean | null;
   model: string;
   detectImportance: boolean;
   categorize: boolean;
@@ -362,6 +385,7 @@ export interface AiSettings {
 }
 
 export interface McpSettings {
+  /** Derived: true when at least one permission below is on. Not patchable. */
   enabled: boolean;
   allowRead: boolean;
   allowDrafts: boolean;
@@ -393,8 +417,8 @@ export interface Settings {
 }
 
 export interface SettingsPatch {
-  ai?: Partial<Pick<AiSettings, "enabled" | "model" | "detectImportance" | "categorize" | "summaries" | "writingHelp">>;
-  mcp?: Partial<Pick<McpSettings, "enabled" | "allowRead" | "allowDrafts" | "allowOrganize" | "allowContacts" | "allowRules">>;
+  ai?: Partial<Pick<AiSettings, "model" | "detectImportance" | "categorize" | "summaries" | "writingHelp">>;
+  mcp?: Partial<Pick<McpSettings, "allowRead" | "allowDrafts" | "allowOrganize" | "allowContacts" | "allowRules">>;
   privacy?: Partial<PrivacySettings>;
   general?: Partial<GeneralSettings>;
 }
@@ -461,7 +485,8 @@ export type StokeEvent =
 /** Each method is one Tauri command with the snake_case name (threadsList -> threads_list). */
 export interface StokeApi {
   accountsList(): Promise<Account[]>;
-  accountTest(input: AccountInput, password: string): Promise<void>;
+  /** password null tests with the password already stored for the account with this address. */
+  accountTest(input: AccountInput, password: string | null): Promise<void>;
   accountAdd(input: AccountInput, password: string): Promise<Account>;
   accountUpdate(id: Id, input: AccountInput, password: string | null): Promise<Account>;
   accountRemove(id: Id): Promise<void>;
@@ -481,6 +506,7 @@ export interface StokeApi {
 
   contactsList(filter: ContactFilter, query: string | null): Promise<Contact[]>;
   contactGet(id: Id): Promise<ContactDetail>;
+  contactCreate(input: ContactInput): Promise<Contact>;
   contactUpdate(id: Id, patch: ContactPatch): Promise<Contact>;
 
   /** Creates a draft, prefilled for reply and forward. accountId null picks the default account. */
@@ -495,6 +521,8 @@ export interface StokeApi {
   draftSend(id: Id, sendAt: UnixMs | null): Promise<void>;
 
   aiRewrite(request: RewriteRequest): Promise<string>;
+  /** The models the user can pick, with the privacy properties the backend has verified. */
+  aiModels(): Promise<AiModel[]>;
 
   rulesList(): Promise<Rule[]>;
   ruleSave(input: RuleInput): Promise<Rule>;

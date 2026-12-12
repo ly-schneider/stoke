@@ -28,9 +28,9 @@ import { openExternal } from "../../lib/links";
 import { actionTargets, folderLabel, runThreadAction } from "../../lib/mailActions";
 import { findCachedThread, keys, useAccounts, useFolders, useSettings, useThread, useThreads } from "../../lib/query";
 import { toast, ui, useUi } from "../../lib/store";
-import { htmlToText } from "../compose/composeHtml";
+import { htmlToText, splitQuote } from "../compose/composeHtml";
 import { openDraft, openReplyCompose } from "../compose/openCompose";
-import { hostOf, linkMismatch } from "./prepareMail";
+import { displayHost } from "./prepareMail";
 import { CollapsedMessage, DraftRow, MessageView } from "./MessageView";
 import type { LinkTarget } from "./MailFrame";
 
@@ -171,8 +171,8 @@ function Toolbar({ thread, messages }: { thread: ThreadSummary | undefined; mess
 
 function LinkHint({ link }: { link: LinkTarget | null }) {
   if (!link) return null;
-  const host = hostOf(link.href);
-  const mismatch = linkMismatch(link.text, link.href);
+  const host = link.host ? displayHost(link.host) : null;
+  const mismatch = link.mismatch && host;
   return (
     <div
       className={cn(
@@ -183,7 +183,7 @@ function LinkHint({ link }: { link: LinkTarget | null }) {
       {mismatch ? <WarningIcon size={14} className="shrink-0" /> : <LinkSimpleIcon size={14} className="shrink-0" />}
       <span className="truncate">
         {mismatch ? `Achtung: Der Link führt zu ${mismatch}` : link.href.startsWith("mailto:") ? link.href.slice(7) : (host ?? link.href)}
-        {!mismatch && host && <span className="text-ink-tertiary"> {link.href.replace(/^https?:\/\/(www\.)?[^/]+/, "").slice(0, 80)}</span>}
+        {!mismatch && host && <span className="text-ink-tertiary"> {link.href.replace(/^https?:\/\/[^/]+/, "").slice(0, 80)}</span>}
       </span>
     </div>
   );
@@ -237,8 +237,8 @@ function ThreadContent({ threadId, summary }: { threadId: Id; summary: ThreadSum
             {withSummary?.summary && <p className="mt-2.5 text-body text-ink-secondary">Kurz gesagt: {withSummary.summary}</p>}
             <div className="mt-[22px] flex flex-col gap-3">
               {messages!.map((m) =>
-                m.flags.draft ? (
-                  <DraftRow key={m.id} m={m} />
+                m.draftId !== null ? (
+                  <DraftRow key={m.id} m={m} draftId={m.draftId} />
                 ) : isOpen(m) ? (
                   <div key={m.id} className={cn(messages!.length > 1 && m.id !== latest?.id && "mb-6")}>
                     <MessageView m={m} onHover={setHover} />
@@ -277,7 +277,7 @@ function DraftPreview({ draftId }: { draftId: Id }) {
             {draft.sendAt ? ` · wird ${futureTime(draft.sendAt)} gesendet` : ""}
           </p>
           <div className="mt-[22px] text-body-l text-ink-secondary whitespace-pre-wrap select-text">
-            {htmlToText(draft.bodyHtml.replace(/<div data-stoke-quote[\s\S]*$/, ""))}
+            {htmlToText(splitQuote(draft.bodyHtml).body)}
           </div>
         </div>
       </div>

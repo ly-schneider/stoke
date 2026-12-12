@@ -70,9 +70,10 @@ describe("compose helpers", () => {
   });
 
   it("splits the quoted original from the reply", () => {
-    const { body, quote } = splitQuote('<p>Hoi</p><div data-stoke-quote=""><blockquote type="cite">alt</blockquote></div>');
+    const { body, quote } = splitQuote('<p>Hoi</p><p>Am 11.12.2026 um 09:42 schrieb Jonas:</p><blockquote type="cite">alt</blockquote>');
     expect(body).toBe("<p>Hoi</p>");
-    expect(quote).toContain("blockquote");
+    expect(quote).toBe('<p>Am 11.12.2026 um 09:42 schrieb Jonas:</p><blockquote type="cite">alt</blockquote>');
+    expect(splitQuote("<p>Nur Text</p><blockquote>eigenes Zitat</blockquote>").quote).toBe("");
   });
 
   it("drops anything that could load remote content", () => {

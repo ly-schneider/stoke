@@ -119,7 +119,8 @@ export function AccountForm({
 
   const pw = account && !password ? null : password;
   const testRun = useMutation({
-    mutationFn: () => api.accountTest(input, password),
+    // An existing account is tested with its stored password unless a new one is typed.
+    mutationFn: () => api.accountTest(input, pw),
     onSuccess: () => setTest({ ok: true, message: "Verbindung steht" }),
     onError: (err) => setTest({ ok: false, message: errorMessage(err) }),
   });

@@ -1,5 +1,5 @@
 import { CaretRightIcon, CheckIcon, KeyIcon, LockSimpleIcon } from "@phosphor-icons/react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Button, cn, Pill } from "../../components/ui";
 import { api, errorMessage, type ActivityEntry, type Settings, type SettingsPatch } from "../../lib/api";
@@ -8,15 +8,10 @@ import { invalidateMail, keys, queryClient, useAccounts, useActivity, useSetting
 import { openSettings, toast } from "../../lib/store";
 import { Card, CardTitle, SectionHeader, Select, ToggleRow } from "./parts";
 
-const AI_FEATURES = ["detectImportance", "categorize", "summaries", "writingHelp"] as const;
-const MCP_FEATURES = ["allowRead", "allowDrafts", "allowOrganize", "allowContacts", "allowRules"] as const;
+type AiFeature = "detectImportance" | "categorize" | "summaries" | "writingHelp";
+type McpPermission = "allowRead" | "allowDrafts" | "allowOrganize" | "allowContacts" | "allowRules";
 
-/** Models offered for the built-in AI. EU and no-retention flags shown as pills. */
-export const MODELS: { id: string; label: string; eu: boolean; noRetention: boolean }[] = [
-  { id: "mistralai/mistral-small-3.2-24b-instruct", label: "Mistral Small", eu: true, noRetention: true },
-  { id: "mistralai/mistral-medium-3.1", label: "Mistral Medium", eu: true, noRetention: true },
-  { id: "google/gemini-2.5-flash-lite", label: "Gemini Flash Lite", eu: false, noRetention: false },
-];
+const useAiModels = () => useQuery({ queryKey: ["aiModels"], queryFn: () => api.aiModels(), staleTime: Infinity });
 
 export function useSettingsUpdate() {
   return useMutation({
@@ -41,7 +36,13 @@ export function useSettingsUpdate() {
   });
 }
 
-function KeyField({ hasKey }: { hasKey: boolean }) {
+function KeyStatus({ valid }: { valid: boolean | null }) {
+  if (valid === true) return <Pill tone="ok">Gültig</Pill>;
+  if (valid === false) return <Pill tone="danger">Ungültig</Pill>;
+  return <Pill>Gespeichert</Pill>;
+}
+
+function KeyField({ hasKey, hint, valid }: { hasKey: boolean; hint: string | null; valid: boolean | null }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState("");
   const setKey = useMutation({
@@ -89,7 +90,7 @@ function KeyField({ hasKey }: { hasKey: boolean }) {
   return (
     <div className="group flex h-[42px] items-center gap-2.5 rounded-row bg-pane pr-1.5 pl-3.5">
       <KeyIcon size={16} className="shrink-0 text-ink-tertiary" />
-      <span className="min-w-0 flex-1 truncate text-body tracking-wide">sk-or-v1-••••••••••••</span>
+      <span className="min-w-0 flex-1 truncate text-body">sk-or-v1-••••••••••••{hint}</span>
       <span className="hidden gap-1 group-hover:flex group-focus-within:flex">
         <Button size="sm" variant="soft" onClick={() => setEditing(true)}>
           Ändern
@@ -98,45 +99,41 @@ function KeyField({ hasKey }: { hasKey: boolean }) {
           Entfernen
         </Button>
       </span>
-      <Pill tone="ok" className="group-hover:hidden group-focus-within:hidden">
-        Gespeichert
-      </Pill>
+      <span className="group-hover:hidden group-focus-within:hidden">
+        <KeyStatus valid={valid} />
+      </span>
     </div>
   );
 }
 
 function BuiltInAi({ s }: { s: Settings["ai"] }) {
   const update = useSettingsUpdate();
-  const model = MODELS.find((m) => m.id === s.model);
-  // No separate master switch in the design: the AI counts as on while any
-  // feature is on. Turning one on from "off" leaves the others off.
-  const on = (key: (typeof AI_FEATURES)[number]) => s.enabled && s[key];
-  const set = (key: (typeof AI_FEATURES)[number], v: boolean) => {
-    const next = Object.fromEntries(AI_FEATURES.map((k) => [k, k === key ? v : on(k)])) as Record<(typeof AI_FEATURES)[number], boolean>;
-    update.mutate({ ai: { ...next, enabled: Object.values(next).some(Boolean) } });
-  };
+  const { data: models = [] } = useAiModels();
+  const model = models.find((m) => m.id === s.model);
+  const on = (key: AiFeature) => s[key];
+  const set = (key: AiFeature, v: boolean) => update.mutate({ ai: { [key]: v } });
   return (
     <Card className="flex flex-col">
       <CardTitle title="Eingebaute KI" text="Sortiert neue Mails und hilft beim Schreiben." />
       <div>
         <div className="mt-5 mb-1.5 text-caption font-normal text-ink-tertiary">OpenRouter-Schlüssel</div>
-        <KeyField hasKey={s.hasApiKey} />
+        <KeyField hasKey={s.hasApiKey} hint={s.apiKeyHint} valid={s.apiKeyValid} />
         <div className="mt-[21px] mb-1.5 text-caption font-normal text-ink-tertiary">Modell</div>
         <Select aria-label="Modell" value={s.model} onChange={(e) => update.mutate({ ai: { model: e.target.value } })}>
           {!model && <option value={s.model}>{s.model}</option>}
-          {MODELS.map((m) => (
+          {models.map((m) => (
             <option key={m.id} value={m.id}>
-              {m.label}
+              {m.name}
             </option>
           ))}
         </Select>
         <div className="mt-2 flex h-6 gap-1.5">
-          {model?.eu && (
+          {model?.euHosted && (
             <Pill icon={CheckIcon} className="bg-pane!">
               EU-Region
             </Pill>
           )}
-          {model?.noRetention && (
+          {model?.zeroRetention && (
             <Pill icon={CheckIcon} className="bg-pane!">
               Keine Speicherung
             </Pill>
@@ -161,11 +158,8 @@ function ClaudeMcp({ s }: { s: Settings["mcp"] }) {
   const update = useSettingsUpdate();
   const { data: accounts = [] } = useAccounts();
   const shared = accounts.filter((a) => a.mcpAccess !== "none").length;
-  const on = (key: (typeof MCP_FEATURES)[number]) => s.enabled && s[key];
-  const set = (key: (typeof MCP_FEATURES)[number], v: boolean) => {
-    const next = Object.fromEntries(MCP_FEATURES.map((k) => [k, k === key ? v : on(k)])) as Record<(typeof MCP_FEATURES)[number], boolean>;
-    update.mutate({ mcp: { ...next, enabled: Object.values(next).some(Boolean) } });
-  };
+  const on = (key: McpPermission) => s[key];
+  const set = (key: McpPermission, v: boolean) => update.mutate({ mcp: { [key]: v } });
   return (
     <Card className="flex flex-col">
       <CardTitle

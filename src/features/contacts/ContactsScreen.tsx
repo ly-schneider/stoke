@@ -16,6 +16,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { SenderAvatar } from "../../components/Avatar";
 import { Menu, MenuItem } from "../../components/Menu";
+import { Modal } from "../../components/Overlay";
 import { Button, cn, Dot, EmptyState, IconButton, Tabs, Toggle } from "../../components/ui";
 import { api, errorMessage, type Contact, type ContactDetail, type ContactFilter, type ContactPatch, type Rule } from "../../lib/api";
 import { domainOf, formatCount, listDate, monthYear } from "../../lib/format";
@@ -75,6 +76,7 @@ function ContactList() {
   const { data: blocked } = useContacts("blocked", "");
   const { data: all } = useContacts("all", "");
   const [searching, setSearching] = useState(query.length > 0);
+  const [creating, setCreating] = useState(false);
 
   const items = useMemo(() => {
     const out: Item[] = [];
@@ -134,11 +136,7 @@ function ContactList() {
           Kontakte
           {all && <span className="text-ink-tertiary tabular">{formatCount(all.length)}</span>}
         </h1>
-        <IconButton
-          icon={PlusIcon}
-          label="Kontakt hinzufügen"
-          onClick={() => toast("Kontakte entstehen aus deinen Mails. Schreib eine Nachricht, um jemanden hinzuzufügen.")}
-        />
+        <IconButton icon={PlusIcon} label="Kontakt hinzufügen" onClick={() => setCreating(true)} />
       </header>
       {searching ? (
         <div className="mx-2 mt-3 flex h-[30px] shrink-0 items-center gap-2 rounded-pill bg-raised pr-1 pl-3">
@@ -241,7 +239,73 @@ function ContactList() {
           </div>
         )}
       </div>
+      {creating && <CreateContact onClose={() => setCreating(false)} />}
     </section>
+  );
+}
+
+function CreateContact({ onClose }: { onClose: () => void }) {
+  const [name, setName] = useState("");
+  const [email, setEmail] = useState("");
+  const [company, setCompany] = useState("");
+  const [phone, setPhone] = useState("");
+  const create = useMutation({
+    mutationFn: () =>
+      api.contactCreate({ name: name.trim(), email: email.trim(), company: company.trim() || null, phone: phone.trim() || null }),
+    onSuccess: (c) => {
+      void queryClient.invalidateQueries({ queryKey: ["contacts"] });
+      ui.set({ contactId: c.id, contactFilter: "all", contactQuery: "" });
+      toast(`${c.name} hinzugefügt`);
+      onClose();
+    },
+    onError: (err) => toast(errorMessage(err), { tone: "danger" }),
+  });
+  const field = (
+    label: string,
+    value: string,
+    set: (v: string) => void,
+    opts: { type?: string; placeholder?: string; autoFocus?: boolean } = {},
+  ) => (
+    <label className="block">
+      <span className="mb-1.5 block text-caption font-normal text-ink-tertiary">{label}</span>
+      <input
+        type={opts.type ?? "text"}
+        value={value}
+        autoFocus={opts.autoFocus}
+        placeholder={opts.placeholder}
+        onChange={(e) => set(e.target.value)}
+        className="h-[42px] w-full rounded-row bg-pane px-3.5 text-body text-ink-primary outline-none focus:ring-1 focus:ring-ink-tertiary"
+      />
+    </label>
+  );
+  return (
+    <Modal onClose={onClose} className="w-[440px] rounded-[22px] bg-raised p-6" labelledBy="create-contact-title">
+      <form
+        className="flex flex-col gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          create.mutate();
+        }}
+      >
+        <h2 id="create-contact-title" className="mb-2 text-title">
+          Neuer Kontakt
+        </h2>
+        {field("Name", name, setName, { autoFocus: true, placeholder: "Vorname Nachname" })}
+        {field("E-Mail", email, setEmail, { type: "email", placeholder: "name@beispiel.ch" })}
+        <div className="grid grid-cols-2 gap-3">
+          {field("Firma", company, setCompany)}
+          {field("Telefon", phone, setPhone)}
+        </div>
+        <div className="mt-3 flex gap-2">
+          <Button type="submit" variant="primary" disabled={!email.trim() || create.isPending}>
+            Hinzufügen
+          </Button>
+          <Button variant="ghost" onClick={onClose}>
+            Abbrechen
+          </Button>
+        </div>
+      </form>
+    </Modal>
   );
 }
 

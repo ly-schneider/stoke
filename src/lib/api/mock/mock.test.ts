@@ -124,7 +124,7 @@ describe("mock adapter", () => {
     const reply = await api.draftCreate("reply", null, message.id);
     expect(reply.to).toEqual([{ name: "Jonas Brunner", email: "jonas@brunner-holzbau.ch" }]);
     expect(reply.subject).toBe("Re: Offerte Website-Relaunch: zwei Rückfragen");
-    expect(reply.bodyHtml).toContain("data-stoke-quote");
+    expect(reply.bodyHtml).toMatch(/<p>Am [^<]+ schrieb Jonas Brunner [^<]+:<\/p><blockquote type="cite">/);
     expect(reply.accountId).toBe(1);
   });
 
@@ -142,7 +142,7 @@ describe("mock adapter", () => {
     expect(message.privacy.imagesBlocked).toBe(4);
     const loaded = await api.messageAllowRemoteImages(message.id, "sender");
     expect(loaded.body.remoteImagesAllowed).toBe(true);
-    expect(loaded.body.html).not.toContain("data-stoke-blocked");
+    expect(loaded.body.html).not.toContain("data-stoke-placeholder");
     const contacts = await api.contactsList("all", "sbb");
     expect(contacts[0].trustImages).toBe(true);
   });
@@ -178,6 +178,65 @@ describe("mock adapter", () => {
     expect(results[1].ok).toBe(false);
     expect(results[1].error).toMatch(/Passwort/);
     expect((await api.accountsList()).map((a) => a.name)).toEqual(["Atelier Nord"]);
+  });
+
+  it("marks the draft inside a thread with its draft id", async () => {
+    const api = createMockApi({ latency: 0 });
+    const jonas = (await api.threadsList({ view: inbox, filter: "all", limit: 1, cursor: null })).threads[0];
+    const messages = await api.threadGet(jonas.id);
+    const draft = messages.find((m) => m.flags.draft)!;
+    expect(draft.draftId).not.toBeNull();
+    expect((await api.draftGet(draft.draftId!)).origin).toBe("mcp");
+    expect(messages.filter((m) => !m.flags.draft).every((m) => m.draftId === null)).toBe(true);
+  });
+
+  it("creates contacts and refuses duplicates", async () => {
+    const api = createMockApi({ latency: 0 });
+    const c = await api.contactCreate({ name: "Lara Imhof", email: "lara@imhof-design.ch", company: null, phone: null });
+    expect(c).toMatchObject({ name: "Lara Imhof", kind: "person", messageCount: 0 });
+    expect((await api.contactsList("all", "imhof")).map((x) => x.id)).toEqual([c.id]);
+    await expect(api.contactCreate({ name: "x", email: "lara@imhof-design.ch", company: null, phone: null })).rejects.toThrow(/schon/);
+    await expect(api.contactCreate({ name: "x", email: "kein-mail", company: null, phone: null })).rejects.toThrow(/ungültig/);
+  });
+
+  it("tests an existing account with its stored password", async () => {
+    const api = createMockApi({ latency: 0 });
+    const [account] = await api.accountsList();
+    await expect(api.accountTest(account, null)).resolves.toBeUndefined();
+    await expect(api.accountTest({ ...account, email: "neu@beispiel.ch" }, null)).rejects.toThrow(/kein Passwort/);
+  });
+
+  it("derives enabled and reports the key hint and validity", async () => {
+    const api = createMockApi({ latency: 0 });
+    const start = await api.settingsGet();
+    expect(start.ai).toMatchObject({ enabled: true, apiKeyHint: "3f9a", apiKeyValid: true });
+
+    const off = await api.settingsUpdate({ ai: { detectImportance: false, categorize: false, summaries: false, writingHelp: false } });
+    expect(off.ai.enabled).toBe(false);
+    const mcpOff = await api.settingsUpdate({ mcp: { allowRead: false, allowDrafts: false, allowOrganize: false, allowContacts: false } });
+    expect(mcpOff.mcp.enabled).toBe(false);
+
+    const bad = await api.settingsSetOpenRouterKey("sk-or-kurz");
+    expect(bad.ai).toMatchObject({ hasApiKey: true, apiKeyHint: "kurz", apiKeyValid: false });
+    const removed = await api.settingsSetOpenRouterKey(null);
+    expect(removed.ai).toMatchObject({ hasApiKey: false, apiKeyHint: null, apiKeyValid: null, enabled: false });
+  });
+
+  it("lists AI models with their verified privacy flags", async () => {
+    const api = createMockApi({ latency: 0 });
+    const models = await api.aiModels();
+    expect(models.find((m) => m.name === "Mistral Small")).toMatchObject({ euHosted: true, zeroRetention: true });
+    expect(models.some((m) => !m.euHosted && !m.zeroRetention)).toBe(true);
+  });
+
+  it("emits sanitiser markers in mock bodies", async () => {
+    const api = createMockApi({ latency: 0 });
+    const sbb = (await api.search("Fahrplanwechsel", 1))[0];
+    const [message] = await api.threadGet(sbb.id);
+    const html = message.body.html!;
+    expect(html).toContain('<span data-stoke-placeholder="blocked" style="display:inline-block;width:600px;aspect-ratio:600/200;');
+    expect(html).toContain('data-stoke-cleaned="true" data-stoke-host="www.sbb.ch" target="_blank"');
+    expect(html).not.toContain("<img");
   });
 
   it("never lets an undone activity run twice", async () => {

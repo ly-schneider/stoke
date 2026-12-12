@@ -5,6 +5,10 @@ import { prepareMailHtml } from "./prepareMail";
 export interface LinkTarget {
   href: string;
   text: string;
+  /** The real destination host as the sanitiser determined it (data-stoke-host). */
+  host: string | null;
+  /** The link text names another site than the target (data-stoke-mismatch). */
+  mismatch: boolean;
 }
 
 interface LinkBox extends LinkTarget {
@@ -48,9 +52,11 @@ export function MailFrame({
       const href = a.getAttribute("href") ?? "";
       if (!href || href.startsWith("#")) return;
       const text = (a.textContent ?? "").replace(/\s+/g, " ").trim();
+      const host = a.getAttribute("data-stoke-host");
+      const mismatch = a.getAttribute("data-stoke-mismatch") === "true";
       [...a.getClientRects()].forEach((r, j) => {
         if (r.width < 1 || r.height < 1) return;
-        boxes.push({ key: `${i}-${j}`, href, text, left: r.left, top: r.top, width: r.width, height: r.height });
+        boxes.push({ key: `${i}-${j}`, href, text, host, mismatch, left: r.left, top: r.top, width: r.width, height: r.height });
       });
     });
     setLinks(boxes);
