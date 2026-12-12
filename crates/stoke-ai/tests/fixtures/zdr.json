@@ -1,0 +1,40 @@
+{
+ "data": [
+  {
+   "model_id": "openai/gpt-6.1-terra",
+   "provider_name": "Azure",
+   "safety_retention": false,
+   "status": 0
+  },
+  {
+   "model_id": "deepseek/deepseek-v4.1-flash-1017",
+   "provider_name": "Relace",
+   "safety_retention": false,
+   "status": 0
+  },
+  {
+   "model_id": "openai/gpt-6.1-terra-pro",
+   "provider_name": "Azure",
+   "safety_retention": false,
+   "status": 0
+  },
+  {
+   "model_id": "amazon/nova-2-lite-v1",
+   "provider_name": "Amazon Bedrock",
+   "safety_retention": false,
+   "status": 0
+  },
+  {
+   "model_id": "qwen/qwen4-35b-a3b",
+   "provider_name": "DeepInfra",
+   "safety_retention": false,
+   "status": 0
+  },
+  {
+   "model_id": "google/gemini-4-neon",
+   "provider_name": "Google",
+   "safety_retention": true,
+   "status": 0
+  }
+ ]
+}
