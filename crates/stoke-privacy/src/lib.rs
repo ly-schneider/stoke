@@ -32,15 +32,20 @@
 //! ```
 
 mod auth;
+mod chars;
+mod color;
 mod css;
 mod html;
 mod links;
+mod media;
 mod model;
 mod text;
 mod trackers;
 mod unsubscribe;
+mod visible;
 
 pub use auth::{AuthOutcome, SenderVerification, verify_sender};
+pub use chars::strip_invisible;
 pub use html::MAX_HTML_BYTES;
 pub use links::{CleanedLink, clean_link};
 pub use model::{
@@ -53,6 +58,7 @@ pub use unsubscribe::{
     MailtoRequest, ONE_CLICK_BODY, ONE_CLICK_CONTENT_TYPE, OneClickRequest, Unsubscribe,
     UnsubscribeAction, parse_unsubscribe,
 };
+pub use visible::visible_text;
 
 /// Length of [`RenderedMessage::preview`].
 pub const PREVIEW_CHARS: usize = 200;
@@ -94,10 +100,15 @@ pub struct RenderedMessage {
     /// Ready for IPC.
     pub privacy: PrivacyReport,
     pub remote_resources: Vec<RemoteResource>,
-    /// One line, at most [`PREVIEW_CHARS`] characters.
+    /// One line, at most [`PREVIEW_CHARS`] characters. For the message list; keeps hidden
+    /// preheaders, so never pass it to a model.
     pub preview: String,
-    /// Plain text for search indexing and the classifier.
+    /// Plain text for search indexing. Keeps hidden text, so never pass it to a model.
     pub plain_text: String,
+    /// Only the text a reader sees: from the HTML when there is HTML (what Stoke displays),
+    /// otherwise the text part, with invisible characters removed. The one field to give a
+    /// model. See [`visible_text`].
+    pub visible_text: String,
     /// One-click is offered only when DKIM passed (RFC 8058 requires a valid signature).
     pub unsubscribe: Option<Unsubscribe>,
     pub sender: SenderVerification,
@@ -117,6 +128,12 @@ pub fn render_message(input: &MessageInput<'_>, policy: &Policy<'_>) -> Rendered
             )
         }
         None => (None, PrivacyReport::default(), Vec::new()),
+    };
+    // The remote-image policy only changes URLs and placeholders, neither of which carries
+    // visible text, so the body as sanitised for display is the right input.
+    let visible = match &sanitized_html {
+        Some(sanitized) => visible::extract(sanitized, visible::MATCH_BUDGET),
+        None => strip_invisible(input.text.unwrap_or_default()),
     };
 
     let extracted = html.map(text::extract);
@@ -163,6 +180,7 @@ pub fn render_message(input: &MessageInput<'_>, policy: &Policy<'_>) -> Rendered
         remote_resources,
         preview,
         plain_text,
+        visible_text: visible,
         unsubscribe,
         sender,
     }

@@ -13,6 +13,8 @@ pub enum Body<'a> {
 
 /// Readable plain text from HTML: block structure as line breaks, no markup, no scripts or
 /// styles, entities decoded. Hidden text (such as preheaders) is kept.
+///
+/// For display and search only; text for a model comes from [`crate::visible_text`].
 pub fn html_to_text(html: &str) -> String {
     extract(html).full
 }
@@ -21,6 +23,9 @@ pub fn html_to_text(html: &str) -> String {
 ///
 /// Quoted replies are left out, invisible padding characters that newsletters use to push
 /// text out of previews are removed and all whitespace collapses to single spaces.
+///
+/// For the message list (it keeps hidden preheaders); text for a model comes from
+/// [`crate::visible_text`].
 pub fn preview(body: Body<'_>, max_chars: usize) -> String {
     let text = match body {
         Body::Html(html) => extract(html).unquoted,
@@ -40,7 +45,7 @@ pub(crate) struct Extracted {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Inline,
     Block,
     Paragraph,
@@ -49,7 +54,7 @@ enum Kind {
     Pre,
 }
 
-const SKIPPED: &[&str] = &[
+pub(crate) const SKIPPED: &[&str] = &[
     "audio", "canvas", "datalist", "embed", "head", "iframe", "img", "input", "map", "math",
     "noscript", "object", "option", "script", "select", "style", "svg", "template", "textarea",
     "title", "video",
@@ -94,7 +99,7 @@ const BLOCKS: &[&str] = &[
     "tr",
 ];
 
-fn kind_of(name: &str) -> Kind {
+pub(crate) fn kind_of(name: &str) -> Kind {
     match name {
         "li" => Kind::ListItem,
         "td" | "th" => Kind::Cell,
@@ -203,7 +208,7 @@ pub(crate) fn extract(html: &str) -> Extracted {
 }
 
 #[derive(Default)]
-struct Writer {
+pub(crate) struct Writer {
     out: String,
     pending_space: bool,
     trailing_newlines: usize,
@@ -215,7 +220,7 @@ impl Writer {
         self.out.is_empty() || self.out.ends_with('\n')
     }
 
-    fn text(&mut self, text: &str) {
+    pub(crate) fn text(&mut self, text: &str) {
         if self.pre_depth > 0 {
             for ch in text.chars().filter(|c| *c != '\r') {
                 if ch == '\n' {
@@ -255,7 +260,7 @@ impl Writer {
         }
     }
 
-    fn hard_break(&mut self) {
+    pub(crate) fn hard_break(&mut self) {
         self.pending_space = false;
         if self.out.is_empty() || self.trailing_newlines >= 2 {
             return;
@@ -264,7 +269,7 @@ impl Writer {
         self.trailing_newlines += 1;
     }
 
-    fn enter(&mut self, kind: Kind) {
+    pub(crate) fn enter(&mut self, kind: Kind) {
         match kind {
             Kind::Inline => {}
             Kind::Block => self.newlines(1),
@@ -286,7 +291,7 @@ impl Writer {
         }
     }
 
-    fn leave(&mut self, kind: Kind) {
+    pub(crate) fn leave(&mut self, kind: Kind) {
         match kind {
             Kind::Inline => {}
             Kind::Block | Kind::ListItem => self.newlines(1),
@@ -299,7 +304,7 @@ impl Writer {
         }
     }
 
-    fn finish(self) -> String {
+    pub(crate) fn finish(self) -> String {
         let lines: Vec<&str> = self.out.lines().map(str::trim_end).collect();
         let mut out = String::with_capacity(self.out.len());
         let mut blank_run = 0;

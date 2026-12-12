@@ -6,7 +6,8 @@ mod common;
 use common::{check_safe, sanitize_allowed, sanitize_blocked};
 use proptest::prelude::*;
 use stoke_privacy::{
-    Body, clean_link, html_to_text, is_blocked_host, parse_unsubscribe, preview, verify_sender,
+    Body, clean_link, html_to_text, is_blocked_host, parse_unsubscribe, preview, strip_invisible,
+    verify_sender, visible_text,
 };
 
 const NEWSLETTER: &str = include_str!("fixtures/newsletter.html");
@@ -173,6 +174,10 @@ fn check_all_entry_points(input: &str) -> Result<(), TestCaseError> {
     check_safe(&allowed.html).map_err(TestCaseError::fail)?;
 
     let _ = html_to_text(input);
+    let visible = visible_text(input);
+    prop_assert_eq!(strip_invisible(&visible), visible);
+    let stripped = strip_invisible(input);
+    prop_assert_eq!(strip_invisible(&stripped), stripped);
     let line = preview(Body::Html(input), 120);
     prop_assert!(line.chars().count() <= 120);
     prop_assert!(!line.contains('\n'));
@@ -240,6 +245,8 @@ fn deeply_nested_elements_do_not_overflow_the_stack() {
         assert!(check_safe(&result.html).is_ok());
         let _ = html_to_text(&html);
         let _ = preview(Body::Html(&html), 100);
+        let styled = format!("<style>div div .x{{display:none}} b i{{color:#fff}}</style>{html}");
+        let _ = visible_text(&styled);
     }
 }
 
