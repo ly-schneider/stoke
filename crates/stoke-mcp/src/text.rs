@@ -3,7 +3,7 @@
 
 use stoke_core::util::escape_html;
 use stoke_core::{Address, MessageRecord};
-use stoke_privacy::{MessageInput, Policy, render_message};
+use stoke_privacy::{MessageInput, Policy, render_message, strip_invisible};
 
 /// Longest message or draft body returned in one piece.
 pub const BODY_CAP: usize = 20_000;
@@ -114,9 +114,10 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 
 /// `Anna Muster <anna@example.org>`, or the bare address.
 pub fn address(a: &Address) -> String {
-    match a.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
-        Some(name) => format!("{name} <{}>", a.email),
-        None => a.email.clone(),
+    let email = clean(&a.email);
+    match a.name.as_deref().map(clean) {
+        Some(name) if !name.trim().is_empty() => format!("{} <{email}>", name.trim()),
+        _ => email,
     }
 }
 
@@ -201,8 +202,10 @@ pub fn compose_body(own_text: &str, quote: Option<&str>) -> String {
     }
 }
 
-/// The visible text of a stored message: its HTML sanitised by stoke-privacy with remote
-/// content blocked, then flattened; the text part only when there is no HTML.
+/// What a reader of the message sees: stoke-privacy's visible text of the HTML (remote
+/// content blocked; hidden, zero-size, off-screen and near-invisible text and invisible
+/// characters removed). The text part is used only when there is no HTML, because a sender
+/// can put different content there.
 pub fn message_text(rec: &MessageRecord) -> String {
     let rendered = render_message(
         &MessageInput {
@@ -213,17 +216,18 @@ pub fn message_text(rec: &MessageRecord) -> String {
         },
         &Policy::default(),
     );
-    let text = match rendered.body.html.as_deref() {
-        Some(html) => stoke_privacy::html_to_text(html),
-        None => rendered.body.text.unwrap_or_default(),
-    };
-    tidy(&text)
+    tidy(&rendered.visible_text)
 }
 
-/// Plain text of a draft body (the store keeps HTML).
+/// What a reader sees of a draft body (the store keeps HTML).
 pub fn draft_text(body_html: &str) -> String {
-    let sanitized = stoke_privacy::sanitize(body_html, &Policy::default());
-    tidy(&stoke_privacy::html_to_text(&sanitized.html))
+    tidy(&stoke_privacy::visible_text(body_html))
+}
+
+/// Every other string that comes from mail (subjects, names, addresses, folder and file
+/// names, summaries) goes through this before it reaches the model.
+pub fn clean(text: &str) -> String {
+    strip_invisible(text)
 }
 
 /// Trims and folds runs of blank lines into one.

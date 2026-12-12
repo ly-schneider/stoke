@@ -13,7 +13,6 @@ pub mod access;
 pub mod error;
 mod gate;
 pub mod heartbeat;
-mod journal;
 pub mod paths;
 pub mod server;
 mod service;
@@ -28,16 +27,25 @@ use std::sync::Arc;
 
 use stoke_core::Store;
 
-/// Opens an existing database. Never creates one: a missing file means Stoke was not set up
-/// yet, or the path is wrong.
+/// Opens an existing database without creating or migrating it: the app owns the schema.
 pub fn open_store(path: &Path) -> Result<Arc<Store>, SetupError> {
-    if !path.is_file() {
-        return Err(SetupError::Missing(path.to_path_buf()));
-    }
-    Store::open(path)
+    Store::open_existing(path)
         .map(Arc::new)
-        .map_err(|source| SetupError::Open {
-            path: path.to_path_buf(),
-            source,
+        .map_err(|source| match source {
+            stoke_core::Error::DatabaseMissing { path } => SetupError::Missing(path),
+            stoke_core::Error::SchemaTooOld { found, expected } => SetupError::AppBehind {
+                path: path.to_path_buf(),
+                found,
+                expected,
+            },
+            stoke_core::Error::SchemaTooNew { found, supported } => SetupError::CliBehind {
+                path: path.to_path_buf(),
+                found,
+                supported,
+            },
+            source => SetupError::Open {
+                path: path.to_path_buf(),
+                source,
+            },
         })
 }

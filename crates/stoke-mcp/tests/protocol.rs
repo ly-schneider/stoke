@@ -261,6 +261,103 @@ fn missing_database_is_not_created() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
+/// A database at `version`: created by core at the current schema, closed (so the WAL is
+/// folded back), then the header's user_version (offset 60, big-endian) rewritten, which is
+/// what an older or newer app would have left.
+fn database_at_version(dir: &std::path::Path, version: i64) -> std::path::PathBuf {
+    let db = dir.join("stoke.db");
+    drop(stoke_core::Store::open(&db).unwrap());
+    let mut bytes = std::fs::read(&db).unwrap();
+    bytes[60..64].copy_from_slice(&u32::try_from(version).unwrap().to_be_bytes());
+    std::fs::write(&db, &bytes).unwrap();
+    db
+}
+
+#[test]
+fn another_schema_version_is_refused_and_left_untouched() {
+    for (version, hint) in [
+        (stoke_core::SCHEMA_VERSION + 1, "Update the stoke command"),
+        (stoke_core::SCHEMA_VERSION - 1, "Open the Stoke app once"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database_at_version(dir.path(), version);
+        let before = std::fs::read(&db).unwrap();
+        for cmd in ["mcp", "status"] {
+            let out = Command::new(BIN)
+                .arg(cmd)
+                .env("STOKE_DB", &db)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "{cmd} at schema {version}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(hint), "{cmd}: {err}");
+            assert!(err.contains("left unchanged"), "{err}");
+            if cmd == "mcp" {
+                assert!(out.stdout.is_empty(), "nothing on stdout");
+            }
+        }
+        assert_eq!(std::fs::read(&db).unwrap(), before, "byte for byte");
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["stoke.db".to_owned()], "no journal files left");
+    }
+}
+
+#[test]
+fn undo_works_for_an_entry_written_by_another_process() {
+    let fx = Fixture::new();
+    let mut client = Client::start(&fx.path);
+    client.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "stoke-test", "version": "0.0.0" },
+        }),
+    );
+    client.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+    let created = client.request(
+        2,
+        "tools/call",
+        json!({ "name": "create_draft", "arguments": { "accountId": fx.atelier.id, "subject": "Aus dem anderen Prozess" } }),
+    );
+    let draft = &created["result"]["structuredContent"];
+    let entry = draft["activityId"].as_i64().unwrap();
+    let archived = client.request(
+        3,
+        "tools/call",
+        json!({ "name": "archive_threads", "arguments": { "threadIds": [fx.offer_thread] } }),
+    );
+    let mail_entry = archived["result"]["structuredContent"]["activityIds"][0]
+        .as_i64()
+        .unwrap();
+    assert!(client.close_and_wait().success());
+
+    // This process never saw those writes; the kind comes from the database, so the one
+    // matching switch is enough.
+    fx.set(fx.only(stoke_mcp::access::Permission::Drafts));
+    fx.ok("undo_activity", json!({ "activityId": entry }));
+    assert!(
+        fx.store
+            .draft_get(draft["draftId"].as_i64().unwrap())
+            .is_err()
+    );
+    fx.set(fx.only(stoke_mcp::access::Permission::Organize));
+    fx.ok("undo_activity", json!({ "activityId": mail_entry }));
+    let roles: Vec<_> = fx
+        .store
+        .thread_get(fx.offer_thread)
+        .unwrap()
+        .iter()
+        .map(|m| m.folder_role)
+        .collect();
+    assert_eq!(roles, vec![stoke_core::FolderRole::Inbox]);
+}
+
 #[test]
 fn version_and_status() {
     let out = Command::new(BIN).arg("--version").output().unwrap();

@@ -165,10 +165,9 @@ fn list_threads_by_folder_filter_and_starred() {
     // The hidden thread is starred (Claude starred it before the account was hidden).
     let starred = fx.ok("list_threads", json!({ "mailbox": "starred" }));
     assert!(!ids(&starred, "threads", "threadId").contains(&fx.secret_thread));
-    assert!(
-        starred.get("total").is_none(),
-        "counts would include the hidden account"
-    );
+    // Counts cover only what Claude may see: the hidden starred thread is not counted.
+    assert_eq!(starred["total"], json!(0));
+    assert!(fx.store.thread_summary(fx.secret_thread).unwrap().starred);
 
     let err = fx.err(
         "list_threads",
@@ -269,11 +268,15 @@ fn drafts_are_listed_and_read() {
     assert_eq!(d["subject"], "Re: Velotour am Samstag");
     assert_eq!(d["to"], json!(["Beat Beispiel <beat@example.net>"]));
     assert_eq!(d["writtenBy"], "owner");
+    // The quote core built from the original is left out; the original is read through
+    // get_thread, as the reader saw it.
+    assert_eq!(d["quoteOmitted"], json!(true));
+    assert_eq!(d["sourceThreadId"], json!(fx.velo_thread));
     assert!(
-        d["content"]["text"]
+        !d["content"]["text"]
             .as_str()
             .unwrap()
-            .contains("Text zu Velotour am Samstag")
+            .contains("Text zu Velotour")
     );
 
     for i in 0..30 {
@@ -781,4 +784,129 @@ fn long_threads_leave_out_the_oldest_bodies() {
             .starts_with("Teil 0")
     );
     assert!(only[1..].iter().all(|m| m["bodyOmitted"] == json!(true)));
+}
+
+/// `n` threads in `folder` whose text contains `word`, newer than everything else.
+fn flood(fx: &Fixture, folder: Id, n: u32, word: &str) {
+    let msgs: Vec<_> = (0..n)
+        .map(|i| {
+            let mut m = common::mail(
+                10_000 + i,
+                &format!("Rundschreiben {i}"),
+                ("Vorstand Verein", "vorstand@verein.example.com"),
+                "verein@example.com",
+                common::BASE + 1_000_000 + i64::from(i),
+            );
+            m.body = Some(stoke_core::BodyInput {
+                html: None,
+                text: Some(format!("Thema {word} Nummer {i}")),
+            });
+            m
+        })
+        .collect();
+    fx.store.messages_upsert(folder, &msgs).unwrap();
+}
+
+#[test]
+fn search_finds_visible_matches_when_a_hidden_account_holds_most() {
+    let fx = Fixture::new();
+    flood(&fx, fx.verein.inbox, 600, "Baustelle");
+    let visible: Vec<_> = (0..3u32)
+        .map(|i| {
+            let mut m = common::mail(
+                900 + i,
+                &format!("Baustelle Etappe {i}"),
+                ("Carla Beispiel", "carla@example.org"),
+                "atelier@example.org",
+                common::BASE + i64::from(i),
+            );
+            m.headers.message_id = Some(format!("<etappe-{i}@example.org>"));
+            m
+        })
+        .collect();
+    fx.store
+        .messages_upsert(fx.atelier.inbox, &visible)
+        .unwrap();
+    // Core's unscoped search fills its first 500 hits with the hidden account alone.
+    assert!(
+        fx.store
+            .search("Baustelle", 500)
+            .unwrap()
+            .iter()
+            .all(|t| t.account_id == fx.verein.id)
+    );
+
+    let v = fx.ok("search", json!({ "query": "Baustelle", "limit": 10 }));
+    let threads = v["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 3, "{v}");
+    assert!(
+        threads
+            .iter()
+            .all(|t| t["accountId"] == json!(fx.atelier.id))
+    );
+    assert_eq!(v["limitReached"], json!(false));
+}
+
+#[test]
+fn unified_pages_are_full_with_a_hidden_account_on_top() {
+    let fx = Fixture::new();
+    flood(&fx, fx.verein.inbox, 60, "Sitzung");
+    let page = fx.ok("list_threads", json!({ "limit": 25 }));
+    let threads = page["threads"].as_array().unwrap();
+    assert_eq!(threads.len(), 25, "a full page");
+    assert!(
+        threads
+            .iter()
+            .all(|t| t["accountId"] != json!(fx.verein.id))
+    );
+    assert_eq!(page["total"], json!(NEWSLETTERS + 4));
+    assert!(page["nextCursor"].is_string());
+    let rest = fx.ok(
+        "list_threads",
+        json!({ "limit": 25, "cursor": page["nextCursor"] }),
+    );
+    assert_eq!(
+        rest["threads"].as_array().unwrap().len(),
+        NEWSLETTERS + 4 - 25
+    );
+    assert!(rest["nextCursor"].is_null());
+}
+
+#[test]
+fn one_create_draft_writes_one_entry() {
+    let fx = Fixture::new();
+    let mcp_entries = |fx: &Fixture| {
+        fx.store
+            .activity_list(500)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.actor == Actor::Mcp)
+            .count()
+    };
+    for args in [
+        json!({ "accountId": fx.atelier.id }),
+        json!({ "accountId": fx.atelier.id, "to": ["anna.muster@example.org"], "subject": "Hallo", "body": "Text" }),
+        json!({ "mode": "reply", "sourceMessageId": fx.offer_message, "body": "Danke", "keepQuote": false }),
+        json!({ "mode": "forward", "sourceMessageId": fx.offer_message, "to": ["carla@example.org"] }),
+    ] {
+        let before = mcp_entries(&fx);
+        let v = fx.ok("create_draft", args.clone());
+        assert_eq!(mcp_entries(&fx), before + 1, "{args}");
+        let info = fx
+            .store
+            .activity_info(v["activityId"].as_i64().unwrap())
+            .unwrap();
+        assert_eq!(info.kind, stoke_core::ActivityKind::Draft);
+    }
+    let reply = fx
+        .store
+        .drafts_list(Some(fx.atelier.id))
+        .unwrap()
+        .into_iter()
+        .find(|d| d.mode == stoke_core::ComposeMode::Reply)
+        .unwrap();
+    assert_eq!(
+        reply.body_html, "<p>Danke</p>",
+        "keepQuote: false drops the quote"
+    );
 }

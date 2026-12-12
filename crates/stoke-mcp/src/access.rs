@@ -73,14 +73,27 @@ pub fn access_label_de(level: McpAccess) -> &'static str {
 pub struct Access {
     settings: McpSettings,
     accounts: Vec<Account>,
+    visible_ids: Vec<Id>,
 }
 
 impl Access {
     pub fn load(store: &Store) -> Result<Access, ToolError> {
+        let accounts = store.accounts_list()?;
+        let visible_ids = accounts
+            .iter()
+            .filter(|a| a.mcp_access != McpAccess::None)
+            .map(|a| a.id)
+            .collect();
         Ok(Access {
             settings: store.settings_get()?.mcp,
-            accounts: store.accounts_list()?,
+            accounts,
+            visible_ids,
         })
+    }
+
+    /// The scope handed to core's `_scoped` reads.
+    pub fn visible_ids(&self) -> &[Id] {
+        &self.visible_ids
     }
 
     pub fn allows(&self, p: Permission) -> bool {
@@ -99,9 +112,7 @@ impl Access {
     }
 
     pub fn is_visible(&self, account_id: Id) -> bool {
-        self.accounts
-            .iter()
-            .any(|a| a.id == account_id && a.mcp_access != McpAccess::None)
+        self.visible_ids.contains(&account_id)
     }
 
     /// Accounts set to "Kein Zugriff" exist for Claude in no form at all.

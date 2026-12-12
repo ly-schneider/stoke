@@ -13,6 +13,24 @@ pub enum SetupError {
     )]
     Missing(PathBuf),
 
+    #[error(
+        "The Stoke database at {path} has schema version {found}, but this stoke command needs {expected}. The database was left unchanged. Open the Stoke app once so it updates the database; if the app is older than this stoke command, update the app first."
+    )]
+    AppBehind {
+        path: PathBuf,
+        found: i64,
+        expected: i64,
+    },
+
+    #[error(
+        "The Stoke database at {path} has schema version {found}, newer than this stoke command supports ({supported}). The database was left unchanged. Update the stoke command to the version that came with the Stoke app."
+    )]
+    CliBehind {
+        path: PathBuf,
+        found: i64,
+        supported: i64,
+    },
+
     #[error("Could not open the Stoke database at {path}: {source}")]
     Open {
         path: PathBuf,

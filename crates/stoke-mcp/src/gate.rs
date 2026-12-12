@@ -1,33 +1,31 @@
 //! The only way the tools reach the store. Every method checks the global switch it needs and
 //! every account it touches, using an [`Access`] snapshot taken for this one call.
 //!
-//! Accounts set to "Kein Zugriff" are filtered out of every result here, and an id that
-//! belongs to one is reported as not found. Changes need the account at "Sortieren" (triage)
-//! and go through core with `Origin::Mcp`, so core writes the activity entry and queues the
-//! IMAP op.
+//! The gate decides what Claude may see and hands core the visible account ids; core's
+//! `_scoped` reads keep everything else out of pages, counts and searches. An id that belongs
+//! to a hidden account is reported as not found. Changes need the account at "Sortieren"
+//! (triage) and go through core with `Origin::Mcp`, so core writes the activity entry and
+//! queues the IMAP op.
 
 use std::collections::BTreeMap;
 
 use stoke_core::{
-    Account, ActivityEntry, Actor, ComposeMode, Contact, ContactDetail, ContactFilter,
-    ContactInput, ContactPatch, Draft, DraftInput, Folder, FolderRole, Id, MAX_PAGE, MailboxView,
-    McpAccess, MessageRecord, OpPayload, OpStatus, Origin, Rule, RuleAction, RuleInput, Store,
-    ThreadAction, ThreadFilter, ThreadQuery, ThreadSummary, UnifiedRole,
+    Account, ActivityEntry, ActivityKind, ActivityRef, Actor, ComposeMode, Contact, ContactDetail,
+    ContactFilter, ContactInput, ContactPatch, Draft, DraftFields, DraftInput, Folder, FolderRole,
+    Id, MailboxView, McpAccess, MessageRecord, OpPayload, OpStatus, Origin, Rule, RuleAction,
+    RuleInput, Store, ThreadAction, ThreadFilter, ThreadPage, ThreadQuery, ThreadSummary,
+    UnifiedRole,
 };
 
 use crate::access::{Access, Permission};
 use crate::error::ToolError;
-use crate::journal::{Journal, Kind};
 
 type Result<T> = std::result::Result<T, ToolError>;
 
-/// Rounds of core pages read to fill one filtered page before returning it short.
-const MAX_ROUNDS: usize = 20;
 const MAX_THREADS_PER_CHANGE: usize = 100;
 
 pub struct Gate<'a> {
     store: &'a Store,
-    journal: &'a Journal,
     access: Access,
 }
 
@@ -39,15 +37,6 @@ pub enum ThreadScope {
         role: UnifiedRole,
         account: Option<Id>,
     },
-}
-
-#[derive(Debug, Default)]
-pub struct ThreadList {
-    pub threads: Vec<ThreadSummary>,
-    pub next_cursor: Option<String>,
-    /// Only when exact for what Claude may see.
-    pub total: Option<i64>,
-    pub unread: Option<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -63,29 +52,31 @@ pub struct ContactView {
     pub recent: Option<Vec<ThreadSummary>>,
 }
 
-fn folder_role(role: UnifiedRole) -> Option<FolderRole> {
-    match role {
-        UnifiedRole::Inbox => Some(FolderRole::Inbox),
-        UnifiedRole::Sent => Some(FolderRole::Sent),
-        UnifiedRole::Archive => Some(FolderRole::Archive),
-        UnifiedRole::Spam => Some(FolderRole::Spam),
-        UnifiedRole::Trash => Some(FolderRole::Trash),
-        UnifiedRole::Drafts => Some(FolderRole::Drafts),
-        UnifiedRole::Starred | UnifiedRole::Snoozed => None,
-    }
+fn ids_of(refs: Vec<ActivityRef>) -> Vec<Id> {
+    refs.into_iter().map(|r| r.id).collect()
 }
 
 impl<'a> Gate<'a> {
-    pub fn open(store: &'a Store, journal: &'a Journal) -> Result<Gate<'a>> {
+    pub fn open(store: &'a Store) -> Result<Gate<'a>> {
         Ok(Gate {
             store,
-            journal,
             access: Access::load(store)?,
         })
     }
 
     pub fn access(&self) -> &Access {
         &self.access
+    }
+
+    fn scope(&self) -> &[Id] {
+        self.access.visible_ids()
+    }
+
+    /// Runs a core write and returns the activity entries it wrote. Core only reports writes
+    /// made on this thread, and a tool call runs on one blocking thread from start to end.
+    fn logged<T>(&self, write: impl FnOnce() -> stoke_core::Result<T>) -> Result<(T, Vec<Id>)> {
+        let (value, refs) = self.store.capture_activity(write)?;
+        Ok((value, ids_of(refs)))
     }
 
     // ---------- lookups that hide what Claude may not see ----------
@@ -130,16 +121,6 @@ impl<'a> Gate<'a> {
             .ok_or(ToolError::not_found("rule", id))
     }
 
-    /// A contact is hidden when every account it was seen in is hidden. Contacts created by
-    /// hand belong to no account and stay visible.
-    fn contact_visible(&self, detail: &ContactDetail) -> bool {
-        detail.account_ids.is_empty()
-            || detail
-                .account_ids
-                .iter()
-                .any(|&a| self.access.is_visible(a))
-    }
-
     // ---------- reading mail ----------
 
     pub fn accounts(&self) -> Result<Vec<&Account>> {
@@ -161,156 +142,43 @@ impl<'a> Gate<'a> {
             .collect())
     }
 
+    /// One page with counts, both limited to what Claude may see (or to one account).
     pub fn threads(
         &self,
         scope: ThreadScope,
         filter: ThreadFilter,
         limit: u32,
         cursor: Option<String>,
-    ) -> Result<ThreadList> {
+    ) -> Result<ThreadPage> {
         self.access.require(Permission::Read)?;
-        match scope {
+        let (view, one_account);
+        let accounts: &[Id] = match scope {
             ThreadScope::Folder(folder_id) => {
                 self.visible_folder(folder_id)?;
-                self.exact(MailboxView::Folder { folder_id }, filter, limit, cursor)
+                view = MailboxView::Folder { folder_id };
+                self.scope()
             }
-            ThreadScope::Mailbox {
-                role,
-                account: Some(account_id),
-            } => {
-                self.access.visible(account_id)?;
-                let unified = MailboxView::Unified { role };
-                let Some(frole) = folder_role(role) else {
-                    return self.filtered(unified, filter, limit, cursor, |t| {
-                        t.account_id == account_id
-                    });
-                };
-                let folders: Vec<Folder> = self
-                    .store
-                    .folders_for_account(account_id)?
-                    .into_iter()
-                    .filter(|f| f.role == frole)
-                    .collect();
-                match folders.as_slice() {
-                    [] => Ok(ThreadList {
-                        total: Some(0),
-                        unread: Some(0),
-                        ..ThreadList::default()
-                    }),
-                    [one] => self.exact(
-                        MailboxView::Folder { folder_id: one.id },
-                        filter,
-                        limit,
-                        cursor,
-                    ),
-                    _ => {
-                        let mut list = self.filtered(unified, filter, limit, cursor, |t| {
-                            t.account_id == account_id
-                        })?;
-                        let (total, unread) = self.count_folders(&folders, filter)?;
-                        list.total = Some(total);
-                        list.unread = Some(unread);
-                        Ok(list)
+            ThreadScope::Mailbox { role, account } => {
+                view = MailboxView::Unified { role };
+                match account {
+                    Some(a) => {
+                        self.access.visible(a)?;
+                        one_account = [a];
+                        &one_account
                     }
+                    None => self.scope(),
                 }
             }
-            ThreadScope::Mailbox {
-                role,
-                account: None,
-            } => {
-                let unified = MailboxView::Unified { role };
-                if !self.access.hides_any() {
-                    return self.exact(unified, filter, limit, cursor);
-                }
-                let mut list = self.filtered(unified, filter, limit, cursor, |t| {
-                    self.access.is_visible(t.account_id)
-                })?;
-                if let Some(frole) = folder_role(role) {
-                    let folders: Vec<Folder> = self
-                        .store
-                        .folders_list()?
-                        .into_iter()
-                        .filter(|f| f.role == frole && self.access.is_visible(f.account_id))
-                        .collect();
-                    let (total, unread) = self.count_folders(&folders, filter)?;
-                    list.total = Some(total);
-                    list.unread = Some(unread);
-                }
-                Ok(list)
-            }
-        }
-    }
-
-    fn exact(
-        &self,
-        view: MailboxView,
-        filter: ThreadFilter,
-        limit: u32,
-        cursor: Option<String>,
-    ) -> Result<ThreadList> {
-        let page = self.store.threads_list(&ThreadQuery {
-            view,
-            filter,
-            limit,
-            cursor,
-        })?;
-        Ok(ThreadList {
-            threads: page.threads,
-            next_cursor: page.next_cursor,
-            total: Some(page.total),
-            unread: Some(page.unread),
-        })
-    }
-
-    /// Reads core pages and drops threads that fail `keep`. Each round asks for exactly the
-    /// threads still missing and consumes the whole page, so core's cursor stays the right
-    /// place to continue. Counts are left out: core's would include hidden accounts.
-    fn filtered(
-        &self,
-        view: MailboxView,
-        filter: ThreadFilter,
-        limit: u32,
-        mut cursor: Option<String>,
-        keep: impl Fn(&ThreadSummary) -> bool,
-    ) -> Result<ThreadList> {
-        let limit = limit.max(1);
-        let mut threads = Vec::new();
-        for _ in 0..MAX_ROUNDS {
-            let missing = limit.saturating_sub(threads.len() as u32).max(1);
-            let page = self.store.threads_list(&ThreadQuery {
+        };
+        Ok(self.store.threads_list_scoped(
+            &ThreadQuery {
                 view,
                 filter,
-                limit: missing,
-                cursor: cursor.take(),
-            })?;
-            threads.extend(page.threads.into_iter().filter(|t| keep(t)));
-            cursor = page.next_cursor;
-            if threads.len() >= limit as usize || cursor.is_none() {
-                break;
-            }
-        }
-        Ok(ThreadList {
-            threads,
-            next_cursor: cursor,
-            total: None,
-            unread: None,
-        })
-    }
-
-    fn count_folders(&self, folders: &[Folder], filter: ThreadFilter) -> Result<(i64, i64)> {
-        let mut total = 0;
-        let mut unread = 0;
-        for f in folders {
-            let page = self.store.threads_list(&ThreadQuery {
-                view: MailboxView::Folder { folder_id: f.id },
-                filter,
-                limit: 1,
-                cursor: None,
-            })?;
-            total += page.total;
-            unread += page.unread;
-        }
-        Ok((total, unread))
+                limit,
+                cursor,
+            },
+            accounts,
+        )?)
     }
 
     /// The thread and its messages, oldest first.
@@ -344,19 +212,16 @@ impl<'a> Gate<'a> {
         limit: u32,
     ) -> Result<Vec<ThreadSummary>> {
         self.access.require(Permission::Read)?;
-        if let Some(a) = account {
-            self.access.visible(a)?;
-        }
-        let narrowing = account.is_some() || self.access.hides_any();
-        let fetch = if narrowing { MAX_PAGE } else { limit };
-        Ok(self
-            .store
-            .search(query, fetch)?
-            .into_iter()
-            .filter(|t| self.access.is_visible(t.account_id))
-            .filter(|t| account.is_none_or(|a| t.account_id == a))
-            .take(limit as usize)
-            .collect())
+        let one;
+        let accounts: &[Id] = match account {
+            Some(a) => {
+                self.access.visible(a)?;
+                one = [a];
+                &one
+            }
+            None => self.scope(),
+        };
+        Ok(self.store.search_scoped(query, limit, accounts)?)
     }
 
     pub fn drafts(&self, account: Option<Id>) -> Result<Vec<Draft>> {
@@ -377,6 +242,12 @@ impl<'a> Gate<'a> {
         self.visible_draft(id)
     }
 
+    /// The message a draft replies to or forwards, when Claude may see it.
+    pub fn source_message(&self, id: Id) -> Result<MessageRecord> {
+        self.access.require(Permission::Read)?;
+        self.visible_message(id)
+    }
+
     // ---------- contacts ----------
 
     /// Contacts in name order from `offset`, and the offset to continue from.
@@ -388,55 +259,37 @@ impl<'a> Gate<'a> {
         limit: usize,
     ) -> Result<(Vec<Contact>, Option<usize>)> {
         self.access.require(Permission::Contacts)?;
-        let all = self.store.contacts_list(filter, query)?;
-        let hides = self.access.hides_any();
-        let mut out = Vec::new();
-        let mut next = offset;
-        for contact in all.iter().skip(offset) {
-            if out.len() >= limit {
-                break;
-            }
-            next += 1;
-            if hides && !self.contact_visible(&self.store.contact_get(contact.id)?) {
-                continue;
-            }
-            out.push(contact.clone());
-        }
-        Ok((out, (next < all.len()).then_some(next)))
+        let all = self
+            .store
+            .contacts_list_scoped(filter, query, self.scope())?;
+        let page: Vec<Contact> = all.iter().skip(offset).take(limit).cloned().collect();
+        let next = offset + page.len();
+        Ok((page, (next < all.len()).then_some(next)))
     }
 
     pub fn contact(&self, id: Option<Id>, email: Option<&str>) -> Result<ContactView> {
         self.access.require(Permission::Contacts)?;
+        // A hidden contact looked up by address answers like an unknown address.
         let unknown_address = || ToolError::invalid("No contact with this address.");
-        let by_email = id.is_none();
-        let id = match (id, email) {
-            (Some(id), _) => id,
+        let mut detail = match (id, email) {
+            (Some(id), _) => self.store.contact_get_scoped(id, self.scope())?,
             (None, Some(email)) => {
-                self.store
+                let contact = self
+                    .store
                     .contact_by_email(email)?
-                    .ok_or_else(unknown_address)?
-                    .id
+                    .ok_or_else(unknown_address)?;
+                self.store
+                    .contact_get_scoped(contact.id, self.scope())
+                    .map_err(|e| match e {
+                        stoke_core::Error::NotFound { .. } => unknown_address(),
+                        other => other.into(),
+                    })?
             }
             (None, None) => return Err(ToolError::invalid("Give a contactId or an email.")),
         };
-        let mut detail = self.store.contact_get(id)?;
-        if !self.contact_visible(&detail) {
-            // Same answer as for a contact that does not exist.
-            return Err(if by_email {
-                unknown_address()
-            } else {
-                ToolError::not_found("contact", id)
-            });
-        }
-        detail.account_ids.retain(|&a| self.access.is_visible(a));
         detail.rule_ids.clear();
-        let recent = self.access.allows(Permission::Read).then(|| {
-            std::mem::take(&mut detail.recent)
-                .into_iter()
-                .filter(|t| self.access.is_visible(t.account_id))
-                .collect()
-        });
-        detail.recent.clear();
+        let recent = std::mem::take(&mut detail.recent);
+        let recent = self.access.allows(Permission::Read).then_some(recent);
         Ok(ContactView { detail, recent })
     }
 
@@ -480,25 +333,20 @@ impl<'a> Gate<'a> {
                 }
             }
         }
-        self.journal.serial(|| {
-            let mut report = ChangeReport::default();
-            for action in actions {
-                for ids in by_account.values() {
-                    let outcome = self.store.apply_thread_action(ids, action, Origin::Mcp)?;
-                    if let Some(entry) = outcome.activity_id {
-                        self.journal.note(entry, Kind::Mail);
-                        report.activity_ids.push(entry);
-                    }
-                    report.messages_changed += outcome.messages_changed;
-                    for t in outcome.thread_ids {
-                        if !report.thread_ids.contains(&t) {
-                            report.thread_ids.push(t);
-                        }
+        let mut report = ChangeReport::default();
+        for action in actions {
+            for ids in by_account.values() {
+                let outcome = self.store.apply_thread_action(ids, action, Origin::Mcp)?;
+                report.activity_ids.extend(outcome.activity_id);
+                report.messages_changed += outcome.messages_changed;
+                for t in outcome.thread_ids {
+                    if !report.thread_ids.contains(&t) {
+                        report.thread_ids.push(t);
                     }
                 }
             }
-            Ok(report)
-        })
+        }
+        Ok(report)
     }
 
     // ---------- drafts ----------
@@ -535,13 +383,14 @@ impl<'a> Gate<'a> {
         Ok(draft)
     }
 
-    /// Creates a draft prefilled by core (recipients, subject, quote and threading headers
-    /// for replies and forwards). Returns the draft and the creation's activity entry.
+    /// Creates a draft in one change: core's prefill (recipients, subject, quote and threading
+    /// headers for replies and forwards) with `fields` on top. Returns its activity entry.
     pub fn draft_create(
         &self,
         mode: ComposeMode,
         account: Option<Id>,
         source_message: Option<Id>,
+        fields: &DraftFields,
     ) -> Result<(Draft, Vec<Id>)> {
         self.access.require(Permission::Drafts)?;
         if mode != ComposeMode::New && source_message.is_none() {
@@ -580,9 +429,14 @@ impl<'a> Gate<'a> {
             },
         };
         self.access.require_triage(account_id)?;
-        self.journal.logged(self.store, Kind::Draft, || {
-            self.store
-                .draft_create(mode, Some(account_id), source_message, Origin::Mcp)
+        self.logged(|| {
+            self.store.draft_create_with(
+                mode,
+                Some(account_id),
+                source_message,
+                fields,
+                Origin::Mcp,
+            )
         })
     }
 
@@ -593,16 +447,12 @@ impl<'a> Gate<'a> {
                 "A draft cannot be moved to another account.",
             ));
         }
-        self.journal.logged(self.store, Kind::Draft, || {
-            self.store.draft_save(input, Origin::Mcp)
-        })
+        self.logged(|| self.store.draft_save(input, Origin::Mcp))
     }
 
     pub fn draft_delete(&self, id: Id) -> Result<Vec<Id>> {
         self.draft_for_edit(id)?;
-        let ((), ids) = self.journal.logged(self.store, Kind::Draft, || {
-            self.store.draft_delete(id, Origin::Mcp)
-        })?;
+        let ((), ids) = self.logged(|| self.store.draft_delete(id, Origin::Mcp))?;
         Ok(ids)
     }
 
@@ -620,17 +470,9 @@ impl<'a> Gate<'a> {
 
     pub fn blocked_senders(&self) -> Result<Vec<Contact>> {
         self.access.require(Permission::Rules)?;
-        let mut blocked = self.store.contacts_list(ContactFilter::Blocked, None)?;
-        if self.access.hides_any() {
-            let mut keep = Vec::with_capacity(blocked.len());
-            for c in blocked {
-                if self.contact_visible(&self.store.contact_get(c.id)?) {
-                    keep.push(c);
-                }
-            }
-            blocked = keep;
-        }
-        Ok(blocked)
+        Ok(self
+            .store
+            .contacts_list_scoped(ContactFilter::Blocked, None, self.scope())?)
     }
 
     /// A rule changes mail of the account it is for, or of every account.
@@ -655,120 +497,101 @@ impl<'a> Gate<'a> {
                 self.visible_folder(folder_id)?;
             }
         }
-        self.journal.logged(self.store, Kind::Rule, || {
-            self.store.rule_save(input, Origin::Mcp)
-        })
+        self.logged(|| self.store.rule_save(input, Origin::Mcp))
     }
 
     pub fn rule_delete(&self, id: Id) -> Result<Vec<Id>> {
         self.access.require(Permission::Rules)?;
         let existing = self.visible_rule(id)?;
         self.require_rule_scope(existing.account_id)?;
-        let ((), ids) = self.journal.logged(self.store, Kind::Rule, || {
-            self.store.rule_delete(id, Origin::Mcp)
-        })?;
+        let ((), ids) = self.logged(|| self.store.rule_delete(id, Origin::Mcp))?;
         Ok(ids)
     }
 
     /// Blocks or unblocks an address. An unknown address is added as a contact first.
     pub fn block_sender(&self, email: &str, blocked: bool) -> Result<(Option<Contact>, Vec<Id>)> {
         self.access.require(Permission::Rules)?;
-        let mut ids = Vec::new();
-        let contact = match self.store.contact_by_email(email)? {
-            // Its activity entry would carry a name from mail Claude may not see.
-            Some(c) if !self.contact_visible(&self.store.contact_get(c.id)?) => {
-                return Err(ToolError::Denied(
-                    "Claude cannot change this address; the owner can block it in the Stoke app."
-                        .into(),
-                ));
-            }
-            Some(c) => c,
-            None if !blocked => return Ok((None, ids)),
-            None => {
-                let input = ContactInput {
-                    name: String::new(),
-                    email: email.to_owned(),
-                    company: None,
-                    phone: None,
-                };
-                let (created, new) = self.journal.logged(self.store, Kind::Contact, || {
-                    self.store.contact_create(&input, Origin::Mcp)
-                })?;
-                ids.extend(new);
-                created
-            }
+        let existing = match self.store.contact_by_email(email)? {
+            Some(c) => match self.store.contact_get_scoped(c.id, self.scope()) {
+                Ok(_) => Some(c),
+                // Its activity entry would carry a name from mail Claude may not see.
+                Err(stoke_core::Error::NotFound { .. }) => {
+                    return Err(ToolError::Denied(
+                        "Claude cannot change this address; the owner can block it in the Stoke app.".into(),
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            },
+            None => None,
         };
+        if existing.is_none() && !blocked {
+            return Ok((None, Vec::new()));
+        }
         let patch = ContactPatch {
             blocked: Some(blocked),
             ..ContactPatch::default()
         };
-        let (updated, new) = self.journal.logged(self.store, Kind::Contact, || {
+        let (updated, ids) = self.logged(|| {
+            let contact = match existing {
+                Some(c) => c,
+                None => self.store.contact_create(
+                    &ContactInput {
+                        name: String::new(),
+                        email: email.to_owned(),
+                        company: None,
+                        phone: None,
+                    },
+                    Origin::Mcp,
+                )?,
+            };
             self.store.contact_update(contact.id, &patch, Origin::Mcp)
         })?;
-        let mut all = new;
-        all.extend(ids);
-        Ok((Some(updated), all))
+        Ok((Some(updated), ids))
     }
 
     // ---------- activity ----------
 
     pub fn activity(&self, limit: u32) -> Result<Vec<ActivityEntry>> {
         self.access.require(Permission::Read)?;
-        let fetch = if self.access.hides_any() {
-            MAX_PAGE
-        } else {
-            limit
-        };
-        Ok(self
-            .store
-            .activity_list(fetch)?
-            .into_iter()
-            .filter(|e| e.account_id.is_none_or(|a| self.access.is_visible(a)))
-            .take(limit as usize)
-            .collect())
+        Ok(self.store.activity_list_scoped(limit, self.scope())?)
     }
 
-    /// Undoes an MCP or rule entry. The permission checked is the one that covers the kind
-    /// of change; for MCP entries written by an earlier server process the kind is unknown,
-    /// so every switch that could have produced the entry must be on.
+    /// Undoes an MCP or rule entry. The switch checked is the one for the kind of change core
+    /// stored with the entry, and every account it touched must be at triage.
+    ///
+    /// An entry of kind `Undo` records an undo. It cannot be undone itself; the change it
+    /// reverted is redone by making it again (archive again, save the rule again).
     pub fn undo(&self, entry_id: Id) -> Result<Option<Id>> {
-        let entry = self.store.activity_get(entry_id)?;
-        if entry.actor == Actor::User {
-            return Err(ToolError::not_found("activity entry", entry_id));
+        let not_found = || ToolError::not_found("activity entry", entry_id);
+        let info = self.store.activity_info(entry_id)?;
+        if info.entry.actor == Actor::User
+            || info.account_ids.iter().any(|&a| !self.access.is_visible(a))
+        {
+            return Err(not_found());
         }
-        if let Some(a) = entry.account_id {
-            self.access
-                .visible(a)
-                .map_err(|_| ToolError::not_found("activity entry", entry_id))?;
-        }
-        let kind = match entry.actor {
-            Actor::Rule => Some(Kind::Mail),
-            _ => self.journal.kind(entry_id),
-        };
-        let needed: &[Permission] = match kind {
-            Some(Kind::Mail) => &[Permission::Organize],
-            Some(Kind::Draft) => &[Permission::Drafts],
-            Some(Kind::Rule | Kind::Contact) => &[Permission::Rules],
-            None if entry.account_id.is_some() => {
-                &[Permission::Organize, Permission::Drafts, Permission::Rules]
+        let permission = match info.kind {
+            ActivityKind::Mail => Permission::Organize,
+            ActivityKind::Draft => Permission::Drafts,
+            ActivityKind::Rule | ActivityKind::Contact => Permission::Rules,
+            ActivityKind::Undo => {
+                return Err(ToolError::invalid(format!(
+                    "Entry {entry_id} records an undo and cannot be undone itself. To redo the original change, make it again."
+                )));
             }
-            None => &[Permission::Rules],
         };
-        for &p in needed {
-            self.access.require(p)?;
-        }
-        match (kind, entry.account_id) {
-            (Some(Kind::Contact), _) => {}
-            (_, Some(a)) => {
-                self.access.require_triage(a)?;
-            }
-            (_, None) => self
+        self.access.require(permission)?;
+        match (info.kind, info.account_ids.as_slice()) {
+            // The block list is not tied to an account.
+            (ActivityKind::Contact, _) => {}
+            (_, []) => self
                 .access
                 .require_triage_everywhere("Undoing this change")?,
+            (_, accounts) => {
+                for &a in accounts {
+                    self.access.require_triage(a)?;
+                }
+            }
         }
-        self.journal.serial(|| {
-            let outcome = self.store.activity_undo(entry_id, Origin::Mcp)?;
-            Ok(outcome.activity_id)
-        })
+        Ok(self.store.activity_undo(entry_id, Origin::Mcp)?.activity_id)
     }
 }

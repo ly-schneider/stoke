@@ -450,22 +450,24 @@ fn undo_needs_the_switch_of_the_change_it_reverts() {
         "{msg}"
     );
 
-    // A server started later does not know what kind an entry is and needs every switch
-    // that could have written it.
-    let later = Service::new(Arc::clone(&fx.store));
+    // Another server on its own connection reads the kind from the database: the drafts
+    // switch alone is enough to undo a draft entry it did not write.
+    let other = Service::new(Arc::new(
+        stoke_core::Store::open_existing(&fx.path).unwrap(),
+    ));
     fx.set(fx.only(Permission::Drafts));
-    let msg = later
-        .call("undo_activity", json!({ "activityId": draft_entry }))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        msg.contains("«Verschieben, archivieren, markieren»"),
-        "{msg}"
-    );
-    fx.set(common::all_on());
-    later
+    other
         .call("undo_activity", json!({ "activityId": draft_entry }))
         .unwrap();
+    fx.set(common::all_on());
+
+    // The record of an undo is not undoable itself.
+    let log = fx.ok("list_activity", json!({ "limit": 1 }));
+    let undo_record = log["entries"][0]["activityId"].as_i64().unwrap();
+    let msg = fx
+        .err("undo_activity", json!({ "activityId": undo_record }))
+        .to_string();
+    assert!(msg.contains("records an undo"), "{msg}");
 
     // An account set to read since: the change can no longer be undone by Claude.
     fx.store
