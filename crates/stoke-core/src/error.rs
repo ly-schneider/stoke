@@ -23,6 +23,16 @@ pub enum Error {
         "Die Datenbank stammt von einer neueren Stoke-Version (Schema {found}, unterstützt bis {supported})."
     )]
     SchemaTooNew { found: i64, supported: i64 },
+
+    /// `Store::open_existing` found no database file.
+    #[error("Keine Stoke-Datenbank unter {}. Stoke wurde hier noch nicht eingerichtet.", path.display())]
+    DatabaseMissing { path: std::path::PathBuf },
+
+    /// `Store::open_existing` found a database an older Stoke has not migrated yet.
+    #[error(
+        "Die Datenbank stammt von einer älteren Stoke-Version (Schema {found}, erwartet {expected}). Bitte zuerst die Stoke-App starten."
+    )]
+    SchemaTooOld { found: i64, expected: i64 },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

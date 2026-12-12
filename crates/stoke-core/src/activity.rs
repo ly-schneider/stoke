@@ -1,5 +1,7 @@
 //! The activity log: every change made by MCP or a rule, with the state needed to undo it.
 
+use std::cell::RefCell;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +59,105 @@ impl Change {
     fn undoable(&self) -> bool {
         !matches!(self, Change::Undo { .. })
     }
+
+    fn kind(&self) -> ActivityKind {
+        match self {
+            Change::Mail { .. } => ActivityKind::Mail,
+            Change::DraftCreated { .. }
+            | Change::DraftUpdated { .. }
+            | Change::DraftDeleted { .. } => ActivityKind::Draft,
+            Change::ContactUpdated { .. } | Change::ContactCreated { .. } => ActivityKind::Contact,
+            Change::RuleSaved { .. } | Change::RuleDeleted { .. } => ActivityKind::Rule,
+            Change::Undo { .. } => ActivityKind::Undo,
+        }
+    }
+
+    /// Every account the change touched; empty for contacts and rules without an account.
+    fn accounts(&self, account_id: Option<Id>) -> Vec<Id> {
+        let mut ids: Vec<Id> = match self {
+            Change::Mail { messages, snoozes } => messages
+                .iter()
+                .map(|m| m.account_id)
+                .chain(snoozes.iter().map(|s| s.account_id))
+                .collect(),
+            _ => account_id.into_iter().collect(),
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+}
+
+/// What kind of change an entry records, so a caller can check the matching permission
+/// before undoing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ActivityKind {
+    /// Thread and message changes (move, flags, snooze, rules acting on mail).
+    Mail,
+    Draft,
+    Rule,
+    Contact,
+    /// The record of an undo; not undoable itself.
+    Undo,
+}
+text_enum!(ActivityKind {
+    Mail => "mail",
+    Draft => "draft",
+    Rule => "rule",
+    Contact => "contact",
+    Undo => "undo",
+});
+
+/// An entry written by a write, as returned by `Store::capture_activity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityRef {
+    pub id: Id,
+    pub kind: ActivityKind,
+}
+
+/// An entry with what `ActivityEntry` leaves out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityInfo {
+    pub entry: ActivityEntry,
+    pub kind: ActivityKind,
+    /// Every account the change touched; empty for contacts and global rules.
+    pub account_ids: Vec<Id>,
+}
+
+thread_local! {
+    /// Open `capture_activity` frames on this thread, innermost last.
+    static CAPTURES: RefCell<Vec<Vec<ActivityRef>>> = const { RefCell::new(Vec::new()) };
+    /// Entries recorded in the write transaction running on this thread.
+    static IN_TX: RefCell<Vec<ActivityRef>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn capture_tx_begin() {
+    IN_TX.with(|t| t.borrow_mut().clear());
+}
+
+pub(crate) fn capture_tx_end(committed: bool) {
+    let written = IN_TX.with(|t| std::mem::take(&mut *t.borrow_mut()));
+    if committed && !written.is_empty() {
+        CAPTURES.with(|c| {
+            for frame in c.borrow_mut().iter_mut() {
+                frame.extend_from_slice(&written);
+            }
+        });
+    }
+}
+
+/// Pops the frame even when the closure panics.
+struct CaptureFrame;
+
+impl Drop for CaptureFrame {
+    fn drop(&mut self) {
+        CAPTURES.with(|c| {
+            c.borrow_mut().pop();
+        });
+    }
 }
 
 /// The user's own undo entries kept; older ones are deleted as new ones arrive.
@@ -79,9 +180,10 @@ pub(crate) fn record(
     at: i64,
     change: &Change,
 ) -> Result<Id> {
+    let kind = change.kind();
     conn.prepare_cached(
-        "INSERT INTO activity (actor, summary, account_id, at, undoable, change)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO activity (actor, summary, account_id, at, undoable, change, kind, accounts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?
     .execute(params![
         actor,
@@ -89,9 +191,21 @@ pub(crate) fn record(
         account_id,
         at,
         change.undoable(),
-        serde_json::to_string(change)?
+        serde_json::to_string(change)?,
+        kind,
+        serde_json::to_string(&change.accounts(account_id))?
     ])?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    IN_TX.with(|t| t.borrow_mut().push(ActivityRef { id, kind }));
+    Ok(id)
+}
+
+/// The SQL condition "every account the entry touched is in the JSON array `?{param}`".
+fn entry_in_scope(param: u8) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM json_each(activity.accounts) j
+                     WHERE j.value NOT IN (SELECT value FROM json_each(?{param})))"
+    )
 }
 
 const ENTRY_COLS: &str = "id, actor, summary, account_id, at, undoable, undone";
@@ -127,6 +241,53 @@ impl Store {
             let rows = stmt.query_map([limit], entry_from_row)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
+    }
+
+    /// Like `activity_list`, but only entries whose every touched account is in `accounts`.
+    /// Entries that touch no account (contacts, global rules) are always included.
+    pub fn activity_list_scoped(&self, limit: u32, accounts: &[Id]) -> Result<Vec<ActivityEntry>> {
+        let scope = serde_json::to_string(accounts)?;
+        self.read(|c| {
+            let sql = format!(
+                "SELECT {ENTRY_COLS} FROM activity WHERE actor <> 'user' AND {}
+                 ORDER BY at DESC, id DESC LIMIT ?1",
+                entry_in_scope(2)
+            );
+            let mut stmt = c.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params![limit, scope], entry_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The entry with its kind and the accounts it touched.
+    pub fn activity_info(&self, id: Id) -> Result<ActivityInfo> {
+        self.read(|c| {
+            let entry = entry_get(c, id)?;
+            let (kind, accounts): (ActivityKind, String) = c
+                .prepare_cached("SELECT kind, accounts FROM activity WHERE id = ?1")?
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(ActivityInfo {
+                entry,
+                kind,
+                account_ids: serde_json::from_str(&accounts)?,
+            })
+        })
+    }
+
+    /// Runs `f` and returns the activity entries that writes on this thread committed while
+    /// it ran, oldest first. Writes by other threads or processes are never included, so this
+    /// is exact even when several writers interleave. Entries of a write that failed or rolled
+    /// back are not reported. Captures nest: an outer capture also sees inner ones.
+    pub fn capture_activity<T, E>(
+        &self,
+        f: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<(T, Vec<ActivityRef>), E> {
+        CAPTURES.with(|c| c.borrow_mut().push(Vec::new()));
+        let frame = CaptureFrame;
+        let result = f();
+        let captured = CAPTURES.with(|c| c.borrow_mut().last_mut().map(std::mem::take));
+        drop(frame);
+        result.map(|v| (v, captured.unwrap_or_default()))
     }
 
     pub fn activity_get(&self, id: Id) -> Result<ActivityEntry> {
@@ -229,5 +390,217 @@ impl Store {
     /// Deletes entries older than `before`.
     pub fn activity_prune(&self, before: i64) -> Result<usize> {
         self.write(|tx| Ok(tx.execute("DELETE FROM activity WHERE at < ?1", [before])?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::testutil::*;
+    use crate::types::*;
+    use crate::{DraftFields, RuleAction, RuleCondition, RuleField, RuleInput, RuleMatch, RuleOp};
+
+    #[test]
+    fn scoped_activity_hides_entries_touching_hidden_accounts() {
+        let (store, acc) = store_with_account();
+        let hidden = add_account(&store, "geheim@example.net");
+        let a = store
+            .messages_upsert(acc.inbox, &[msg(1, "Sichtbar", "a@example.org", 1)])
+            .unwrap();
+        let h = store
+            .messages_upsert(hidden.inbox, &[msg(1, "Geheim", "b@example.org", 2)])
+            .unwrap();
+        let (ta, th) = (a.inserted[0].thread_id, h.inserted[0].thread_id);
+        store
+            .apply_thread_action(&[ta], &ThreadAction::MarkRead, Actor::Mcp)
+            .unwrap();
+        store
+            .apply_thread_action(&[th], &ThreadAction::MarkRead, Actor::Mcp)
+            .unwrap();
+        let both = store
+            .apply_thread_action(&[ta, th], &ThreadAction::Star, Actor::Mcp)
+            .unwrap();
+        store
+            .contact_create(
+                &ContactInput {
+                    name: String::new(),
+                    email: "c@example.org".into(),
+                    company: None,
+                    phone: None,
+                },
+                Actor::Mcp,
+            )
+            .unwrap();
+        assert_eq!(store.activity_list(10).unwrap().len(), 4);
+        let scoped = store.activity_list_scoped(10, &[acc.id]).unwrap();
+        let summaries: Vec<&str> = scoped.iter().map(|e| e.summary.as_str()).collect();
+        assert_eq!(
+            summaries,
+            vec![
+                "Kontakt «c@example.org» erstellt",
+                "«Sichtbar» als gelesen markiert"
+            ]
+        );
+        let info = store.activity_info(both.activity_id.unwrap()).unwrap();
+        assert_eq!(info.kind, ActivityKind::Mail);
+        assert_eq!(info.account_ids, vec![acc.id, hidden.id]);
+        assert_eq!(info.entry.account_id, None);
+    }
+
+    #[test]
+    fn capture_reports_exactly_the_entries_of_a_write() {
+        let (store, acc) = store_with_account();
+        let (draft, created) = store
+            .capture_activity(|| {
+                store.draft_create(ComposeMode::New, Some(acc.id), None, Actor::Mcp)
+            })
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].kind, ActivityKind::Draft);
+        let ((), deleted) = store
+            .capture_activity(|| store.draft_delete(draft.id, Actor::Mcp))
+            .unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_ne!(deleted[0].id, created[0].id);
+
+        let rule = RuleInput {
+            id: None,
+            name: "Shop".into(),
+            enabled: true,
+            account_id: Some(acc.id),
+            match_mode: RuleMatch::All,
+            conditions: vec![RuleCondition {
+                field: RuleField::From,
+                op: RuleOp::Contains,
+                value: "shop".into(),
+            }],
+            actions: vec![RuleAction::Archive],
+        };
+        let (saved, refs) = store
+            .capture_activity(|| store.rule_save(&rule, Actor::Mcp))
+            .unwrap();
+        assert_eq!(
+            refs.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            vec![ActivityKind::Rule]
+        );
+        assert_eq!(
+            store.activity_info(refs[0].id).unwrap().kind,
+            ActivityKind::Rule
+        );
+        let ((), refs) = store
+            .capture_activity(|| store.rule_delete(saved.id, Actor::Mcp))
+            .unwrap();
+        assert_eq!(refs.len(), 1);
+
+        // User changes to drafts write nothing; a failed write reports nothing.
+        let (_, none) = store
+            .capture_activity(|| {
+                store.draft_create(ComposeMode::New, Some(acc.id), None, Actor::User)
+            })
+            .unwrap();
+        assert!(none.is_empty());
+        let failed = store.capture_activity(|| store.draft_delete(9_999, Actor::Mcp));
+        assert!(failed.is_err());
+
+        // Nested captures: the outer one sees both writes, the inner one only its own.
+        let ((_, inner), outer) = store
+            .capture_activity(|| {
+                store.draft_create(ComposeMode::New, Some(acc.id), None, Actor::Mcp)?;
+                store.capture_activity(|| {
+                    store.draft_create_with(
+                        ComposeMode::New,
+                        Some(acc.id),
+                        None,
+                        &DraftFields {
+                            subject: Some("Innen".into()),
+                            ..Default::default()
+                        },
+                        Actor::Mcp,
+                    )
+                })
+            })
+            .unwrap();
+        assert_eq!(inner.len(), 1);
+        assert_eq!(outer.len(), 2);
+        assert_eq!(outer[1], inner[0]);
+    }
+
+    #[test]
+    fn capture_is_exact_under_interleaved_writers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        let store = Arc::new(crate::Store::open(&path).unwrap());
+        let acc = add_account(&store, "acc@example.org");
+        let r = store
+            .messages_upsert(acc.inbox, &[msg(1, "Hallo", "anna@example.org", 1)])
+            .unwrap();
+        let thread = r.inserted[0].thread_id;
+        let contact = store.contact_by_email("anna@example.org").unwrap().unwrap();
+
+        const ROUNDS: usize = 40;
+        // Another thread of this process and a second connection (like the CLI) keep logging
+        // MCP changes while the main thread captures its own.
+        let noisy = Arc::clone(&store);
+        let same_process = std::thread::spawn(move || {
+            for i in 0..ROUNDS {
+                let action = if i % 2 == 0 {
+                    ThreadAction::Star
+                } else {
+                    ThreadAction::Unstar
+                };
+                noisy
+                    .apply_thread_action(&[thread], &action, Actor::Mcp)
+                    .unwrap();
+            }
+        });
+        let other_path = path.clone();
+        let other_process = std::thread::spawn(move || {
+            let other = crate::Store::open(&other_path).unwrap();
+            for i in 0..ROUNDS {
+                let patch = ContactPatch {
+                    important: Some(i % 2 == 0),
+                    ..Default::default()
+                };
+                other
+                    .contact_update(contact.id, &patch, Actor::Mcp)
+                    .unwrap();
+            }
+        });
+        let mut mine = Vec::new();
+        for _ in 0..ROUNDS {
+            let (_, refs) = store
+                .capture_activity(|| {
+                    store.draft_create_with(
+                        ComposeMode::New,
+                        Some(acc.id),
+                        None,
+                        &DraftFields {
+                            subject: Some("Eigener Entwurf".into()),
+                            ..Default::default()
+                        },
+                        Actor::Mcp,
+                    )
+                })
+                .unwrap();
+            assert_eq!(refs.len(), 1);
+            mine.push(refs[0]);
+        }
+        same_process.join().unwrap();
+        other_process.join().unwrap();
+        for r in &mine {
+            let info = store.activity_info(r.id).unwrap();
+            assert_eq!(info.kind, ActivityKind::Draft);
+            assert_eq!(info.entry.summary, "Entwurf «Eigener Entwurf» erstellt");
+        }
+        let drafts_logged = store
+            .activity_list(1_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.summary.starts_with("Entwurf"))
+            .count();
+        assert_eq!(drafts_logged, ROUNDS);
+        assert_eq!(store.activity_list(1_000).unwrap().len(), 3 * ROUNDS);
     }
 }

@@ -255,6 +255,22 @@ fn bench_100k() {
             })
             .unwrap()
     });
+    let visible: Vec<Id> = store
+        .accounts_list()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .map(|a| a.id)
+        .collect();
+    let t_scoped = time(runs, || {
+        store.threads_list_scoped(&inbox, &visible).unwrap()
+    });
+    let t_search_scoped = time(runs, || {
+        store.search_scoped("Offerte", 50, &visible).unwrap()
+    });
+    let t_triage = time(runs, || {
+        store.triage_next(crate::TriageState::Pending, 100).unwrap()
+    });
     let t_folder = time(runs, || {
         store
             .threads_list(&ThreadQuery {
@@ -330,6 +346,9 @@ fn bench_100k() {
     println!("threads_list unified inbox, unread filter  {t_unread:>10.2?}");
     println!("threads_list unified inbox, people filter  {t_people:>10.2?}");
     println!("threads_list single folder, 100            {t_folder:>10.2?}");
+    println!("threads_list_scoped inbox, 4 of 5 accounts {t_scoped:>10.2?}");
+    println!("search_scoped \"Offerte\", 4 of 5 accounts  {t_search_scoped:>10.2?}");
+    println!("triage_next pending, 100                   {t_triage:>10.2?}");
     println!(
         "thread_get ({} msgs)                        {t_get:>10.2?}",
         store.thread_get(big_thread).unwrap().len()

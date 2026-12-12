@@ -25,6 +25,7 @@ use crate::ops::{self, ImapFlag, OpPayload, Rollback, mask};
 use crate::rules::RuleHit;
 use crate::store::Store;
 use crate::threading;
+use crate::triage::Decider;
 use crate::types::{ActionResult, Category, FolderRole, Id, Origin, RuleAction, ThreadAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,6 +647,83 @@ fn single_account(changes: &[MessageChange], snoozes: &[SnoozeChange]) -> Option
     ids.all(|a| a == first).then_some(first)
 }
 
+pub(crate) fn apply_rule_in(
+    tx: &Connection,
+    message_id: Id,
+    hit: &RuleHit,
+    now: i64,
+) -> Result<ActionOutcome> {
+    let mut rows = load_rows(tx, "m.id", &[message_id])?;
+    if rows.is_empty() {
+        return Err(Error::not_found("Nachricht", message_id));
+    }
+    let mut planner = Planner {
+        conn: tx,
+        folders: HashMap::new(),
+    };
+    let mut verbs = Vec::new();
+    for a in &hit.actions {
+        match rule_action_as_thread_action(a) {
+            Some(ta) => {
+                planner.plan(&mut rows, &ta, Scope::Messages)?;
+                verbs.push(verb(tx, &ta)?);
+            }
+            None => {
+                if let RuleAction::SetCategory { category } = *a {
+                    rows.iter_mut().for_each(|r| r.state.category = category);
+                    verbs.push(format!("als «{}» eingeordnet", category_label(category)));
+                }
+            }
+        }
+    }
+    let changes = changes_of(&rows);
+    let op_ids = commit(tx, &changes, &[], Origin::Rule, true, now)?;
+    mark_decided(tx, &changes, Decider::Rule)?;
+    let activity_id = if changes.is_empty() {
+        None
+    } else {
+        let subject: String = tx.query_row(
+            "SELECT subject FROM messages WHERE id = ?1",
+            [message_id],
+            |r| r.get(0),
+        )?;
+        Some(activity::record(
+            tx,
+            Origin::Rule,
+            &format!(
+                "Regel «{}»: «{}» {}",
+                hit.rule_name,
+                subject.trim(),
+                verbs.join(", ")
+            ),
+            single_account(&changes, &[]),
+            now,
+            &Change::Mail {
+                messages: changes.clone(),
+                snoozes: Vec::new(),
+            },
+        )?)
+    };
+    outcome(&changes, &[], tx, op_ids, activity_id, activity_id)
+}
+
+/// Notes who set category and importance, so the triage never overwrites a choice made by
+/// hand or by a rule.
+fn mark_decided(conn: &Connection, changes: &[MessageChange], by: Decider) -> Result<()> {
+    let mut category = conn.prepare_cached("UPDATE messages SET category_by = ?2 WHERE id = ?1")?;
+    let mut importance =
+        conn.prepare_cached("UPDATE messages SET importance_by = ?2 WHERE id = ?1")?;
+    for c in changes {
+        if c.before.category != c.after.category {
+            category.execute(params![c.message_id, by])?;
+        }
+        if c.before.important != c.after.important {
+            importance.execute(params![c.message_id, by])?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     /// Applies a thread action locally, enqueues the server ops and, for origin `mcp` or
     /// `rule`, writes an undoable activity entry. Unknown thread ids are ignored.
@@ -698,6 +776,12 @@ impl Store {
 
             let label = thread_label(tx, &existing)?;
             let op_ids = commit(tx, &changes, &snoozes, origin, true, now)?;
+            let by = if origin == Origin::Rule {
+                Decider::Rule
+            } else {
+                Decider::Manual
+            };
+            mark_decided(tx, &changes, by)?;
             // Every origin gets an undo entry; the user's own are hidden from the log.
             let entry_id = if !changes.is_empty() || !snoozes.is_empty() {
                 let summary = match action {
@@ -730,59 +814,7 @@ impl Store {
     /// a single undoable activity entry for them.
     pub fn apply_rule(&self, message_id: Id, hit: &RuleHit) -> Result<ActionOutcome> {
         let now = self.now();
-        self.write(|tx| {
-            let mut rows = load_rows(tx, "m.id", &[message_id])?;
-            if rows.is_empty() {
-                return Err(Error::not_found("Nachricht", message_id));
-            }
-            let mut planner = Planner {
-                conn: tx,
-                folders: HashMap::new(),
-            };
-            let mut verbs = Vec::new();
-            for a in &hit.actions {
-                match rule_action_as_thread_action(a) {
-                    Some(ta) => {
-                        planner.plan(&mut rows, &ta, Scope::Messages)?;
-                        verbs.push(verb(tx, &ta)?);
-                    }
-                    None => {
-                        if let RuleAction::SetCategory { category } = *a {
-                            rows.iter_mut().for_each(|r| r.state.category = category);
-                            verbs.push(format!("als «{}» eingeordnet", category_label(category)));
-                        }
-                    }
-                }
-            }
-            let changes = changes_of(&rows);
-            let op_ids = commit(tx, &changes, &[], Origin::Rule, true, now)?;
-            let activity_id = if changes.is_empty() {
-                None
-            } else {
-                let subject: String = tx.query_row(
-                    "SELECT subject FROM messages WHERE id = ?1",
-                    [message_id],
-                    |r| r.get(0),
-                )?;
-                Some(activity::record(
-                    tx,
-                    Origin::Rule,
-                    &format!(
-                        "Regel «{}»: «{}» {}",
-                        hit.rule_name,
-                        subject.trim(),
-                        verbs.join(", ")
-                    ),
-                    single_account(&changes, &[]),
-                    now,
-                    &Change::Mail {
-                        messages: changes.clone(),
-                        snoozes: Vec::new(),
-                    },
-                )?)
-            };
-            outcome(&changes, &[], tx, op_ids, activity_id, activity_id)
-        })
+        self.write(|tx| apply_rule_in(tx, message_id, hit, now))
     }
 
     /// Deletes the trash and spam copies of these threads for good (empty trash). User only:

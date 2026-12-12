@@ -45,6 +45,71 @@ pub(crate) fn contact_get(conn: &Connection, id: Id) -> Result<Contact> {
         .or_not_found("Kontakt", id)
 }
 
+/// "Visible with the accounts in the JSON array `?{param}`": seen in one of them, or in none.
+fn contact_in_scope(param: u8) -> String {
+    format!(
+        "(NOT EXISTS (SELECT 1 FROM contact_accounts ca WHERE ca.contact_id = contacts.id)
+          OR EXISTS (SELECT 1 FROM contact_accounts ca WHERE ca.contact_id = contacts.id
+                       AND ca.account_id IN (SELECT value FROM json_each(?{param}))))"
+    )
+}
+
+fn contact_detail(c: &Connection, id: Id, accounts: Option<&[Id]>) -> Result<ContactDetail> {
+    let contact = contact_get(c, id)?;
+    let mut account_ids: Vec<Id> = {
+        let mut stmt = c.prepare_cached(
+            "SELECT account_id FROM contact_accounts WHERE contact_id = ?1 ORDER BY account_id",
+        )?;
+        let rows = stmt.query_map([id], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if let Some(visible) = accounts {
+        if !account_ids.is_empty() && !account_ids.iter().any(|a| visible.contains(a)) {
+            return Err(Error::not_found("Kontakt", id));
+        }
+        account_ids.retain(|a| visible.contains(a));
+    }
+    let thread_ids: Vec<Id> = {
+        let mut stmt = c.prepare_cached(
+            "SELECT thread_id, account_id FROM messages WHERE from_email = ?1
+             GROUP BY thread_id ORDER BY max(date) DESC",
+        )?;
+        let rows = stmt.query_map([&contact.email], |r| {
+            Ok((r.get::<_, Id>(0)?, r.get::<_, Id>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (thread, account) = row?;
+            if accounts.is_none_or(|v| v.contains(&account)) {
+                out.push(thread);
+                if out.len() >= RECENT_THREADS as usize {
+                    break;
+                }
+            }
+        }
+        out
+    };
+    let recent = queries::summaries_by_id(c, &thread_ids)?;
+    let mut rule_ids = rules::rules_mentioning(c, &contact.email)?;
+    if let Some(visible) = accounts {
+        let mut stmt = c.prepare_cached("SELECT account_id FROM rules WHERE id = ?1")?;
+        let mut keep = Vec::with_capacity(rule_ids.len());
+        for rid in rule_ids {
+            let account: Option<Id> = stmt.query_row([rid], |r| r.get(0))?;
+            if account.is_none_or(|a| visible.contains(&a)) {
+                keep.push(rid);
+            }
+        }
+        rule_ids = keep;
+    }
+    Ok(ContactDetail {
+        contact,
+        account_ids,
+        recent,
+        rule_ids,
+    })
+}
+
 pub(crate) fn contact_by_email(conn: &Connection, email: &str) -> Result<Option<Contact>> {
     let sql = format!("SELECT {CONTACT_COLS} FROM contacts WHERE email = ?1");
     Ok(conn
@@ -131,6 +196,28 @@ impl Store {
         filter: ContactFilter,
         query: Option<&str>,
     ) -> Result<Vec<Contact>> {
+        self.contacts_list_in(filter, query, None)
+    }
+
+    /// Like `contacts_list`, limited to contacts visible with the given accounts: a contact is
+    /// visible when mail from or to it was seen in at least one of them, or when it belongs to
+    /// no account at all (created by hand).
+    pub fn contacts_list_scoped(
+        &self,
+        filter: ContactFilter,
+        query: Option<&str>,
+        accounts: &[Id],
+    ) -> Result<Vec<Contact>> {
+        self.contacts_list_in(filter, query, Some(accounts))
+    }
+
+    fn contacts_list_in(
+        &self,
+        filter: ContactFilter,
+        query: Option<&str>,
+        accounts: Option<&[Id]>,
+    ) -> Result<Vec<Contact>> {
+        let scope = accounts.map(serde_json::to_string).transpose()?;
         self.read(|c| {
             let filter_sql = match filter {
                 ContactFilter::All => "blocked = 0",
@@ -138,48 +225,54 @@ impl Store {
                 ContactFilter::Companies => "blocked = 0 AND kind = 'company'",
                 ContactFilter::Blocked => "blocked = 1",
             };
+            let scope_sql = if scope.is_some() {
+                format!(" AND {}", contact_in_scope(2))
+            } else {
+                String::new()
+            };
             let pattern = query
                 .map(str::trim)
                 .filter(|q| !q.is_empty())
                 .map(|q| format!("%{}%", escape_like(&q.to_lowercase())));
             let sql = format!(
-                "SELECT {CONTACT_COLS} FROM contacts WHERE {filter_sql}
+                "SELECT {CONTACT_COLS} FROM contacts WHERE {filter_sql}{scope_sql}
                    AND (?1 IS NULL OR lower(name) LIKE ?1 ESCAPE '\\' OR email LIKE ?1 ESCAPE '\\'
                         OR lower(coalesce(company, '')) LIKE ?1 ESCAPE '\\')
                  ORDER BY CASE WHEN name = '' THEN email ELSE name END COLLATE NOCASE, id"
             );
             let mut stmt = c.prepare_cached(&sql)?;
-            let rows = stmt.query_map([pattern], contact_from_row)?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let rows = match &scope {
+                Some(scope) => stmt
+                    .query_map(params![pattern, scope], contact_from_row)?
+                    .collect::<rusqlite::Result<_>>()?,
+                None => stmt
+                    .query_map([pattern], contact_from_row)?
+                    .collect::<rusqlite::Result<_>>()?,
+            };
+            Ok(rows)
         })
     }
 
     pub fn contact_get(&self, id: Id) -> Result<ContactDetail> {
+        self.read(|c| contact_detail(c, id, None))
+    }
+
+    /// Like `contact_get` for a caller that may see only the given accounts: a contact that is
+    /// not visible (see `contacts_list_scoped`) is "not found", and `accountIds`, `recent` and
+    /// `ruleIds` leave out the other accounts.
+    pub fn contact_get_scoped(&self, id: Id, accounts: &[Id]) -> Result<ContactDetail> {
+        self.read(|c| contact_detail(c, id, Some(accounts)))
+    }
+
+    /// True when the owner has sent mail to this address (from any account).
+    pub fn contact_written_to(&self, email: &str) -> Result<bool> {
         self.read(|c| {
-            let contact = contact_get(c, id)?;
-            let account_ids: Vec<Id> = {
-                let mut stmt = c.prepare_cached(
-                    "SELECT account_id FROM contact_accounts WHERE contact_id = ?1 ORDER BY account_id",
-                )?;
-                let rows = stmt.query_map([id], |r| r.get(0))?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            let thread_ids: Vec<Id> = {
-                let mut stmt = c.prepare_cached(
-                    "SELECT thread_id FROM messages WHERE from_email = ?1
-                     GROUP BY thread_id ORDER BY max(date) DESC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![contact.email, RECENT_THREADS], |r| r.get(0))?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            let recent = queries::summaries_by_id(c, &thread_ids)?;
-            let rule_ids = rules::rules_mentioning(c, &contact.email)?;
-            Ok(ContactDetail {
-                contact,
-                account_ids,
-                recent,
-                rule_ids,
-            })
+            Ok(
+                c.prepare_cached("SELECT sent_count > 0 FROM contacts WHERE email = ?1")?
+                    .query_row([normalize_email(email)], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(false),
+            )
         })
     }
 
@@ -494,5 +587,78 @@ mod tests {
                 .is_none()
         );
         assert!(store.contact_get(created.id).is_err());
+    }
+
+    #[test]
+    fn scoped_contacts_and_written_to() {
+        let (store, acc) = store_with_account();
+        let hidden = add_account(&store, "geheim@example.net");
+        store
+            .messages_upsert(acc.inbox, &[msg(1, "Hallo", "anna@example.org", 1_000)])
+            .unwrap();
+        store
+            .messages_upsert(hidden.inbox, &[msg(1, "Geheim", "beat@example.com", 2_000)])
+            .unwrap();
+        // Anna wrote to both accounts.
+        store
+            .messages_upsert(
+                hidden.inbox,
+                &[msg(2, "Auch hier", "anna@example.org", 3_000)],
+            )
+            .unwrap();
+        let hand = store
+            .contact_create(
+                &ContactInput {
+                    name: "Carla".into(),
+                    email: "carla@example.com".into(),
+                    company: None,
+                    phone: None,
+                },
+                Actor::User,
+            )
+            .unwrap();
+
+        let visible = [acc.id];
+        let emails: Vec<String> = store
+            .contacts_list_scoped(ContactFilter::All, None, &visible)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.email)
+            .collect();
+        assert_eq!(emails, vec!["anna@example.org", "carla@example.com"]);
+        assert_eq!(
+            store.contacts_list(ContactFilter::All, None).unwrap().len(),
+            3
+        );
+        assert!(
+            store
+                .contacts_list_scoped(ContactFilter::All, Some("beat"), &visible)
+                .unwrap()
+                .is_empty()
+        );
+
+        let beat = store.contact_by_email("beat@example.com").unwrap().unwrap();
+        assert!(matches!(
+            store.contact_get_scoped(beat.id, &visible),
+            Err(crate::Error::NotFound { .. })
+        ));
+        let anna = store.contact_by_email("anna@example.org").unwrap().unwrap();
+        let detail = store.contact_get_scoped(anna.id, &visible).unwrap();
+        assert_eq!(detail.account_ids, vec![acc.id]);
+        assert_eq!(detail.recent.len(), 1);
+        assert!(detail.recent.iter().all(|t| t.account_id == acc.id));
+        assert_eq!(store.contact_get(anna.id).unwrap().recent.len(), 2);
+        assert!(
+            store.contact_get_scoped(hand.id, &visible).is_ok(),
+            "no account: visible"
+        );
+
+        // Written to: only outgoing mail counts.
+        assert!(!store.contact_written_to("anna@example.org").unwrap());
+        let mut reply = msg(1, "Re: Hallo", "acc@example.org", 4_000);
+        reply.to = vec![Address::new(Some("Anna"), "Anna@Example.org")];
+        store.messages_upsert(acc.sent, &[reply]).unwrap();
+        assert!(store.contact_written_to("ANNA@example.org").unwrap());
+        assert!(!store.contact_written_to("unbekannt@example.org").unwrap());
     }
 }

@@ -14,6 +14,7 @@ use crate::error::Result;
 use crate::ops::mask;
 use crate::store::Store;
 use crate::threading::{self, ThreadKeys};
+use crate::triage::{Decider, TriageState};
 use crate::types::{Address, Category, FolderRole, Id, MessageFlags, UnixMs};
 use crate::util::{
     html_to_text, make_snippet, normalize_email, parse_message_id, parse_message_ids,
@@ -185,6 +186,22 @@ struct FolderCtx {
     account_id: Id,
     role: FolderRole,
     account_email: String,
+    /// The folder has never finished a sync, so everything in it was already there.
+    first_sync: bool,
+    /// UIDNEXT at the end of the last completed sync.
+    uidnext: Option<u32>,
+}
+
+/// Headers the triage reads that `IncomingMessage` does not carry yet; empty until it does.
+#[derive(Debug, Clone, Default)]
+struct TriageHeaders {
+    auto_submitted: Option<String>,
+    precedence: Option<String>,
+    has_calendar: Option<bool>,
+}
+
+fn triage_headers(_msg: &IncomingMessage) -> TriageHeaders {
+    TriageHeaders::default()
 }
 
 impl Store {
@@ -198,11 +215,16 @@ impl Store {
         let now = self.now();
         self.write(|tx| {
             let folder = folder_get(tx, folder_id)?;
+            let (first_sync, uidnext): (bool, Option<u32>) = tx
+                .prepare_cached("SELECT synced_at IS NULL, uidnext FROM folders WHERE id = ?1")?
+                .query_row([folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             let ctx = FolderCtx {
                 folder_id,
                 account_id: folder.account_id,
                 role: folder.role,
                 account_email: normalize_email(&account_email(tx, folder.account_id)?),
+                first_sync,
+                uidnext,
             };
             let mut report = IngestReport {
                 account_id: ctx.account_id,
@@ -525,6 +547,7 @@ fn update_message(
     msg: &IncomingMessage,
     now: i64,
 ) -> Result<()> {
+    let extra = triage_headers(msg);
     let (local, folder_id): (LocalFlags, Id) = conn
         .prepare_cached(
             "SELECT seen, starred, answered, draft, folder_id FROM messages WHERE id = ?1",
@@ -554,8 +577,17 @@ fn update_message(
            list_unsubscribe = coalesce(?9, list_unsubscribe),
            list_unsubscribe_post = coalesce(?10, list_unsubscribe_post),
            list_id = coalesce(?11, list_id), auth_results = coalesce(?12, auth_results),
-           snippet = coalesce(?13, snippet), category = coalesce(?14, category),
-           important = coalesce(?15, important)
+           snippet = coalesce(?13, snippet),
+           category = CASE WHEN ?14 IS NOT NULL AND coalesce(category_by, 'heuristic') = 'heuristic'
+                      THEN ?14 ELSE category END,
+           category_by = CASE WHEN ?14 IS NOT NULL AND category_by IS NULL
+                         THEN 'heuristic' ELSE category_by END,
+           important = CASE WHEN ?15 IS NOT NULL AND coalesce(importance_by, 'heuristic') = 'heuristic'
+                       THEN ?15 ELSE important END,
+           importance_by = CASE WHEN ?15 IS NOT NULL AND importance_by IS NULL
+                           THEN 'heuristic' ELSE importance_by END,
+           auto_submitted = coalesce(?16, auto_submitted), precedence = coalesce(?17, precedence),
+           has_calendar = coalesce(?18, has_calendar)
          WHERE id = ?1",
     )?
     .execute(params![
@@ -576,6 +608,9 @@ fn update_message(
             .map(|s| make_snippet(s, SNIPPET_CHARS)),
         msg.category,
         msg.important,
+        extra.auto_submitted,
+        extra.precedence,
+        extra.has_calendar,
     ])?;
     if let Some(list) = &msg.attachments {
         replace_attachments(conn, id, list)?;
@@ -639,14 +674,24 @@ fn insert_message(
         (None, None) => String::new(),
     };
     let has_attachments = msg.attachments.as_deref().is_some_and(has_real_attachments);
+    let extra = triage_headers(msg);
+    let arrived_new = !ctx.first_sync && ctx.uidnext.is_some_and(|next| msg.uid >= next);
+    let triage =
+        if !first_copy || outgoing || matches!(ctx.role, FolderRole::Sent | FolderRole::Drafts) {
+            TriageState::Skipped
+        } else {
+            TriageState::Pending
+        };
     conn.prepare_cached(
         "INSERT INTO messages (account_id, folder_id, remote_folder_id, uid, thread_id, message_id,
            in_reply_to, refs, subject, from_name, from_email, to_json, cc_json, bcc_json,
            reply_to_json, date, internal_date, size, modseq, seen, starred, answered, draft,
            outgoing, snippet, has_attachments, list_unsubscribe, list_unsubscribe_post, list_id,
-           auth_results, category, important, created_at)
+           auth_results, category, important, created_at, auto_submitted, precedence,
+           has_calendar, arrived_new, triage, category_by, importance_by)
          VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-           ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)",
+           ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34,
+           ?35, ?36, ?37, ?38, ?39)",
     )?
     .execute(params![
         ctx.account_id,
@@ -684,6 +729,13 @@ fn insert_message(
         msg.category.unwrap_or_default(),
         msg.important.unwrap_or(false),
         now,
+        extra.auto_submitted,
+        extra.precedence,
+        extra.has_calendar.unwrap_or(false),
+        arrived_new,
+        triage,
+        msg.category.map(|_| Decider::Heuristic),
+        msg.important.map(|_| Decider::Heuristic),
     ])?;
     let id = conn.last_insert_rowid();
 

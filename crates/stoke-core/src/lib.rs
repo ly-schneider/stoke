@@ -1,7 +1,8 @@
 //! Stoke's data layer: types, the SQLite store, threading, queries, search, the ops queue,
-//! the activity log, drafts, contacts, rules and settings. No network.
+//! the activity log, drafts, contacts, rules, settings and the triage state. No network.
 //!
-//! Everything goes through [`Store`]. Open it once (`Store::open`), share it in an `Arc`, and
+//! Everything goes through [`Store`]. The app opens it with `Store::open` (creates and
+//! migrates); the `stoke` CLI uses `Store::open_existing` (neither). Share it in an `Arc` and
 //! call its methods from any thread; they are synchronous. The methods are grouped by module:
 //!
 //! - [`accounts`]: accounts, folder lists (`folders_sync`), per-folder sync state.
@@ -11,8 +12,14 @@
 //! - [`queries`]: `threads_list`, `thread_get`, `thread_summary`, `search`, attachments.
 //! - [`actions`]: `apply_thread_action`, `apply_rule`, `snooze_wake_due`.
 //! - [`ops`]: the queue the sync engine drains (`ops_claim_next`, `ops_mark_done`, ...).
-//! - [`activity`]: the log of MCP and rule changes and `activity_undo`.
+//! - [`activity`]: the log of MCP and rule changes, `activity_undo`, and
+//!   `capture_activity` to learn which entries a write produced.
+//! - [`triage`]: sorting incoming mail once (`triage_next`, `triage_record`).
 //! - [`drafts`], [`contacts`], [`rules`], [`settings`].
+//!
+//! Callers that may see only some accounts (MCP) use the `_scoped` variants
+//! (`threads_list_scoped`, `search_scoped`, `activity_list_scoped`, `contacts_list_scoped`,
+//! `contact_get_scoped`); their pages and counts never include the other accounts.
 //!
 //! Changes with origin `mcp` or `rule` are always written to the activity log with the
 //! state needed to undo them. The `send` op can only be enqueued with the `send` feature.
@@ -69,6 +76,7 @@ mod search;
 pub mod settings;
 mod store;
 mod threading;
+pub mod triage;
 pub mod types;
 pub mod util;
 
@@ -80,7 +88,8 @@ mod bench;
 
 pub use accounts::{FolderInput, FolderSyncState};
 pub use actions::ActionOutcome;
-pub use drafts::{DraftAttachmentRecord, DraftRecord, NewDraftAttachment};
+pub use activity::{ActivityInfo, ActivityKind, ActivityRef};
+pub use drafts::{DraftAttachmentRecord, DraftFields, DraftRecord, NewDraftAttachment};
 pub use error::{Error, Result};
 pub use ingest::{
     AttachmentInput, BodyInput, IncomingMessage, IngestReport, InsertedMessage, MessageFacts,
@@ -92,4 +101,7 @@ pub use rules::{RuleHit, evaluate as evaluate_rules};
 pub use schema::SCHEMA_VERSION;
 pub use settings::{DEFAULT_AI_MODEL, DEFAULT_MCP_COMMAND, SettingsRuntime, default_settings};
 pub use store::Store;
+pub use triage::{
+    Decider, TRIAGE_TEXT_CHARS, TriageCounts, TriageItem, TriageReport, TriageResult, TriageState,
+};
 pub use types::*;

@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 
 use crate::accounts::folder_get;
@@ -212,9 +213,32 @@ impl Store {
     /// view with the filter applied. Snoozed threads stay out of inbox views until due and are
     /// listed in the `snoozed` view meanwhile.
     pub fn threads_list(&self, query: &ThreadQuery) -> Result<ThreadPage> {
+        self.threads_list_in(query, None)
+    }
+
+    /// Like `threads_list`, limited to threads of the given accounts. Pages are full and the
+    /// counts cover only these accounts. A folder view of another account is "not found".
+    pub fn threads_list_scoped(&self, query: &ThreadQuery, accounts: &[Id]) -> Result<ThreadPage> {
+        self.threads_list_in(query, Some(accounts))
+    }
+
+    fn threads_list_in(&self, query: &ThreadQuery, accounts: Option<&[Id]>) -> Result<ThreadPage> {
         let now = self.now();
         let limit = query.limit.clamp(1, MAX_PAGE);
         let cursor = query.cursor.as_deref().map(Cursor::decode).transpose()?;
+        let scope = accounts.map(serde_json::to_string).transpose()?;
+        let scope = scope.as_deref();
+        let role_view = |c: &Connection, role| {
+            list_membership(
+                c,
+                Scope::Role(role),
+                query.filter,
+                limit,
+                cursor,
+                now,
+                scope,
+            )
+        };
         self.read(|c| match query.view {
             MailboxView::Unified { role } => match role {
                 UnifiedRole::Starred => list_threads_where(
@@ -224,54 +248,29 @@ impl Store {
                     query.filter,
                     limit,
                     cursor,
+                    scope,
                 ),
-                UnifiedRole::Snoozed => {
-                    list_threads_where(c, "t.snoozed_until > ?1", now, query.filter, limit, cursor)
-                }
-                UnifiedRole::Drafts => list_drafts(c, query.filter, limit, cursor),
-                UnifiedRole::Inbox => list_membership(
+                UnifiedRole::Snoozed => list_threads_where(
                     c,
-                    Scope::Role(FolderRole::Inbox),
+                    "t.snoozed_until > ?1",
+                    now,
                     query.filter,
                     limit,
                     cursor,
-                    now,
+                    scope,
                 ),
-                UnifiedRole::Sent => list_membership(
-                    c,
-                    Scope::Role(FolderRole::Sent),
-                    query.filter,
-                    limit,
-                    cursor,
-                    now,
-                ),
-                UnifiedRole::Archive => list_membership(
-                    c,
-                    Scope::Role(FolderRole::Archive),
-                    query.filter,
-                    limit,
-                    cursor,
-                    now,
-                ),
-                UnifiedRole::Spam => list_membership(
-                    c,
-                    Scope::Role(FolderRole::Spam),
-                    query.filter,
-                    limit,
-                    cursor,
-                    now,
-                ),
-                UnifiedRole::Trash => list_membership(
-                    c,
-                    Scope::Role(FolderRole::Trash),
-                    query.filter,
-                    limit,
-                    cursor,
-                    now,
-                ),
+                UnifiedRole::Drafts => list_drafts(c, query.filter, limit, cursor, scope),
+                UnifiedRole::Inbox => role_view(c, FolderRole::Inbox),
+                UnifiedRole::Sent => role_view(c, FolderRole::Sent),
+                UnifiedRole::Archive => role_view(c, FolderRole::Archive),
+                UnifiedRole::Spam => role_view(c, FolderRole::Spam),
+                UnifiedRole::Trash => role_view(c, FolderRole::Trash),
             },
             MailboxView::Folder { folder_id } => {
                 let folder = folder_get(c, folder_id)?;
+                if accounts.is_some_and(|a| !a.contains(&folder.account_id)) {
+                    return Err(Error::not_found("Ordner", folder_id));
+                }
                 list_membership(
                     c,
                     Scope::Folder(folder_id, folder.role),
@@ -279,6 +278,7 @@ impl Store {
                     limit,
                     cursor,
                     now,
+                    None,
                 )
             }
         })
@@ -409,22 +409,52 @@ impl Store {
     /// `subject:` (also `von:`, `an:`, `betreff:`) narrow a word to one field, and the last
     /// word matches as a prefix. FTS syntax in the input is never interpreted.
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<ThreadSummary>> {
+        self.search_in(query, limit, None)
+    }
+
+    /// Like `search`, but only matches in the given accounts are considered, so the result is
+    /// as long as it would be without the hidden accounts.
+    pub fn search_scoped(
+        &self,
+        query: &str,
+        limit: u32,
+        accounts: &[Id],
+    ) -> Result<Vec<ThreadSummary>> {
+        self.search_in(query, limit, Some(accounts))
+    }
+
+    fn search_in(
+        &self,
+        query: &str,
+        limit: u32,
+        accounts: Option<&[Id]>,
+    ) -> Result<Vec<ThreadSummary>> {
         let Some(fts) = crate::search::to_fts_query(query) else {
             return Ok(Vec::new());
         };
         let limit = limit.clamp(1, MAX_PAGE);
+        let scope = accounts.map(serde_json::to_string).transpose()?;
         self.read(|c| {
+            let scope_sql = if scope.is_some() {
+                " AND m.account_id IN (SELECT value FROM json_each(?3))"
+            } else {
+                ""
+            };
             let sql = format!(
                 "WITH hits AS (
                    SELECT m.thread_id AS tid, max(m.date) AS d
                    FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
-                   WHERE messages_fts MATCH ?1
+                   WHERE messages_fts MATCH ?1{scope_sql}
                    GROUP BY m.thread_id ORDER BY d DESC LIMIT ?2)
                  SELECT {SUMMARY_COLS}, t.last_date, t.unread_count
                  FROM hits JOIN threads t ON t.id = hits.tid ORDER BY hits.d DESC"
             );
             let mut stmt = c.prepare_cached(&sql)?;
-            let rows = stmt.query_map(params![fts, limit], summary_from_row)?;
+            let values = with_scope(
+                vec![Value::from(fts.clone()), Value::from(i64::from(limit))],
+                scope.as_deref(),
+            );
+            let rows = stmt.query_map(params_from_iter(values), summary_from_row)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -443,6 +473,14 @@ fn copy_rank(m: &MessageRecord) -> u8 {
     }
 }
 
+/// Appends the JSON array of visible account ids as the last parameter, when scoped.
+fn with_scope(mut values: Vec<Value>, accounts: Option<&str>) -> Vec<Value> {
+    if let Some(a) = accounts {
+        values.push(Value::from(a.to_owned()));
+    }
+    values
+}
+
 fn list_membership(
     c: &Connection,
     scope: Scope,
@@ -450,6 +488,7 @@ fn list_membership(
     limit: u32,
     cursor: Option<Cursor>,
     now: i64,
+    accounts: Option<&str>,
 ) -> Result<ThreadPage> {
     let (scope_sql, scope_value, role) = match scope {
         Scope::Role(role) => (
@@ -470,35 +509,54 @@ fn list_membership(
     };
     let filter_sql = filter_sql(filter, "tf");
     let (c_date, c_id) = cursor.map_or((i64::MAX, i64::MAX), |c| (c.date, c.id));
+    // The unary `+` keeps SQLite on the role index (already in date order) instead of
+    // turning the folder list into index lookups that need a sort.
+    let accounts_sql = |param: u8| {
+        if accounts.is_some() {
+            format!(
+                " AND +tf.folder_id IN (SELECT id FROM folders
+                   WHERE account_id IN (SELECT value FROM json_each(?{param})))"
+            )
+        } else {
+            String::new()
+        }
+    };
 
     let sql = format!(
         "SELECT {SUMMARY_COLS}, tf.last_date, tf.unread_count
          FROM thread_folders tf JOIN threads t ON t.id = tf.thread_id
-         WHERE {scope_sql}{snooze_sql}{filter_sql} AND (tf.last_date, tf.thread_id) < (?3, ?4)
-         ORDER BY tf.last_date DESC, tf.thread_id DESC LIMIT ?5"
+         WHERE {scope_sql}{snooze_sql}{filter_sql}{} AND (tf.last_date, tf.thread_id) < (?3, ?4)
+         ORDER BY tf.last_date DESC, tf.thread_id DESC LIMIT ?5",
+        accounts_sql(6)
     );
     let mut stmt = c.prepare_cached(&sql)?;
+    let values = with_scope(
+        vec![
+            scope_value.clone(),
+            Value::from(now),
+            Value::from(c_date),
+            Value::from(c_id),
+            Value::from(i64::from(limit) + 1),
+        ],
+        accounts,
+    );
     let mut threads: Vec<ThreadSummary> = stmt
-        .query_map(
-            params![scope_value, now, c_date, c_id, i64::from(limit) + 1],
-            summary_from_row,
-        )?
+        .query_map(params_from_iter(values), summary_from_row)?
         .collect::<rusqlite::Result<_>>()?;
     let next_cursor = page_cursor(&mut threads, limit);
 
-    let count_sql =
-        format!("SELECT count(*) FROM thread_folders tf WHERE {scope_sql}{snooze_sql}{filter_sql}");
-    let total: i64 = c
-        .prepare_cached(&count_sql)?
-        .query_row(params![scope_value, now], |r| r.get(0))?;
-    let unread: i64 = c
-        .prepare_cached(&format!("{count_sql} AND tf.unread_count > 0"))?
-        .query_row(params![scope_value, now], |r| r.get(0))?;
-    let important_unread: i64 = c
-        .prepare_cached(&format!(
-            "{count_sql} AND tf.unread_count > 0 AND tf.important = 1"
-        ))?
-        .query_row(params![scope_value, now], |r| r.get(0))?;
+    let count_sql = format!(
+        "SELECT count(*) FROM thread_folders tf WHERE {scope_sql}{snooze_sql}{filter_sql}{}",
+        accounts_sql(3)
+    );
+    let count = |extra: &str| -> Result<i64> {
+        let values = with_scope(vec![scope_value.clone(), Value::from(now)], accounts);
+        Ok(c.prepare_cached(&format!("{count_sql}{extra}"))?
+            .query_row(params_from_iter(values), |r| r.get(0))?)
+    };
+    let total = count("")?;
+    let unread = count(" AND tf.unread_count > 0")?;
+    let important_unread = count(" AND tf.unread_count > 0 AND tf.important = 1")?;
     Ok(ThreadPage {
         threads,
         next_cursor,
@@ -532,34 +590,49 @@ fn list_threads_where(
     filter: ThreadFilter,
     limit: u32,
     cursor: Option<Cursor>,
+    accounts: Option<&str>,
 ) -> Result<ThreadPage> {
     let filter_sql = filter_sql(filter, "t");
     let (c_date, c_id) = cursor.map_or((i64::MAX, i64::MAX), |c| (c.date, c.id));
+    let accounts_sql = |param: u8| {
+        if accounts.is_some() {
+            format!(" AND t.account_id IN (SELECT value FROM json_each(?{param}))")
+        } else {
+            String::new()
+        }
+    };
     let sql = format!(
         "SELECT {SUMMARY_COLS}, t.last_date, t.unread_count FROM threads t
-         WHERE {base}{filter_sql} AND (t.last_date, t.id) < (?2, ?3)
-         ORDER BY t.last_date DESC, t.id DESC LIMIT ?4"
+         WHERE {base}{filter_sql}{} AND (t.last_date, t.id) < (?2, ?3)
+         ORDER BY t.last_date DESC, t.id DESC LIMIT ?4",
+        accounts_sql(5)
+    );
+    let values = with_scope(
+        vec![
+            Value::from(now),
+            Value::from(c_date),
+            Value::from(c_id),
+            Value::from(i64::from(limit) + 1),
+        ],
+        accounts,
     );
     let mut threads: Vec<ThreadSummary> = c
         .prepare_cached(&sql)?
-        .query_map(
-            params![now, c_date, c_id, i64::from(limit) + 1],
-            summary_from_row,
-        )?
+        .query_map(params_from_iter(values), summary_from_row)?
         .collect::<rusqlite::Result<_>>()?;
     let next_cursor = page_cursor(&mut threads, limit);
-    let count_sql = format!("SELECT count(*) FROM threads t WHERE {base}{filter_sql}");
-    let total: i64 = c
-        .prepare_cached(&count_sql)?
-        .query_row([now], |r| r.get(0))?;
-    let unread: i64 = c
-        .prepare_cached(&format!("{count_sql} AND t.unread_count > 0"))?
-        .query_row([now], |r| r.get(0))?;
-    let important_unread: i64 = c
-        .prepare_cached(&format!(
-            "{count_sql} AND t.unread_count > 0 AND t.important = 1"
-        ))?
-        .query_row([now], |r| r.get(0))?;
+    let count_sql = format!(
+        "SELECT count(*) FROM threads t WHERE {base}{filter_sql}{}",
+        accounts_sql(2)
+    );
+    let count = |extra: &str| -> Result<i64> {
+        let values = with_scope(vec![Value::from(now)], accounts);
+        Ok(c.prepare_cached(&format!("{count_sql}{extra}"))?
+            .query_row(params_from_iter(values), |r| r.get(0))?)
+    };
+    let total = count("")?;
+    let unread = count(" AND t.unread_count > 0")?;
+    let important_unread = count(" AND t.unread_count > 0 AND t.important = 1")?;
     Ok(ThreadPage {
         threads,
         next_cursor,
@@ -576,6 +649,7 @@ fn list_drafts(
     filter: ThreadFilter,
     limit: u32,
     cursor: Option<Cursor>,
+    accounts: Option<&str>,
 ) -> Result<ThreadPage> {
     if !matches!(filter, ThreadFilter::All | ThreadFilter::People) {
         return Ok(ThreadPage {
@@ -587,16 +661,32 @@ fn list_drafts(
         });
     }
     let (c_date, c_id) = cursor.map_or((i64::MAX, i64::MAX), |c| (c.date, c.id));
-    let mut stmt = c.prepare_cached(
+    let accounts_sql = |param: u8| {
+        if accounts.is_some() {
+            format!(" AND d.account_id IN (SELECT value FROM json_each(?{param}))")
+        } else {
+            String::new()
+        }
+    };
+    let mut stmt = c.prepare_cached(&format!(
         "SELECT d.id, d.account_id, d.subject, d.body_html, a.display_name, a.email, d.to_json,
                 d.cc_json, d.updated_at,
                 EXISTS (SELECT 1 FROM draft_attachments x WHERE x.draft_id = d.id)
          FROM drafts d JOIN accounts a ON a.id = d.account_id
-         WHERE (d.updated_at, d.id) < (?1, ?2)
+         WHERE (d.updated_at, d.id) < (?1, ?2){}
          ORDER BY d.updated_at DESC, d.id DESC LIMIT ?3",
-    )?;
+        accounts_sql(4)
+    ))?;
+    let values = with_scope(
+        vec![
+            Value::from(c_date),
+            Value::from(c_id),
+            Value::from(i64::from(limit) + 1),
+        ],
+        accounts,
+    );
     let mut threads: Vec<ThreadSummary> = stmt
-        .query_map(params![c_date, c_id, i64::from(limit) + 1], |r| {
+        .query_map(params_from_iter(values), |r| {
             let body: String = r.get(3)?;
             let to: String = r.get(6)?;
             let cc: String = r.get(7)?;
@@ -626,7 +716,14 @@ fn list_drafts(
         })?
         .collect::<rusqlite::Result<_>>()?;
     let next_cursor = page_cursor(&mut threads, limit);
-    let total: i64 = c.query_row("SELECT count(*) FROM drafts", [], |r| r.get(0))?;
+    let total: i64 = c.query_row(
+        &format!(
+            "SELECT count(*) FROM drafts d WHERE 1 = 1{}",
+            accounts_sql(1)
+        ),
+        params_from_iter(with_scope(Vec::new(), accounts)),
+        |r| r.get(0),
+    )?;
     Ok(ThreadPage {
         threads,
         next_cursor,
@@ -1094,5 +1191,166 @@ mod tests {
                 .unwrap()
                 .trust_images
         );
+    }
+
+    /// Two accounts with interleaved mail; the second is hidden from the caller.
+    fn two_accounts() -> (crate::Store, TestAccount, TestAccount) {
+        let (store, acc) = store_with_account();
+        let hidden = add_account(&store, "geheim@example.net");
+        for i in 0..10u32 {
+            let mut v = msg(
+                i + 1,
+                &format!("Projekt sichtbar {i}"),
+                "anna@example.org",
+                1_000 + i64::from(i) * 10,
+            );
+            v.flags.seen = i % 2 == 0;
+            v.flags.starred = i < 3;
+            store.messages_upsert(acc.inbox, &[v]).unwrap();
+            // Hidden mail is always newer, so filtering after the fact would starve pages.
+            let mut h = msg(
+                i + 1,
+                &format!("Projekt geheim {i}"),
+                "beat@example.com",
+                1_005 + i64::from(i) * 10,
+            );
+            h.flags.starred = true;
+            store.messages_upsert(hidden.inbox, &[h]).unwrap();
+        }
+        (store, acc, hidden)
+    }
+
+    fn scoped(
+        store: &crate::Store,
+        view: MailboxView,
+        filter: ThreadFilter,
+        limit: u32,
+        cursor: Option<String>,
+        accounts: &[Id],
+    ) -> ThreadPage {
+        store
+            .threads_list_scoped(
+                &ThreadQuery {
+                    view,
+                    filter,
+                    limit,
+                    cursor,
+                },
+                accounts,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn scoped_lists_fill_pages_and_count_only_visible_accounts() {
+        let (store, acc, hidden) = two_accounts();
+        let visible = [acc.id];
+        let all = page(&store, INBOX, ThreadFilter::All, 50, None);
+        assert_eq!(all.total, 20);
+
+        let mut seen = Vec::new();
+        let mut sizes = Vec::new();
+        let mut cursor = None;
+        loop {
+            let p = scoped(&store, INBOX, ThreadFilter::All, 4, cursor, &visible);
+            assert_eq!((p.total, p.unread), (10, 5));
+            assert!(p.threads.iter().all(|t| t.account_id == acc.id));
+            sizes.push(p.threads.len());
+            seen.extend(p.threads.iter().map(|t| t.id));
+            cursor = p.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(sizes, vec![4, 4, 2], "pages are full");
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 10);
+
+        let unread = scoped(&store, INBOX, ThreadFilter::Unread, 50, None, &visible);
+        assert_eq!((unread.total, unread.threads.len()), (5, 5));
+
+        let starred = MailboxView::Unified {
+            role: UnifiedRole::Starred,
+        };
+        let s = scoped(&store, starred, ThreadFilter::All, 2, None, &visible);
+        assert_eq!((s.total, s.threads.len()), (3, 2));
+        assert!(s.threads.iter().all(|t| t.account_id == acc.id));
+
+        let hidden_folder = MailboxView::Folder {
+            folder_id: hidden.inbox,
+        };
+        let err = store
+            .threads_list_scoped(
+                &ThreadQuery {
+                    view: hidden_folder,
+                    filter: ThreadFilter::All,
+                    limit: 5,
+                    cursor: None,
+                },
+                &visible,
+            )
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::NotFound { .. }));
+        let own_folder = MailboxView::Folder {
+            folder_id: acc.inbox,
+        };
+        assert_eq!(
+            scoped(&store, own_folder, ThreadFilter::All, 50, None, &visible).total,
+            10
+        );
+
+        let none = scoped(&store, INBOX, ThreadFilter::All, 50, None, &[]);
+        assert_eq!((none.total, none.threads.len()), (0, 0));
+
+        store
+            .draft_create(ComposeMode::New, Some(hidden.id), None, Actor::User)
+            .unwrap();
+        store
+            .draft_create(ComposeMode::New, Some(acc.id), None, Actor::User)
+            .unwrap();
+        let drafts = MailboxView::Unified {
+            role: UnifiedRole::Drafts,
+        };
+        let d = scoped(&store, drafts, ThreadFilter::All, 50, None, &visible);
+        assert_eq!((d.total, d.threads.len()), (1, 1));
+        assert_eq!(d.threads[0].account_id, acc.id);
+    }
+
+    #[test]
+    fn scoped_role_list_keeps_the_date_index() {
+        let (store, acc, _) = two_accounts();
+        let plan: Vec<String> = store
+            .read(|c| {
+                let sql = "EXPLAIN QUERY PLAN SELECT tf.thread_id FROM thread_folders tf
+                     WHERE tf.role = 'inbox' AND +tf.folder_id IN (SELECT id FROM folders
+                       WHERE account_id IN (SELECT value FROM json_each(?1)))
+                     ORDER BY tf.last_date DESC, tf.thread_id DESC LIMIT 5";
+                let mut s = c.prepare(sql)?;
+                let rows = s.query_map([format!("[{}]", acc.id)], |r| r.get::<_, String>(3))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("thread_folders_role"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE FOR ORDER BY"), "{plan}");
+    }
+
+    #[test]
+    fn scoped_search_never_returns_hidden_hits() {
+        let (store, acc, _) = two_accounts();
+        let everything = store.search("projekt", 50).unwrap();
+        assert_eq!(everything.len(), 20);
+        let hits = store.search_scoped("projekt", 3, &[acc.id]).unwrap();
+        assert_eq!(hits.len(), 3, "the limit is filled from visible matches");
+        assert!(hits.iter().all(|t| t.account_id == acc.id));
+        assert!(
+            store
+                .search_scoped("geheim", 10, &[acc.id])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.search_scoped("projekt", 10, &[]).unwrap().is_empty());
+        assert_eq!(store.search_scoped("geheim", 10, &[]).unwrap().len(), 0);
     }
 }

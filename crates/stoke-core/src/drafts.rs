@@ -623,6 +623,178 @@ fn dedupe(list: Vec<Address>, own: &str) -> Vec<Address> {
         .collect()
 }
 
+/// Content for `Store::draft_create_with`. Fields left `None` keep the prefill; build it with
+/// `..Default::default()` so new fields do not break callers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftFields {
+    pub to: Option<Vec<Address>>,
+    pub cc: Option<Vec<Address>>,
+    pub bcc: Option<Vec<Address>>,
+    pub subject: Option<String>,
+    /// The text the writer adds. It goes above the prefilled quote (reply) or forwarded
+    /// message (forward); for new mail it is the whole body. Untrusted like every draft body.
+    pub body_html: Option<String>,
+    /// Leaves out the prefilled quote or forwarded message.
+    pub drop_quote: bool,
+}
+
+impl DraftFields {
+    fn is_empty(&self) -> bool {
+        self.to.is_none()
+            && self.cc.is_none()
+            && self.bcc.is_none()
+            && self.subject.is_none()
+            && self.body_html.is_none()
+            && !self.drop_quote
+    }
+}
+
+fn create(
+    tx: &Connection,
+    mode: ComposeMode,
+    account_id: Option<Id>,
+    source_message_id: Option<Id>,
+    fields: Option<&DraftFields>,
+    origin: Origin,
+    now: i64,
+) -> Result<Draft> {
+    let source = source_message_id
+        .map(|id| queries::message_get(tx, id))
+        .transpose()?;
+    if mode != ComposeMode::New && source.is_none() {
+        return Err(Error::invalid(
+            "Für Antworten und Weiterleiten fehlt die Nachricht.",
+        ));
+    }
+    let account_id = match (&source, account_id) {
+        (Some(s), _) => s.account_id,
+        (None, Some(a)) => a,
+        (None, None) => tx
+            .query_row(
+                "SELECT id FROM accounts ORDER BY sort_order, id LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::invalid("Es ist noch kein Konto eingerichtet."))?,
+    };
+    let own = normalize_email(&crate::accounts::account_email(tx, account_id)?);
+    let mut to = Vec::new();
+    let mut cc = Vec::new();
+    let mut subject = String::new();
+    let mut body = String::new();
+    let mut in_reply_to = None;
+    let mut refs = Vec::new();
+    if let Some(src) = &source {
+        let base = strip_subject_prefixes(&src.subject).0.to_owned();
+        let from_me = normalize_email(&src.from.email) == own;
+        let primary = if from_me {
+            src.to.clone()
+        } else {
+            vec![src.reply_to.clone().unwrap_or_else(|| src.from.clone())]
+        };
+        match mode {
+            ComposeMode::Reply | ComposeMode::ReplyAll => {
+                subject = format!("Re: {base}");
+                to = primary;
+                if mode == ComposeMode::ReplyAll {
+                    to.extend(src.to.iter().cloned());
+                    cc = src.cc.clone();
+                }
+                in_reply_to = src.message_id_header.clone();
+                refs = src.references.clone();
+                refs.extend(src.message_id_header.clone());
+                let q = quote(src);
+                if !q.is_empty() {
+                    body = format!(
+                        "<p><br></p><blockquote type=\"cite\"><p>{} schrieb:</p>{q}</blockquote>",
+                        crate::util::escape_html(
+                            src.from.name.as_deref().unwrap_or(&src.from.email)
+                        )
+                    );
+                }
+            }
+            ComposeMode::Forward => {
+                subject = format!("Fwd: {base}");
+                let recipients: Vec<String> = src.to.iter().map(display).collect();
+                body = format!(
+                    "<p><br></p><p>---------- Weitergeleitete Nachricht ----------<br>Von: {}<br>Betreff: {}<br>An: {}</p>{}",
+                    crate::util::escape_html(&display(&src.from)),
+                    crate::util::escape_html(&src.subject),
+                    crate::util::escape_html(&recipients.join(", ")),
+                    quote(src)
+                );
+            }
+            ComposeMode::New => {}
+        }
+    }
+    let mut to = dedupe(to, &own);
+    let mut cc: Vec<Address> = dedupe(cc, &own)
+        .into_iter()
+        .filter(|a| {
+            !to.iter()
+                .any(|t| normalize_email(&t.email) == normalize_email(&a.email))
+        })
+        .collect();
+    let mut bcc = Vec::new();
+    if let Some(f) = fields {
+        if let Some(v) = &f.to {
+            to = v.clone();
+        }
+        if let Some(v) = &f.cc {
+            cc = v.clone();
+        }
+        if let Some(v) = &f.bcc {
+            bcc = v.clone();
+        }
+        if let Some(v) = &f.subject {
+            subject = v.trim().to_owned();
+        }
+        let prefill = if f.drop_quote { "" } else { body.as_str() };
+        body = format!("{}{prefill}", f.body_html.as_deref().unwrap_or(""));
+    }
+    tx.execute(
+        "INSERT INTO drafts (account_id, mode, source_message_id, to_json, cc_json, bcc_json,
+           subject, body_html, origin, message_id_header, in_reply_to, refs, created_at,
+           updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+        params![
+            account_id,
+            mode,
+            source_message_id,
+            serde_json::to_string(&to)?,
+            serde_json::to_string(&cc)?,
+            serde_json::to_string(&bcc)?,
+            subject,
+            body,
+            draft_origin(origin),
+            new_message_id(&own, now),
+            in_reply_to,
+            refs.join(" "),
+            now
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    if let Some(t) = source_thread(tx, id)? {
+        threading::recompute_thread(tx, t)?;
+    }
+    if fields.is_some_and(|f| !f.is_empty()) {
+        queue_append(tx, account_id, id, origin, now)?;
+    }
+    if origin.is_logged() {
+        activity::record(
+            tx,
+            origin,
+            &format!("{} erstellt", label(&subject)),
+            Some(account_id),
+            now,
+            &Change::DraftCreated { draft_id: id },
+        )?;
+    }
+    draft_get(tx, id)
+}
+
 impl Store {
     /// Creates a draft, prefilled for reply, reply-all and forward from the source message.
     /// The quote is built from the plain text (escaped), never from the raw HTML. With origin
@@ -635,106 +807,31 @@ impl Store {
         origin: Origin,
     ) -> Result<Draft> {
         let now = self.now();
+        self.write(|tx| create(tx, mode, account_id, source_message_id, None, origin, now))
+    }
+
+    /// Creates a draft with its content in one change: the prefill of `draft_create`, then
+    /// `fields` on top, queued for the server's drafts folder. With origin `mcp` this writes a
+    /// single activity entry whose undo removes the draft.
+    pub fn draft_create_with(
+        &self,
+        mode: ComposeMode,
+        account_id: Option<Id>,
+        source_message_id: Option<Id>,
+        fields: &DraftFields,
+        origin: Origin,
+    ) -> Result<Draft> {
+        let now = self.now();
         self.write(|tx| {
-            let source = source_message_id.map(|id| queries::message_get(tx, id)).transpose()?;
-            if mode != ComposeMode::New && source.is_none() {
-                return Err(Error::invalid("Für Antworten und Weiterleiten fehlt die Nachricht."));
-            }
-            let account_id = match (&source, account_id) {
-                (Some(s), _) => s.account_id,
-                (None, Some(a)) => a,
-                (None, None) => tx
-                    .query_row("SELECT id FROM accounts ORDER BY sort_order, id LIMIT 1", [], |r| r.get(0))
-                    .optional()?
-                    .ok_or_else(|| Error::invalid("Es ist noch kein Konto eingerichtet."))?,
-            };
-            let own = normalize_email(&crate::accounts::account_email(tx, account_id)?);
-            let mut to = Vec::new();
-            let mut cc = Vec::new();
-            let mut subject = String::new();
-            let mut body = String::new();
-            let mut in_reply_to = None;
-            let mut refs = Vec::new();
-            if let Some(src) = &source {
-                let base = strip_subject_prefixes(&src.subject).0.to_owned();
-                let from_me = normalize_email(&src.from.email) == own;
-                let primary = if from_me {
-                    src.to.clone()
-                } else {
-                    vec![src.reply_to.clone().unwrap_or_else(|| src.from.clone())]
-                };
-                match mode {
-                    ComposeMode::Reply | ComposeMode::ReplyAll => {
-                        subject = format!("Re: {base}");
-                        to = primary;
-                        if mode == ComposeMode::ReplyAll {
-                            to.extend(src.to.iter().cloned());
-                            cc = src.cc.clone();
-                        }
-                        in_reply_to = src.message_id_header.clone();
-                        refs = src.references.clone();
-                        refs.extend(src.message_id_header.clone());
-                        let q = quote(src);
-                        if !q.is_empty() {
-                            body = format!(
-                                "<p><br></p><blockquote type=\"cite\"><p>{} schrieb:</p>{q}</blockquote>",
-                                crate::util::escape_html(src.from.name.as_deref().unwrap_or(&src.from.email))
-                            );
-                        }
-                    }
-                    ComposeMode::Forward => {
-                        subject = format!("Fwd: {base}");
-                        let recipients: Vec<String> = src.to.iter().map(display).collect();
-                        body = format!(
-                            "<p><br></p><p>---------- Weitergeleitete Nachricht ----------<br>Von: {}<br>Betreff: {}<br>An: {}</p>{}",
-                            crate::util::escape_html(&display(&src.from)),
-                            crate::util::escape_html(&src.subject),
-                            crate::util::escape_html(&recipients.join(", ")),
-                            quote(src)
-                        );
-                    }
-                    ComposeMode::New => {}
-                }
-            }
-            let to = dedupe(to, &own);
-            let cc: Vec<Address> = dedupe(cc, &own)
-                .into_iter()
-                .filter(|a| !to.iter().any(|t| normalize_email(&t.email) == normalize_email(&a.email)))
-                .collect();
-            tx.execute(
-                "INSERT INTO drafts (account_id, mode, source_message_id, to_json, cc_json, subject,
-                   body_html, origin, message_id_header, in_reply_to, refs, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
-                params![
-                    account_id,
-                    mode,
-                    source_message_id,
-                    serde_json::to_string(&to)?,
-                    serde_json::to_string(&cc)?,
-                    subject,
-                    body,
-                    draft_origin(origin),
-                    new_message_id(&own, now),
-                    in_reply_to,
-                    refs.join(" "),
-                    now
-                ],
-            )?;
-            let id = tx.last_insert_rowid();
-            if let Some(t) = source_thread(tx, id)? {
-                threading::recompute_thread(tx, t)?;
-            }
-            if origin.is_logged() {
-                activity::record(
-                    tx,
-                    origin,
-                    &format!("{} erstellt", label(&subject)),
-                    Some(account_id),
-                    now,
-                    &Change::DraftCreated { draft_id: id },
-                )?;
-            }
-            draft_get(tx, id)
+            create(
+                tx,
+                mode,
+                account_id,
+                source_message_id,
+                Some(fields),
+                origin,
+                now,
+            )
         })
     }
 
@@ -1201,5 +1298,96 @@ mod tests {
         store.ops_mark_done(op.id, &OpResult::default()).unwrap();
         assert!(store.draft_get(d.id).is_err());
         assert!(store.message_get(r.inserted[0].id).unwrap().flags.answered);
+    }
+
+    #[test]
+    fn create_with_content_is_one_change() {
+        let (store, acc) = store_with_account();
+        let mut src = msg(1, "Frage zum Apéro", "anna@example.org", 1_000).with_id("q@x");
+        src.body = Some(BodyInput {
+            html: None,
+            text: Some("Kommst du?".into()),
+        });
+        let r = store.messages_upsert(acc.inbox, &[src]).unwrap();
+        let fields = crate::DraftFields {
+            body_html: Some("<p>Ja, gerne.</p>".into()),
+            cc: Some(vec![Address::new(None, "beat@example.org")]),
+            ..Default::default()
+        };
+        let (d, refs) = store
+            .capture_activity(|| {
+                store.draft_create_with(
+                    ComposeMode::Reply,
+                    None,
+                    Some(r.inserted[0].id),
+                    &fields,
+                    Actor::Mcp,
+                )
+            })
+            .unwrap();
+        assert_eq!(refs.len(), 1, "one entry for create and content");
+        assert_eq!(d.subject, "Re: Frage zum Apéro");
+        assert_eq!(d.to[0].email, "anna@example.org");
+        assert_eq!(d.cc[0].email, "beat@example.org");
+        assert!(
+            d.body_html
+                .starts_with("<p>Ja, gerne.</p><p><br></p><blockquote")
+        );
+        assert!(d.body_html.contains("Kommst du?"));
+        let ops = store.ops_list(Some(acc.id), None, 10).unwrap();
+        assert_eq!(ops.len(), 1, "content is queued for the server");
+        assert!(
+            store
+                .thread_summary(r.inserted[0].thread_id)
+                .unwrap()
+                .is_draft
+        );
+
+        store.activity_undo(refs[0].id, Actor::User).unwrap();
+        assert!(
+            store.draft_get(d.id).is_err(),
+            "undo removes the whole draft"
+        );
+
+        let plain = store
+            .draft_create_with(
+                ComposeMode::Reply,
+                None,
+                Some(r.inserted[0].id),
+                &crate::DraftFields {
+                    body_html: Some("<p>Kurz.</p>".into()),
+                    drop_quote: true,
+                    subject: Some("  Andere Betreffzeile ".into()),
+                    ..Default::default()
+                },
+                Actor::User,
+            )
+            .unwrap();
+        assert_eq!(plain.body_html, "<p>Kurz.</p>");
+        assert_eq!(plain.subject, "Andere Betreffzeile");
+        let rec = store.draft_record(plain.id).unwrap();
+        assert_eq!(
+            rec.in_reply_to.as_deref(),
+            Some("q@x"),
+            "threading headers stay"
+        );
+
+        let new = store
+            .draft_create_with(
+                ComposeMode::New,
+                Some(acc.id),
+                None,
+                &crate::DraftFields {
+                    to: Some(vec![Address::new(Some("Kundin"), "kundin@example.com")]),
+                    bcc: Some(vec![Address::new(None, "archiv@example.org")]),
+                    subject: Some("Offerte".into()),
+                    body_html: Some("<p>Anbei.</p>".into()),
+                    ..Default::default()
+                },
+                Actor::User,
+            )
+            .unwrap();
+        assert_eq!(new.bcc.len(), 1);
+        assert_eq!(new.body_html, "<p>Anbei.</p>");
     }
 }

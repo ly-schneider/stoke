@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
-const MIGRATIONS: &[&str] = &[V1, V2];
+const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -357,6 +357,50 @@ CREATE INDEX messages_missing_body ON messages(account_id, seen, date DESC)
 CREATE INDEX activity_actor ON activity(actor, id);
 "#;
 
+const V3: &str = r#"
+-- Facts for the incoming-mail triage. Empty until ingest receives them.
+ALTER TABLE messages ADD COLUMN auto_submitted TEXT;
+ALTER TABLE messages ADD COLUMN precedence TEXT;
+ALTER TABLE messages ADD COLUMN has_calendar INTEGER NOT NULL DEFAULT 0;
+-- 1 when the message reached a folder after that folder's first completed sync.
+ALTER TABLE messages ADD COLUMN arrived_new INTEGER NOT NULL DEFAULT 0;
+-- pending | waitingAi | done | skipped
+ALTER TABLE messages ADD COLUMN triage TEXT NOT NULL DEFAULT 'pending';
+-- Who set category / importance last: heuristic | ai | rule | manual (NULL: nobody yet).
+ALTER TABLE messages ADD COLUMN category_by TEXT;
+ALTER TABLE messages ADD COLUMN importance_by TEXT;
+UPDATE messages SET triage = 'skipped'
+ WHERE outgoing = 1
+    OR folder_id IN (SELECT id FROM folders WHERE role IN ('sent', 'drafts'))
+    OR (message_id IS NOT NULL AND EXISTS (
+          SELECT 1 FROM messages o
+          WHERE o.account_id = messages.account_id AND o.message_id = messages.message_id
+            AND o.id < messages.id));
+-- One index per open state: SQLite only uses a partial index whose condition appears in the
+-- query as written.
+CREATE INDEX messages_triage_pending ON messages(date DESC, id DESC) WHERE triage = 'pending';
+CREATE INDEX messages_triage_waiting ON messages(date DESC, id DESC) WHERE triage = 'waitingAi';
+
+-- What kind of change an entry records, and every account it touched (JSON array).
+ALTER TABLE activity ADD COLUMN kind TEXT NOT NULL DEFAULT 'mail';
+ALTER TABLE activity ADD COLUMN accounts TEXT NOT NULL DEFAULT '[]';
+UPDATE activity SET kind = CASE json_extract(change, '$.type')
+    WHEN 'mail' THEN 'mail'
+    WHEN 'draftCreated' THEN 'draft' WHEN 'draftUpdated' THEN 'draft' WHEN 'draftDeleted' THEN 'draft'
+    WHEN 'contactCreated' THEN 'contact' WHEN 'contactUpdated' THEN 'contact'
+    WHEN 'ruleSaved' THEN 'rule' WHEN 'ruleDeleted' THEN 'rule'
+    ELSE 'undo' END;
+UPDATE activity SET accounts = coalesce((
+    SELECT json_group_array(a) FROM (
+      SELECT json_extract(value, '$.accountId') AS a FROM json_each(activity.change, '$.messages')
+      UNION
+      SELECT json_extract(value, '$.accountId') FROM json_each(activity.change, '$.snoozes'))),
+    '[]')
+  WHERE kind = 'mail';
+UPDATE activity SET accounts = json_array(account_id)
+  WHERE kind <> 'mail' AND account_id IS NOT NULL;
+"#;
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
@@ -439,5 +483,61 @@ mod tests {
         let plan = plan.join(" | ");
         assert!(plan.contains("messages_missing_body"), "{plan}");
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    #[test]
+    fn v3_backfills_triage_and_activity_on_an_existing_v2_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(super::V1).unwrap();
+            conn.execute_batch(super::V2).unwrap();
+            conn.pragma_update(None, "user_version", 2).unwrap();
+            conn.execute_batch(
+                r#"INSERT INTO accounts (id, name, email, display_name, imap_host, imap_port,
+                   imap_security, imap_username, smtp_host, smtp_port, smtp_security,
+                   smtp_username, created_at)
+                 VALUES (1, 'a', 'a@example.org', 'A', 'h', 993, 'tls', 'u', 'h', 465, 'tls', 'u', 0),
+                        (2, 'b', 'b@example.org', 'B', 'h', 993, 'tls', 'u', 'h', 465, 'tls', 'u', 0);
+                 INSERT INTO folders (id, account_id, name, path, role)
+                 VALUES (1, 1, 'INBOX', 'INBOX', 'inbox'), (2, 1, 'Sent', 'Sent', 'sent'),
+                        (3, 1, 'Archive', 'Archive', 'archive');
+                 INSERT INTO threads (id, account_id) VALUES (1, 1);
+                 INSERT INTO messages (id, account_id, folder_id, remote_folder_id, uid, thread_id,
+                   message_id, date, created_at)
+                 VALUES (1, 1, 1, 1, 1, 1, 'x@y', 0, 0), (2, 1, 2, 2, 1, 1, 's@y', 0, 0),
+                        (3, 1, 3, 3, 1, 1, 'x@y', 0, 0);
+                 INSERT INTO activity (id, actor, summary, account_id, at, undoable, change)
+                 VALUES (1, 'mcp', 'm', NULL, 0, 1,
+                   '{"type":"mail","messages":[{"messageId":1,"accountId":1},{"messageId":9,"accountId":2}],"snoozes":[]}'),
+                        (2, 'mcp', 'd', 1, 0, 1, '{"type":"draftCreated","draftId":4}'),
+                        (3, 'mcp', 'c', NULL, 0, 1, '{"type":"contactCreated","contactId":5}');"#,
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let states: Vec<String> = store
+            .read(|c| {
+                let mut s = c.prepare("SELECT triage FROM messages ORDER BY id")?;
+                let rows = s.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .unwrap();
+        assert_eq!(
+            states,
+            vec!["pending", "skipped", "skipped"],
+            "inbox, sent, second copy"
+        );
+        let mail = store.activity_info(1).unwrap();
+        assert_eq!(mail.kind, crate::ActivityKind::Mail);
+        assert_eq!(mail.account_ids, vec![1, 2]);
+        let draft = store.activity_info(2).unwrap();
+        assert_eq!(draft.kind, crate::ActivityKind::Draft);
+        assert_eq!(draft.account_ids, vec![1]);
+        let contact = store.activity_info(3).unwrap();
+        assert_eq!(contact.kind, crate::ActivityKind::Contact);
+        assert!(contact.account_ids.is_empty());
+        assert_eq!(store.activity_list_scoped(10, &[1]).unwrap().len(), 2);
     }
 }

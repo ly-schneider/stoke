@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
-use crate::error::Result;
+use crate::activity;
+use crate::error::{Error, Result};
 use crate::schema;
 use crate::util::now_ms;
 
@@ -46,6 +47,54 @@ impl Store {
         writer.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
         writer.pragma_update(None, "synchronous", "NORMAL")?;
         schema::migrate(&mut writer)?;
+        Ok(Store {
+            writer: Mutex::new(writer),
+            readers: Some(ReaderPool {
+                path,
+                idle: Mutex::new(Vec::new()),
+            }),
+            clock: AtomicI64::new(0),
+        })
+    }
+
+    /// Opens an existing database without creating or migrating it, for the `stoke` CLI.
+    /// Fails with [`Error::DatabaseMissing`] when there is no file, [`Error::SchemaTooOld`]
+    /// when the app has not migrated it to this binary's schema yet, and
+    /// [`Error::SchemaTooNew`] when it belongs to a newer app.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Store> {
+        let path = path.as_ref().to_path_buf();
+        let missing = || Error::DatabaseMissing { path: path.clone() };
+        if !path.is_file() {
+            return Err(missing());
+        }
+        let writer = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(|e| match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::CannotOpen) => missing(),
+            _ => e.into(),
+        })?;
+        configure_writer(&writer)?;
+        writer.pragma_update(None, "synchronous", "NORMAL")?;
+        let found: i64 = writer.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        match found.cmp(&schema::SCHEMA_VERSION) {
+            std::cmp::Ordering::Less => {
+                return Err(Error::SchemaTooOld {
+                    found,
+                    expected: schema::SCHEMA_VERSION,
+                });
+            }
+            std::cmp::Ordering::Greater => {
+                return Err(Error::SchemaTooNew {
+                    found,
+                    supported: schema::SCHEMA_VERSION,
+                });
+            }
+            std::cmp::Ordering::Equal => {}
+        }
         Ok(Store {
             writer: Mutex::new(writer),
             readers: Some(ReaderPool {
@@ -123,9 +172,14 @@ impl Store {
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut conn = lock(&self.writer);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let value = f(&tx)?;
-        tx.commit()?;
-        Ok(value)
+        activity::capture_tx_begin();
+        let result = f(&tx).and_then(|value| {
+            tx.commit()?;
+            Ok(value)
+        });
+        // Entries only reach `capture_activity` once their transaction is committed.
+        activity::capture_tx_end(result.is_ok());
+        result
     }
 }
 
@@ -257,5 +311,56 @@ mod tests {
             })
             .unwrap();
         assert_ne!(store.data_version().unwrap(), before);
+    }
+
+    #[test]
+    fn open_existing_never_creates_or_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        assert!(matches!(
+            Store::open_existing(&path),
+            Err(crate::Error::DatabaseMissing { .. })
+        ));
+        assert!(!path.exists(), "nothing was created");
+
+        drop(Store::open(&path).unwrap());
+        let store = Store::open_existing(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), schema::SCHEMA_VERSION);
+        store.settings_get().unwrap();
+        drop(store);
+
+        let set_version = |v: i64| {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "user_version", v).unwrap();
+        };
+        let version = || -> i64 {
+            Connection::open(&path)
+                .unwrap()
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap()
+        };
+        set_version(schema::SCHEMA_VERSION - 1);
+        match Store::open_existing(&path) {
+            Err(crate::Error::SchemaTooOld { found, expected }) => {
+                assert_eq!(
+                    (found, expected),
+                    (schema::SCHEMA_VERSION - 1, schema::SCHEMA_VERSION)
+                );
+            }
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+        assert_eq!(version(), schema::SCHEMA_VERSION - 1, "not migrated");
+
+        set_version(schema::SCHEMA_VERSION + 1);
+        assert!(matches!(
+            Store::open_existing(&path),
+            Err(crate::Error::SchemaTooNew { .. })
+        ));
+        assert_eq!(version(), schema::SCHEMA_VERSION + 1);
+        let msg = Store::open_existing(&path)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap();
+        assert!(msg.contains("neueren Stoke-Version"), "{msg}");
     }
 }
