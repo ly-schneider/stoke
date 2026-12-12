@@ -1,7 +1,7 @@
 import { ArrowLeftIcon, PlusIcon, TrashIcon, XIcon } from "@phosphor-icons/react";
 import { useMutation } from "@tanstack/react-query";
 import { useState } from "react";
-import { Button, IconButton, Toggle } from "../../components/ui";
+import { Button, IconButton, LoadError, Toggle } from "../../components/ui";
 import {
   api,
   errorMessage,
@@ -320,7 +320,8 @@ export function RuleEditor({ rule }: { rule: Rule | undefined }) {
 }
 
 export function RulesSection() {
-  const { data: rules = [] } = useRules();
+  const rulesQuery = useRules();
+  const rules = rulesQuery.data ?? [];
   const { data: folders = [] } = useFolders();
   const { data: accounts = [] } = useAccounts();
   const editing = useUi((s) => s.editing);
@@ -345,7 +346,9 @@ export function RulesSection() {
           </Button>
         }
       />
-      {rules.length === 0 ? (
+      {rulesQuery.isError ? (
+        <LoadError className="mt-4" what="Die Regeln" error={rulesQuery.error} onRetry={() => void rulesQuery.refetch()} />
+      ) : rules.length === 0 ? (
         <p className="mt-6 text-body text-ink-tertiary">Noch keine Regeln.</p>
       ) : (
         <Card className="mt-6 px-3 py-3">

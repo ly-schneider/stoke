@@ -9,6 +9,7 @@ import { handleMailKey } from "../mail/hotkeys";
 import { ThreadList } from "../mail/ThreadList";
 import { Reader } from "../mail/Reader";
 import { SettingsScreen } from "../settings/SettingsScreen";
+import { PasswordPrompt } from "./PasswordPrompt";
 import { Sidebar } from "./Sidebar";
 
 export function isTypingTarget(target: EventTarget | null): boolean {
@@ -29,7 +30,7 @@ function useGlobalKeys() {
         if (!s.compose) ui.set({ paletteOpen: !s.paletteOpen });
         return;
       }
-      if (s.compose || s.paletteOpen || isTypingTarget(e.target)) return;
+      if (s.compose || s.paletteOpen || s.passwordFor !== null || isTypingTarget(e.target)) return;
       if (document.querySelector('[role="menu"], [role="dialog"]')) return;
 
       if (mod && key === ",") {
@@ -88,6 +89,7 @@ export function Shell() {
       {screen === "settings" && <SettingsScreen />}
       {compose && <Compose key={compose.draftId} draftId={compose.draftId} />}
       {paletteOpen && <CommandPalette />}
+      <PasswordPrompt />
       <Toasts />
     </div>
   );

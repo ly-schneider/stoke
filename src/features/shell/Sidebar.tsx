@@ -2,6 +2,7 @@ import {
   AddressBookIcon,
   CaretDownIcon,
   CaretRightIcon,
+  CloudSlashIcon,
   GearSixIcon,
   MagnifyingGlassIcon,
   NotePencilIcon,
@@ -15,13 +16,14 @@ import {
 } from "@phosphor-icons/react";
 import { useMemo } from "react";
 import { AccountTile } from "../../components/Avatar";
-import { cn, Kbd, Spinner } from "../../components/ui";
+import { cn, Dot, Kbd, Spinner } from "../../components/ui";
 import type { Account, Folder, FolderRole, Id, MailboxView, UnifiedRole } from "../../lib/api";
 import { folderLabel } from "../../lib/mailActions";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../../lib/api";
 import { keys, useAccounts, useFolders } from "../../lib/query";
-import { openScreen, openView, sameView, ui, useUi } from "../../lib/store";
+import { formatCount } from "../../lib/format";
+import { openScreen, openSettings, openView, sameView, ui, useUi } from "../../lib/store";
 import { openNewCompose } from "../compose/openCompose";
 
 const ROLE_ORDER: FolderRole[] = ["inbox", "drafts", "sent", "archive", "spam", "trash", "custom"];
@@ -102,6 +104,52 @@ function FolderTree({ folders, parentId, depth, view }: { folders: Folder[]; par
   );
 }
 
+function AccountStatus({ account }: { account: Account }) {
+  const state = account.state;
+  if (state.kind === "needsPassword") {
+    return (
+      <button
+        type="button"
+        onClick={() => ui.set({ passwordFor: account.id })}
+        aria-label={`Passwort für ${account.name} eingeben`}
+        title="Passwort fehlt"
+        className="flex h-8 items-center pr-3 pl-2"
+      >
+        <Dot tone="ember" />
+      </button>
+    );
+  }
+  if (state.kind === "error") {
+    return (
+      <button
+        type="button"
+        onClick={() => openSettings("accounts", { kind: "account", id: account.id })}
+        aria-label={`${account.name}: ${state.message}`}
+        title={state.message}
+        className="flex h-8 items-center pr-2.5 pl-2 text-danger"
+      >
+        <WarningCircleIcon size={14} />
+      </button>
+    );
+  }
+  if (state.kind === "offline") {
+    return (
+      <span className="flex h-8 items-center pr-2.5 pl-2 text-ink-tertiary" title="Offline">
+        <CloudSlashIcon size={14} aria-label="Offline" />
+      </span>
+    );
+  }
+  if (state.kind === "syncing") {
+    const progress = state.total > 0 ? `${formatCount(state.done)} von ${formatCount(state.total)}` : "Verbindet …";
+    return (
+      <span className="flex h-8 items-center gap-1.5 pr-2.5 pl-2 text-caption font-normal text-ink-tertiary tabular" title={progress}>
+        {account.lastSyncAt === null && state.total > 0 ? `${Math.floor((state.done / state.total) * 100)} %` : <Spinner size={11} />}
+      </span>
+    );
+  }
+  return <span className="flex h-8 items-center pr-2.5">{<Count value={account.unreadCount} />}</span>;
+}
+
 function AccountSection({
   account,
   folders,
@@ -117,7 +165,6 @@ function AccountSection({
     ui.set((s) => ({
       expandedAccounts: expanded ? s.expandedAccounts.filter((id) => id !== account.id) : [...s.expandedAccounts, account.id],
     }));
-  const state = account.state;
   return (
     <div className="mb-0.5">
       <div className="group flex h-8 items-center rounded-control hover:bg-raised/60">
@@ -137,22 +184,12 @@ function AccountSection({
             if (inbox) openView({ kind: "folder", folderId: inbox.id });
             if (!expanded) toggle();
           }}
-          className="flex h-8 min-w-0 flex-1 items-center gap-2 pr-2.5 text-left"
+          className="flex h-8 min-w-0 flex-1 items-center gap-2 text-left"
         >
           <AccountTile name={account.name} />
           <span className="truncate text-small font-medium text-ink-primary">{account.name}</span>
-          {state.kind === "syncing" ? (
-            <span className="ml-auto pl-2">
-              <Spinner size={11} />
-            </span>
-          ) : state.kind === "error" || state.kind === "needsPassword" ? (
-            <span className="ml-auto pl-2 text-danger" title={state.kind === "error" ? state.message : "Passwort fehlt"}>
-              <WarningCircleIcon size={14} />
-            </span>
-          ) : (
-            <Count value={account.unreadCount} />
-          )}
         </button>
+        <AccountStatus account={account} />
       </div>
       {expanded && (
         <div className="mt-0.5">

@@ -4,10 +4,16 @@ import { useEffect, useState } from "react";
 import { Toasts } from "./components/Overlay";
 import { FirstRun } from "./features/onboarding/FirstRun";
 import { Shell } from "./features/shell/Shell";
-import { onOpFailed, queryClient as defaultClient, useAccounts, useBackendEvents } from "./lib/query";
-import { toast } from "./lib/store";
+import type { Account } from "./lib/api";
+import { keys, onOpFailed, queryClient as defaultClient, useAccounts, useBackendEvents } from "./lib/query";
+import { dismissUndoToasts, toast } from "./lib/store";
 
-onOpFailed((message) => toast(message, { tone: "danger" }));
+// The change was rolled back locally: an undo offered for it no longer applies.
+onOpFailed((message, accountId) => {
+  dismissUndoToasts();
+  const account = defaultClient.getQueryData<Account[]>(keys.accounts)?.find((a) => a.id === accountId);
+  toast(account ? `${account.name}: ${message}` : message, { tone: "danger" });
+});
 
 function Root() {
   useBackendEvents();

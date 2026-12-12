@@ -17,7 +17,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { SenderAvatar } from "../../components/Avatar";
 import { Menu, MenuItem } from "../../components/Menu";
 import { Modal } from "../../components/Overlay";
-import { Button, cn, Dot, EmptyState, IconButton, Tabs, Toggle } from "../../components/ui";
+import { Button, cn, Dot, EmptyState, IconButton, LoadError, Tabs, Toggle } from "../../components/ui";
 import { api, errorMessage, type Contact, type ContactDetail, type ContactFilter, type ContactPatch, type Rule } from "../../lib/api";
 import { domainOf, formatCount, listDate, monthYear } from "../../lib/format";
 import { keys, queryClient, useAccounts, useContact, useContacts, useFolders, useRules } from "../../lib/query";
@@ -72,7 +72,7 @@ function ContactList() {
   const filter = useUi((s) => s.contactFilter);
   const query = useUi((s) => s.contactQuery);
   const selected = useUi((s) => s.contactId);
-  const { data: contacts, isPending } = useContacts(filter, query);
+  const { data: contacts, isPending, isError, error, refetch } = useContacts(filter, query);
   const { data: blocked } = useContacts("blocked", "");
   const { data: all } = useContacts("all", "");
   const [searching, setSearching] = useState(query.length > 0);
@@ -186,7 +186,9 @@ function ContactList() {
         />
       )}
       <div ref={scrollRef} role="listbox" aria-label="Kontaktliste" className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
-        {isPending ? null : items.length === 0 ? (
+        {isPending ? null : isError && !contacts ? (
+          <LoadError className="px-3" what="Die Kontaktliste" error={error} onRetry={() => void refetch()} />
+        ) : items.length === 0 ? (
           <EmptyState icon={AddressBookIcon} title={query ? "Niemand gefunden" : "Keine Kontakte"}>
             {query ? `Kein Kontakt passt zu «${query}».` : null}
           </EmptyState>
@@ -393,7 +395,7 @@ function RuleRow({ rule }: { rule: Rule }) {
 }
 
 function Detail({ id }: { id: number }) {
-  const { data: c, isPending } = useContact(id);
+  const { data: c, isPending, isError, error, refetch } = useContact(id);
   const { data: accounts = [] } = useAccounts();
   const { data: rules = [] } = useRules();
   const [editing, setEditing] = useState(false);
@@ -414,6 +416,13 @@ function Detail({ id }: { id: number }) {
     },
   });
 
+  if (isError && !c)
+    return (
+      <>
+        <DetailToolbar contact={undefined} onEdit={() => undefined} />
+        <LoadError className="px-14" what="Dieser Kontakt" error={error} onRetry={() => void refetch()} />
+      </>
+    );
   if (isPending || !c) return <DetailToolbar contact={undefined} onEdit={() => undefined} />;
   const writesTo = c.accountIds
     .map((aid) => accounts.find((a) => a.id === aid)?.name)

@@ -122,16 +122,27 @@ export function invalidateMail() {
 
 // ---------- Backend events ----------
 
-let opFailedListener: ((message: string) => void) | null = null;
+let opFailedListener: ((message: string, accountId: Id) => void) | null = null;
 /** The toast layer registers here; query.ts stays free of UI imports. */
-export function onOpFailed(fn: (message: string) => void) {
+export function onOpFailed(fn: (message: string, accountId: Id) => void) {
   opFailedListener = fn;
+}
+
+// During a first sync the backend sends mailChanged up to once a second; a
+// short window folds anything faster into one refetch so lists do not churn.
+let mailRefresh: ReturnType<typeof setTimeout> | null = null;
+function scheduleMailRefresh() {
+  if (mailRefresh) return;
+  mailRefresh = setTimeout(() => {
+    mailRefresh = null;
+    invalidateMail();
+  }, 120);
 }
 
 export function handleEvent(event: StokeEvent) {
   switch (event.type) {
     case "mailChanged":
-      invalidateMail();
+      scheduleMailRefresh();
       break;
     case "accountsChanged":
       void queryClient.invalidateQueries({ queryKey: keys.accounts });
@@ -151,7 +162,7 @@ export function handleEvent(event: StokeEvent) {
       void queryClient.invalidateQueries({ queryKey: keys.settings });
       break;
     case "opFailed":
-      opFailedListener?.(event.message);
+      opFailedListener?.(event.message, event.accountId);
       invalidateMail();
       break;
   }
@@ -161,10 +172,14 @@ export function useBackendEvents() {
   useEffect(() => {
     let cancelled = false;
     let unsubscribe: (() => void) | null = null;
-    void api.onEvent(handleEvent).then((un) => {
-      if (cancelled) un();
-      else unsubscribe = un;
-    });
+    // A fresh closure per subscription: StrictMode subscribes twice, and an adapter
+    // that keys listeners by function would otherwise drop both on the first cleanup.
+    void api
+      .onEvent((event) => handleEvent(event))
+      .then((un) => {
+        if (cancelled) un();
+        else unsubscribe = un;
+      });
     return () => {
       cancelled = true;
       unsubscribe?.();

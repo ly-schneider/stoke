@@ -26,6 +26,8 @@ export interface UiState {
   /** Rule or account being edited in settings. */
   editing: { kind: "rule" | "account"; id: Id | "new" } | null;
   compose: { draftId: Id } | null;
+  /** Account whose password the user is asked for (state needsPassword). */
+  passwordFor: Id | null;
   paletteOpen: boolean;
   toasts: Toast[];
   expandedAccounts: Id[];
@@ -54,6 +56,7 @@ export const initialUiState = (): UiState => ({
   settingsSection: "ai",
   editing: null,
   compose: null,
+  passwordFor: null,
   paletteOpen: false,
   toasts: [],
   expandedAccounts: typeof localStorage === "undefined" ? [1] : loadExpanded(),
@@ -114,6 +117,10 @@ export function toast(message: string, opts: Omit<Toast, "id" | "message"> = {})
   ui.set((s) => ({ toasts: [...s.toasts.slice(-2), { id, message, ...opts }] }));
   setTimeout(() => dismissToast(id), opts.action ? 6000 : 3500);
   return id;
+}
+
+export function dismissUndoToasts() {
+  ui.set((s) => ({ toasts: s.toasts.filter((t) => !t.action) }));
 }
 
 export function dismissToast(id: number) {

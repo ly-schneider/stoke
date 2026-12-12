@@ -57,6 +57,8 @@ export interface MsgRec {
   privacy: PrivacyReport;
   attachments: Attachment[];
   unsubscribe: UnsubscribeInfo | null;
+  /** The body has not been downloaded yet (MessageBody.pending). */
+  pending?: boolean;
 }
 
 export interface ThreadRec {
@@ -163,6 +165,7 @@ interface MsgSpec {
   attachments?: [string, string, number][];
   unsubscribe?: UnsubscribeInfo;
   draft?: boolean;
+  pending?: boolean;
 }
 
 interface ThreadSpec {
@@ -326,6 +329,7 @@ class Builder {
           inline: false,
         })),
         unsubscribe: m.unsubscribe ?? null,
+        pending: m.pending ?? false,
       });
     }
     return threadId;
@@ -693,6 +697,7 @@ export function createFixtures(now = Date.now()): MockState {
         from: tanja,
         date: at(-2, "17:40", now),
         seen: false,
+        pending: true,
         text: "Hallo Mara\n\nKannst du mir bis Montag die aktuellen Nutzerzahlen schicken? Eine grobe Zahl reicht, wir gehen am Meeting ohnehin durch die Details.\n\nBesten Dank\nTanja",
       },
     ],
@@ -1176,3 +1181,57 @@ export const AI_MODELS = [
   { id: "mistralai/mistral-medium-3.1", name: "Mistral Medium", euHosted: true, zeroRetention: true },
   { id: "google/gemini-2.5-flash-lite", name: "Gemini Flash Lite", euHosted: false, zeroRetention: false },
 ];
+
+/** Older mail for the first-sync scenario: read, spread over two years, mostly in Atelier Nord. */
+export function fillerMessages(state: MockState, count: number, now = Date.now()): MsgRec[] {
+  const rand = seeded(7);
+  const out: MsgRec[] = [];
+  const accounts = state.accounts.map((a) => a.id);
+  for (let i = 0; i < count; i++) {
+    const accountId = i % 3 === 0 ? accounts[i % accounts.length] : accounts[0];
+    const inbox = state.folders.find((f) => f.accountId === accountId && f.role === "inbox")!;
+    const first = FIRST[Math.floor(rand() * FIRST.length)];
+    const last = LAST[Math.floor(rand() * LAST.length)];
+    const from = p(
+      `${first} ${last}`,
+      `${first}.${last}`.toLowerCase().replace(/ä/g, "ae").replace(/ö/g, "oe").replace(/ü/g, "ue") + "@mail.example",
+    );
+    const [subject, body] = SUBJECTS[i % SUBJECTS.length];
+    const text = `Hallo Mara\n\n${body}\n\nGruss\n${first}`;
+    const threadId = state.nextId++;
+    const id = state.nextId++;
+    state.threads.set(threadId, { id: threadId, accountId, category: "person", important: false, logoDomain: null, snoozedUntil: null });
+    out.push({
+      id,
+      threadId,
+      accountId,
+      folderId: inbox.id,
+      from,
+      to: [me[accountId]],
+      cc: [],
+      bcc: [],
+      replyTo: null,
+      subject,
+      date: at(
+        -20 - Math.floor(i * 0.6),
+        `${String(7 + Math.floor(rand() * 12)).padStart(2, "0")}:${String(Math.floor(rand() * 60)).padStart(2, "0")}`,
+        now,
+      ),
+      seen: true,
+      starred: false,
+      answered: false,
+      draft: false,
+      summary: null,
+      senderVerified: true,
+      html: null,
+      htmlLoaded: null,
+      text,
+      snippet: makeSnippet(text, null),
+      remoteImagesAllowed: false,
+      privacy: { trackersBlocked: 0, imagesBlocked: 0, linksCleaned: 0 },
+      attachments: [],
+      unsubscribe: null,
+    });
+  }
+  return out;
+}

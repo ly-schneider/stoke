@@ -1,6 +1,7 @@
 import { ApiError } from "../errors";
 import type {
   Account,
+  AccountState,
   AccountInput,
   Address,
   ComposeMode,
@@ -24,14 +25,36 @@ import type {
   ThreadQuery,
   ThreadSummary,
 } from "../types";
-import { AI_MODELS, createFixtures, makeSnippet, quoteBlock, stripQuote, type ActivityRec, type MockState, type MsgRec } from "./fixtures";
+import {
+  AI_MODELS,
+  createFixtures,
+  fillerMessages,
+  makeSnippet,
+  quoteBlock,
+  stripQuote,
+  type ActivityRec,
+  type MockState,
+  type MsgRec,
+} from "./fixtures";
 import { rewrite } from "./rewrite";
+
+export type MockScenario = "default" | "firstrun" | "empty" | "trouble";
 
 export interface MockOptions {
   /** Simulated round trip in ms. 0 in tests. */
   latency?: number;
-  /** "firstrun" starts without accounts so the Spark import shows. */
-  scenario?: "default" | "firstrun";
+  /**
+   * default: the designed inbox. firstrun: no accounts, Spark import with notes.
+   * empty: accounts imported, database empty, first sync about to run.
+   * trouble: one account each needs a password, is offline, reports an error.
+   */
+  scenario?: MockScenario;
+  /** Delay between first-sync batches, in ms. */
+  syncTick?: number;
+  /** How long a pending body takes to "download", in ms. */
+  bodyDelay?: number;
+  /** firstrun only: include the notes stoke-import writes for skipped items. Default true. */
+  sparkNotes?: boolean;
   now?: number;
 }
 
@@ -39,16 +62,26 @@ export interface MockApi extends StokeApi {
   state: MockState;
   /** Drops a new mail into the first inbox, as if it had just synced. */
   simulateIncoming(): void;
+  /** Puts an account into a sync state, as the engine would report it. */
+  setAccountState(accountId: Id, state: AccountState): void;
+  /** The next thread action is applied locally, then fails on the "server" and is rolled back. */
+  failNextAction(message: string): void;
+  /** Releases the mail of a fresh database in batches, newest first, like a first sync. */
+  startFirstSync(): void;
 }
+
+const SCENARIOS: MockScenario[] = ["default", "firstrun", "empty", "trouble"];
 
 const INBOX_LIKE = new Set<FolderRole>(["inbox"]);
 
 function browserDefaults(): MockOptions {
   if (typeof window === "undefined" || import.meta.env.MODE === "test") return { latency: 0 };
   const params = new URLSearchParams(window.location.search);
+  const scenario = params.get("scenario") as MockScenario | null;
   return {
     latency: Number(params.get("latency") ?? 70),
-    scenario: params.get("scenario") === "firstrun" ? "firstrun" : "default",
+    scenario: scenario && SCENARIOS.includes(scenario) ? scenario : "default",
+    sparkNotes: params.get("notes") !== "0",
   };
 }
 
@@ -59,6 +92,30 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
   if (options.scenario === "firstrun") {
     s.accounts.forEach((a) => hidden.add(a.id));
     s.spark.accounts.forEach((a) => (a.alreadyAdded = false));
+    // The sentences stoke-import writes for what it skips.
+    s.spark.notes =
+      options.sparkNotes === false
+        ? []
+        : ["Arbeit: Anmeldung über OAuth wird nicht unterstützt, übersprungen.", "12 Kontakte ohne gültige Adresse wurden übersprungen."];
+  }
+  // Mail of a fresh database, released by startFirstSync newest first.
+  let backlog: MsgRec[] = [];
+  if (options.scenario === "empty") {
+    backlog = [...s.messages.values()].filter((m) => !m.draft);
+    backlog.push(...fillerMessages(s, 1200, options.now ?? Date.now()));
+    backlog.sort((a, b) => b.date - a.date);
+    s.messages.clear();
+    s.drafts.clear();
+    for (const a of s.accounts) {
+      a.lastSyncAt = null;
+      a.state = { kind: "syncing", done: 0, total: 0 };
+    }
+  }
+  if (options.scenario === "trouble") {
+    const set = (id: Id, state: AccountState) => (s.accounts.find((a) => a.id === id)!.state = state);
+    set(2, { kind: "needsPassword" });
+    set(4, { kind: "offline" });
+    set(5, { kind: "error", message: "Der Server hat die Anmeldung abgelehnt: Zertifikat abgelaufen." });
   }
 
   const listeners = new Set<(e: StokeEvent) => void>();
@@ -222,7 +279,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
         html: allowed && m.htmlLoaded ? m.htmlLoaded : m.html,
         text: m.text,
         remoteImagesAllowed: allowed,
-        pending: false,
+        pending: !!m.pending,
       },
       privacy: { ...m.privacy, imagesBlocked: allowed ? 0 : m.privacy.imagesBlocked },
       attachments: m.attachments,
@@ -369,6 +426,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
 
   // Undo for the user's own actions. Not listed in activityList, but activityUndo accepts the ids.
   const undoStack = new Map<Id, () => void>();
+  let nextFailure: string | null = null;
 
   const attachPool: [string, string, number][] = [
     ["Offerte-2027.pdf", "application/pdf", 182_000],
@@ -412,6 +470,11 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       checkLogin(input, password);
       const a = account(id);
       Object.assign(a, input);
+      if (password !== null && a.state.kind === "needsPassword") {
+        a.state = { kind: "ok" };
+        a.lastSyncAt = Date.now();
+        emit({ type: "syncState", accountId: id, state: a.state });
+      }
       emit({ type: "accountsChanged" });
       return a;
     },
@@ -489,6 +552,17 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     async threadGet(threadId) {
       const msgs = threadMessages(threadId).filter((m) => !hidden.has(m.accountId));
       if (msgs.length === 0) throw new ApiError("Diese Unterhaltung gibt es nicht mehr.");
+      // Like the backend: answer at once, download the body, then announce it.
+      const waiting = msgs.filter((m) => m.pending);
+      if (waiting.length) {
+        setTimeout(
+          () => {
+            waiting.forEach((m) => (m.pending = false));
+            mailChanged(waiting[0].accountId);
+          },
+          options.bodyDelay ?? (latency > 0 ? 1500 : 0),
+        );
+      }
       return msgs.map(detail);
     },
 
@@ -556,14 +630,28 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       }
       mailChanged(...touched);
       const undoId = s.nextId++;
-      undoStack.set(undoId, () => {
+      const restore = () => {
         for (const b of before) {
           b.t.important = b.important;
           b.t.snoozedUntil = b.snoozedUntil;
           for (const x of b.msgs) Object.assign(x.m, { folderId: x.folderId, seen: x.seen, starred: x.starred });
         }
         mailChanged(...touched);
-      });
+      };
+      undoStack.set(undoId, restore);
+      if (nextFailure !== null && touched.length) {
+        const message = nextFailure;
+        nextFailure = null;
+        // The queue drains later: the server refuses, the store rolls back, the app reports it.
+        setTimeout(
+          () => {
+            undoStack.delete(undoId);
+            restore();
+            emit({ type: "opFailed", accountId: touched[0], message });
+          },
+          latency > 0 ? 900 : 0,
+        );
+      }
       return { undoId };
     },
 
@@ -846,7 +934,9 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     },
 
     async aiModels() {
-      return AI_MODELS;
+      // Outside the EU region no model counts as EU-hosted, whatever the provider offers.
+      const eu = s.settings.ai.euOnly && s.settings.ai.euAvailable !== false;
+      return AI_MODELS.map((m) => ({ ...m, euHosted: m.euHosted && eu }));
     },
 
     async aiRewrite(request: RewriteRequest) {
@@ -891,17 +981,27 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       if (k !== null && !/^sk-or-/.test(k)) throw new ApiError("Das sieht nicht nach einem OpenRouter-Schlüssel aus.");
       s.settings = derive({
         ...s.settings,
-        ai: {
-          ...s.settings.ai,
-          hasApiKey: k !== null,
-          apiKeyHint: k ? k.slice(-4) : null,
-          // The mock "checks" the key against OpenRouter by its shape.
-          apiKeyValid: k ? /^sk-or-v1-[A-Za-z0-9]{16,}$/.test(k) : null,
-          // A key ending in "nonEU" stands for an account without the EU region.
-          euAvailable: k ? !k.endsWith("nonEU") : null,
-        },
+        ai: { ...s.settings.ai, hasApiKey: k !== null, apiKeyHint: k ? k.slice(-4) : null, apiKeyValid: null, euAvailable: null },
       });
       emit({ type: "settingsChanged" });
+      if (k) {
+        // The check against OpenRouter runs after the key is stored.
+        setTimeout(
+          () => {
+            s.settings = derive({
+              ...s.settings,
+              ai: {
+                ...s.settings.ai,
+                apiKeyValid: /^sk-or-v1-[A-Za-z0-9]{16,}$/.test(k),
+                // A key ending in "nonEU" stands for an account without the EU region.
+                euAvailable: !k.endsWith("nonEU"),
+              },
+            });
+            emit({ type: "settingsChanged" });
+          },
+          latency > 0 ? 1200 : 0,
+        );
+      }
       return s.settings;
     },
 
@@ -957,8 +1057,9 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     },
 
     async onEvent(handler) {
-      listeners.add(handler);
-      return () => listeners.delete(handler);
+      const entry = (event: StokeEvent) => handler(event);
+      listeners.add(entry);
+      return () => listeners.delete(entry);
     },
   };
 
@@ -1024,6 +1125,44 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       });
       upsertContact(from, acc.id);
       mailChanged(acc.id);
+    },
+
+    setAccountState(accountId, state) {
+      const a = s.accounts.find((x) => x.id === accountId);
+      if (!a) return;
+      a.state = state;
+      emit({ type: "syncState", accountId, state });
+    },
+
+    failNextAction(message) {
+      nextFailure = message;
+    },
+
+    startFirstSync() {
+      const tick = options.syncTick ?? (latency > 0 ? 1000 : 0);
+      const perAccount = new Map<Id, MsgRec[]>();
+      for (const m of backlog) perAccount.set(m.accountId, [...(perAccount.get(m.accountId) ?? []), m]);
+      const total = new Map([...perAccount].map(([id, list]) => [id, list.length]));
+      const step = () => {
+        const touched: Id[] = [];
+        for (const [id, list] of perAccount) {
+          const batch = list.splice(0, 60);
+          if (batch.length === 0) continue;
+          for (const m of batch) s.messages.set(m.id, m);
+          touched.push(id);
+          const a = s.accounts.find((x) => x.id === id)!;
+          const done = total.get(id)! - list.length;
+          a.state = list.length ? { kind: "syncing", done, total: total.get(id)! } : { kind: "ok" };
+          if (!list.length) a.lastSyncAt = Date.now();
+          emit({ type: "syncState", accountId: id, state: a.state });
+        }
+        backlog = [...perAccount.values()].flat();
+        // The backend coalesces engine events into at most one mailChanged per second.
+        if (touched.length) mailChanged(...touched);
+        if (backlog.length) setTimeout(step, tick);
+        else emit({ type: "accountsChanged" });
+      };
+      setTimeout(step, tick);
     },
   };
 }

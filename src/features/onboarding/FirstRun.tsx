@@ -1,4 +1,4 @@
-import { ArrowRightIcon, CheckCircleIcon, DownloadSimpleIcon, KeyIcon, LockSimpleIcon } from "@phosphor-icons/react";
+import { ArrowRightIcon, CheckCircleIcon, DownloadSimpleIcon, InfoIcon, KeyIcon, LockSimpleIcon } from "@phosphor-icons/react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import wordmark from "../../assets/wordmark.svg";
@@ -42,7 +42,11 @@ function AccountRow({
         <div className="truncate text-small text-ink-secondary">
           {account.email} · {account.imap.host}
         </div>
-        {error && <div className="mt-0.5 truncate text-small text-danger">{error}</div>}
+        {error && (
+          <div id={`spark-error-${account.index}`} className="mt-0.5 line-clamp-2 text-small text-danger">
+            {error}
+          </div>
+        )}
       </div>
       {connected ? (
         <span className="flex w-[200px] items-center justify-end gap-2 pr-1 text-small text-ok">
@@ -57,9 +61,12 @@ function AccountRow({
         >
           <LockSimpleIcon size={15} className="shrink-0 text-ink-tertiary" />
           <input
+            id={`spark-pw-${account.index}`}
             type="password"
             aria-label={`Passwort für ${account.name}`}
-            placeholder="Passwort"
+            aria-invalid={!!error}
+            aria-describedby={error ? `spark-error-${account.index}` : undefined}
+            placeholder={error ? "Nochmals eingeben" : "Passwort"}
             value={password}
             onChange={(e) => onPassword(e.target.value)}
             onKeyDown={(e) => {
@@ -70,6 +77,21 @@ function AccountRow({
         </label>
       )}
     </div>
+  );
+}
+
+/** What stoke-import skipped or could not read, as it wrote it. Quiet, below the list. */
+function ImportNotes({ notes }: { notes: string[] }) {
+  if (notes.length === 0) return null;
+  return (
+    <ul aria-label="Hinweise zum Import" className="mt-3 flex flex-col gap-1 text-small text-ink-tertiary">
+      {notes.map((note) => (
+        <li key={note} className="flex gap-2">
+          <InfoIcon size={15} className="mt-px shrink-0" />
+          <span>{note}</span>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -84,11 +106,14 @@ export function FirstRun({ onDone }: { onDone: () => void }) {
     mutationFn: (selections: { index: number; password: string }[]) => api.sparkImportRun(selections),
     onSuccess: (list) => {
       setResults((cur) => ({ ...cur, ...Object.fromEntries(list.map((r) => [r.index, r])) }));
+      // A refused password is cleared so the next attempt starts from an empty field.
       setPasswords((cur) => {
         const next = { ...cur };
-        for (const r of list) if (r.ok) delete next[r.index];
+        for (const r of list) delete next[r.index];
         return next;
       });
+      const failed = list.find((r) => !r.ok);
+      if (failed) setTimeout(() => document.getElementById(`spark-pw-${failed.index}`)?.focus(), 0);
       void queryClient.invalidateQueries({ queryKey: keys.accounts });
       invalidateMail();
     },
@@ -102,9 +127,11 @@ export function FirstRun({ onDone }: { onDone: () => void }) {
   const isConnected = (a: SparkAccount) => a.alreadyAdded || !!results[a.index]?.ok;
   const connected = accounts.filter(isConnected).length + manualCount;
   const pending = accounts.filter((a) => !isConnected(a) && passwords[a.index]?.trim());
-  const importNow = () => {
-    if (pending.length) run.mutate(pending.map((a) => ({ index: a.index, password: passwords[a.index] })));
+  const importNow = (only?: number) => {
+    const rows = only === undefined ? pending : pending.filter((a) => a.index === only);
+    if (rows.length) run.mutate(rows.map((a) => ({ index: a.index, password: passwords[a.index] })));
   };
+  const notes = [...(preview.isError ? [`Spark konnte nicht gelesen werden: ${errorMessage(preview.error)}`] : []), ...(data?.notes ?? [])];
   const showContinue = pending.length === 0 && connected > 0;
   const n = accounts.length;
 
@@ -143,7 +170,7 @@ export function FirstRun({ onDone }: { onDone: () => void }) {
                   variant="primary"
                   icon={run.isPending ? undefined : DownloadSimpleIcon}
                   disabled={run.isPending || pending.length === 0}
-                  onClick={importNow}
+                  onClick={() => importNow()}
                 >
                   {run.isPending && <Spinner size={14} />}
                   Importieren
@@ -178,6 +205,8 @@ export function FirstRun({ onDone }: { onDone: () => void }) {
                 }}
                 onCancel={data?.found && n > 0 ? () => setManual(false) : undefined}
               />
+              {/* Without Spark at all, its notes only repeat that nothing was found. */}
+              {(data?.found || preview.isError) && n === 0 && <ImportNotes notes={notes} />}
             </>
           ) : (
             <>
@@ -194,13 +223,21 @@ export function FirstRun({ onDone }: { onDone: () => void }) {
                   connected={isConnected(a)}
                   password={passwords[a.index] ?? ""}
                   error={results[a.index] && !results[a.index].ok ? results[a.index].error : null}
-                  onPassword={(v) => setPasswords((cur) => ({ ...cur, [a.index]: v }))}
-                  onSubmit={importNow}
+                  onPassword={(v) => {
+                    setPasswords((cur) => ({ ...cur, [a.index]: v }));
+                    if (results[a.index] && !results[a.index].ok)
+                      setResults((cur) => {
+                        const { [a.index]: _dropped, ...rest } = cur;
+                        return rest;
+                      });
+                  }}
+                  onSubmit={() => importNow(a.index)}
                 />
               ))}
               <div className="mt-[15px] flex items-center gap-2 text-small text-ink-secondary">
                 <KeyIcon size={15} /> Passwörter werden im macOS-Schlüsselbund gespeichert.
               </div>
+              <ImportNotes notes={notes} />
             </>
           )}
         </div>

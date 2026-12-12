@@ -93,7 +93,7 @@ describe("mailbox", () => {
     renderApp();
     await list();
     act(() => handleEvent({ type: "opFailed", accountId: 1, message: "Verschieben auf dem Server fehlgeschlagen." }));
-    expect(await screen.findByText("Verschieben auf dem Server fehlgeschlagen.")).toBeInTheDocument();
+    expect(await screen.findByText("Atelier Nord: Verschieben auf dem Server fehlgeschlagen.")).toBeInTheDocument();
   });
 
   it("selects several threads with X and acts on all of them", async () => {

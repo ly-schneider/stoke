@@ -1,17 +1,42 @@
 import { CaretRightIcon, CheckIcon, KeyIcon, LockSimpleIcon } from "@phosphor-icons/react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { Button, cn, Pill } from "../../components/ui";
+import { Button, cn, Dot, LoadError, Pill } from "../../components/ui";
 import { api, errorMessage, type ActivityEntry, type Settings, type SettingsPatch } from "../../lib/api";
 import { formatCount, formatMoney, relativeTime } from "../../lib/format";
 import { invalidateMail, keys, queryClient, useAccounts, useActivity, useSettings } from "../../lib/query";
 import { openSettings, toast } from "../../lib/store";
 import { Card, CardTitle, SectionHeader, Select, ToggleRow } from "./parts";
 
+/**
+ * Without a key the backend cannot fetch OpenRouter's catalogue and returns the
+ * configured model with its id as the name; "anthropic/claude-haiku-5.5" then
+ * reads as "Claude Haiku 5.5".
+ */
+export function modelLabel(m: { id: string; name: string }): string {
+  if (m.name !== m.id) return m.name;
+  const slug = m.id.split("/").pop() ?? m.id;
+  return slug
+    .split(/[-_]/)
+    .filter(Boolean)
+    .map((w) => (/^\d/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join(" ");
+}
+
+/** A real install registers an absolute path; the end ("…/debug/stoke mcp") is what matters. */
+export function shortCommand(command: string): string {
+  if (command.length <= 34) return command;
+  const [exe, ...args] = command.split(" ");
+  const tail = exe.split("/").slice(-2).join("/");
+  return `…/${tail} ${args.join(" ")}`.trim();
+}
+
 type AiFeature = "detectImportance" | "categorize" | "summaries" | "writingHelp";
 type McpPermission = "allowRead" | "allowDrafts" | "allowOrganize" | "allowContacts" | "allowRules";
 
-const useAiModels = () => useQuery({ queryKey: ["aiModels"], queryFn: () => api.aiModels(), staleTime: Infinity });
+// Which models count as EU-hosted depends on the region setting, so the list is keyed by it.
+const useAiModels = (s: Settings["ai"]) =>
+  useQuery({ queryKey: ["aiModels", s.euOnly, s.euAvailable], queryFn: () => api.aiModels(), staleTime: Infinity });
 
 export function useSettingsUpdate() {
   return useMutation({
@@ -106,12 +131,51 @@ function KeyField({ hasKey, hint, valid }: { hasKey: boolean; hint: string | nul
   );
 }
 
+/**
+ * Shown only when the EU region is a real question: the key cannot reach it,
+ * or the user already allowed processing outside the EU. Unknown stays silent.
+ */
+function RegionChoice({
+  blocked,
+  euOnly,
+  zeroRetention,
+  onChange,
+}: {
+  blocked: boolean;
+  euOnly: boolean;
+  zeroRetention: boolean;
+  onChange: (euOnly: boolean) => void;
+}) {
+  return (
+    <div className={cn("mt-4 rounded-row bg-pane px-3.5", blocked ? "pt-3 pb-1" : "py-1")}>
+      {blocked && (
+        <div className="mb-1">
+          <div className="flex items-center gap-2 text-body text-ink-primary">
+            <Dot tone="ember" />
+            Dieser Schlüssel erreicht die EU-Region nicht
+          </div>
+          <p className="mt-0.5 text-small text-ink-tertiary">
+            OpenRouter bietet die EU-Region nur im Business-Plan an. Solange nur die EU erlaubt ist, bleibt die eingebaute KI aus.
+          </p>
+        </div>
+      )}
+      <ToggleRow
+        label="Ausserhalb der EU erlauben"
+        text={zeroRetention ? "Keine Speicherung gilt weiterhin." : undefined}
+        checked={!euOnly}
+        onChange={(allowOutside) => onChange(!allowOutside)}
+      />
+    </div>
+  );
+}
+
 function BuiltInAi({ s }: { s: Settings["ai"] }) {
   const update = useSettingsUpdate();
-  const { data: models = [] } = useAiModels();
+  const { data: models = [] } = useAiModels(s);
   const model = models.find((m) => m.id === s.model);
   const on = (key: AiFeature) => s[key];
   const set = (key: AiFeature, v: boolean) => update.mutate({ ai: { [key]: v } });
+  const regionBlocked = s.euOnly && s.euAvailable === false;
   return (
     <Card className="flex flex-col">
       <CardTitle title="Eingebaute KI" text="Sortiert neue Mails und hilft beim Schreiben." />
@@ -120,10 +184,10 @@ function BuiltInAi({ s }: { s: Settings["ai"] }) {
         <KeyField hasKey={s.hasApiKey} hint={s.apiKeyHint} valid={s.apiKeyValid} />
         <div className="mt-[21px] mb-1.5 text-caption font-normal text-ink-tertiary">Modell</div>
         <Select aria-label="Modell" value={s.model} onChange={(e) => update.mutate({ ai: { model: e.target.value } })}>
-          {!model && <option value={s.model}>{s.model}</option>}
+          {!model && <option value={s.model}>{modelLabel({ id: s.model, name: s.model })}</option>}
           {models.map((m) => (
             <option key={m.id} value={m.id}>
-              {m.name}
+              {modelLabel(m)}
             </option>
           ))}
         </Select>
@@ -139,6 +203,14 @@ function BuiltInAi({ s }: { s: Settings["ai"] }) {
             </Pill>
           )}
         </div>
+        {(regionBlocked || !s.euOnly) && (
+          <RegionChoice
+            blocked={regionBlocked}
+            euOnly={s.euOnly}
+            zeroRetention={!!model?.zeroRetention}
+            onChange={(euOnly) => update.mutate({ ai: { euOnly } })}
+          />
+        )}
         <div className="mt-5">
           <ToggleRow label="Wichtigkeit erkennen" checked={on("detectImportance")} onChange={(v) => set("detectImportance", v)} />
           <ToggleRow label="Inhalt einordnen" checked={on("categorize")} onChange={(v) => set("categorize", v)} />
@@ -170,7 +242,9 @@ function ClaudeMcp({ s }: { s: Settings["mcp"] }) {
       <div className="flex flex-1 flex-col">
         <div className="mt-5 mb-1.5 text-caption font-normal text-ink-tertiary">Befehl für Claude</div>
         <div className="flex h-[42px] items-center rounded-row bg-pane pr-3 pl-3.5">
-          <code className="flex-1 font-sans text-body text-ink-primary select-text">{s.command}</code>
+          <code title={s.command} className="min-w-0 flex-1 truncate pr-3 font-sans text-body text-ink-primary select-text">
+            {shortCommand(s.command)}
+          </code>
           <button
             type="button"
             className="text-small text-ink-secondary hover:text-ink-primary"
@@ -260,11 +334,18 @@ export function ActivityList({ entries, showAccount = true }: { entries: Activit
 }
 
 export function AiSection() {
-  const { data: settings } = useSettings();
+  const { data: settings, isError, error, refetch } = useSettings();
   const [all, setAll] = useState(false);
-  const { data: activity = [] } = useActivity(all ? 100 : 20);
+  const activityQuery = useActivity(all ? 100 : 20);
+  const activity = activityQuery.data ?? [];
   const fromClaude = all ? activity : activity.filter((e) => e.actor === "mcp").slice(0, 3);
-  if (!settings) return null;
+  if (!settings)
+    return isError ? (
+      <>
+        <SectionHeader title="KI & Claude" />
+        <LoadError what="Die Einstellungen" error={error} onRetry={() => void refetch()} />
+      </>
+    ) : null;
   return (
     <>
       <SectionHeader title="KI & Claude" text="Die eingebaute KI sortiert. Claude arbeitet über MCP mit deinen Mails." />
@@ -278,7 +359,9 @@ export function AiSection() {
           {all ? "Weniger anzeigen" : "Alles anzeigen"}
         </button>
       </div>
-      {fromClaude.length ? (
+      {activityQuery.isError ? (
+        <LoadError what="Die Aktivität" error={activityQuery.error} onRetry={() => void activityQuery.refetch()} />
+      ) : fromClaude.length ? (
         <ActivityList entries={fromClaude} />
       ) : (
         <p className="py-2 text-body text-ink-tertiary">Claude hat noch nichts geändert.</p>

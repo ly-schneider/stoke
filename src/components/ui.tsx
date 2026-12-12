@@ -247,7 +247,23 @@ export function EmptyState({ icon: IconCmp, title, children }: { icon: Icon; tit
     <div className="flex h-full flex-col items-center justify-center gap-3 px-10 text-center">
       <IconCmp size={28} className="text-ink-faint" />
       <div className="text-heading text-ink-secondary">{title}</div>
-      {children && <div className="max-w-72 text-small text-ink-tertiary">{children}</div>}
+      {children && <div className="max-w-72 text-small text-balance text-ink-tertiary">{children}</div>}
+    </div>
+  );
+}
+
+/** A query that failed: the backend's German message and a way to try again. */
+export function LoadError({ what, error, onRetry, className }: { what: string; error: unknown; onRetry: () => void; className?: string }) {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  return (
+    <div role="alert" className={cn("flex flex-col items-start gap-3 py-4", className)}>
+      <div>
+        <div className="text-body text-ink-secondary">{what} konnte nicht laden.</div>
+        {message && <div className="text-small text-ink-tertiary">{message}</div>}
+      </div>
+      <Button size="sm" onClick={onRetry}>
+        Nochmals versuchen
+      </Button>
     </div>
   );
 }

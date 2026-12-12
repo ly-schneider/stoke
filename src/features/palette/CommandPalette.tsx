@@ -24,6 +24,7 @@ import { SenderAvatar } from "../../components/Avatar";
 import { Modal } from "../../components/Overlay";
 import { cn, Kbd } from "../../components/ui";
 import { api, inTauri, type Contact, type ThreadSummary } from "../../lib/api";
+import type { MockApi } from "../../lib/api/mock";
 import { displayName, listDate } from "../../lib/format";
 import { actionTargets, runThreadAction } from "../../lib/mailActions";
 import { useAccounts } from "../../lib/query";
@@ -143,14 +144,25 @@ function commands(): Entry[] {
     );
   }
   if (!inTauri && import.meta.env.DEV) {
-    list.push({
-      id: "mock-incoming",
-      section: "Befehle",
-      label: "Testmail empfangen",
-      sub: "Nur im Mock",
-      icon: EnvelopeSimpleIcon,
-      run: go(() => (window as unknown as { __stokeMock?: { simulateIncoming(): void } }).__stokeMock?.simulateIncoming()),
-    });
+    const mock = () => (window as unknown as { __stokeMock?: MockApi }).__stokeMock;
+    const states: [string, string, () => void][] = [
+      ["mock-incoming", "Testmail empfangen", () => mock()?.simulateIncoming()],
+      [
+        "mock-fail",
+        "Nächste Aktion scheitert auf dem Server",
+        () => mock()?.failNextAction("Verschieben auf dem Server fehlgeschlagen: Ordner gesperrt."),
+      ],
+      ["mock-password", "Wanderlog verliert das Passwort", () => mock()?.setAccountState(2, { kind: "needsPassword" })],
+      ["mock-offline", "Tramhaus geht offline", () => mock()?.setAccountState(4, { kind: "offline" })],
+      [
+        "mock-error",
+        "Ruderclub meldet einen Fehler",
+        () => mock()?.setAccountState(5, { kind: "error", message: "Der Server antwortet nicht." }),
+      ],
+      ["mock-ok", "Alle Konten wieder verbunden", () => [1, 2, 3, 4, 5].forEach((id) => mock()?.setAccountState(id, { kind: "ok" }))],
+    ];
+    for (const [id, label, run] of states)
+      list.push({ id, section: "Befehle", label, sub: "Nur im Mock", icon: EnvelopeSimpleIcon, run: go(run) });
   }
   return list;
 }
@@ -252,7 +264,11 @@ export function CommandPalette() {
       <div ref={list} role="listbox" className="max-h-[440px] overflow-y-auto px-2 pb-2">
         {entries.length === 0 && (
           <div className="px-3 py-6 text-center text-small text-ink-tertiary">
-            {threads.isFetching ? "Sucht …" : `Nichts gefunden für «${query.trim()}».`}
+            {threads.isError
+              ? `Suche nicht möglich: ${threads.error.message}`
+              : threads.isFetching
+                ? "Sucht …"
+                : `Nichts gefunden für «${query.trim()}».`}
           </div>
         )}
         {entries.map((e, i) => {

@@ -216,8 +216,9 @@ describe("mock adapter", () => {
     const mcpOff = await api.settingsUpdate({ mcp: { allowRead: false, allowDrafts: false, allowOrganize: false, allowContacts: false } });
     expect(mcpOff.mcp.enabled).toBe(false);
 
-    const bad = await api.settingsSetOpenRouterKey("sk-or-kurz");
-    expect(bad.ai).toMatchObject({ hasApiKey: true, apiKeyHint: "kurz", apiKeyValid: false });
+    const stored = await api.settingsSetOpenRouterKey("sk-or-kurz");
+    expect(stored.ai).toMatchObject({ hasApiKey: true, apiKeyHint: "kurz", apiKeyValid: null, euAvailable: null });
+    await vi.waitFor(async () => expect((await api.settingsGet()).ai.apiKeyValid).toBe(false));
     const removed = await api.settingsSetOpenRouterKey(null);
     expect(removed.ai).toMatchObject({ hasApiKey: false, apiKeyHint: null, apiKeyValid: null, enabled: false });
   });
@@ -237,6 +238,73 @@ describe("mock adapter", () => {
     expect(html).toContain('<span data-stoke-placeholder="blocked" style="display:inline-block;width:600px;aspect-ratio:600/200;');
     expect(html).toContain('data-stoke-cleaned="true" data-stoke-host="www.sbb.ch" target="_blank"');
     expect(html).not.toContain("<img");
+  });
+
+  it("turns the AI off when EU-only is on and the key cannot reach the EU region", async () => {
+    const api = createMockApi({ latency: 0 });
+    await api.settingsSetOpenRouterKey("sk-or-v1-abcdefghijklmnopnonEU");
+    await vi.waitFor(async () => expect((await api.settingsGet()).ai.euAvailable).toBe(false));
+    expect((await api.settingsGet()).ai.enabled).toBe(false);
+    expect((await api.aiModels()).some((m) => m.euHosted)).toBe(false);
+    const allowed = await api.settingsUpdate({ ai: { euOnly: false } });
+    expect(allowed.ai.enabled).toBe(true);
+  });
+
+  it("lists what the Spark import skipped", async () => {
+    const api = createMockApi({ latency: 0, scenario: "firstrun" });
+    expect((await api.sparkImportPreview()).notes).toContain("Arbeit: Anmeldung über OAuth wird nicht unterstützt, übersprungen.");
+  });
+
+  it("fills a fresh database in batches, newest first, reporting progress", async () => {
+    const api = createMockApi({ latency: 0, scenario: "empty", syncTick: 1 });
+    const events: StokeEvent[] = [];
+    await api.onEvent((e) => events.push(e));
+    expect((await api.threadsList({ view: inbox, filter: "all", limit: 10, cursor: null })).total).toBe(0);
+    expect((await api.accountsList()).every((a) => a.lastSyncAt === null && a.state.kind === "syncing")).toBe(true);
+    api.startFirstSync();
+    await vi.waitFor(async () => expect((await api.accountsList()).every((a) => a.state.kind === "ok")).toBe(true), { timeout: 3000 });
+    const progress = events.flatMap((e) =>
+      e.type === "syncState" && e.accountId === 1 && e.state.kind === "syncing" ? [e.state.done] : [],
+    );
+    expect(progress.length).toBeGreaterThan(3);
+    expect([...progress].sort((a, b) => a - b)).toEqual(progress);
+    const page = await api.threadsList({ view: inbox, filter: "all", limit: 1, cursor: null });
+    expect(page.threads[0].sender.name).toBe("Jonas Brunner");
+    expect(page.total).toBeGreaterThan(1000);
+  });
+
+  it("rolls a refused change back and reports it with opFailed", async () => {
+    const api = createMockApi({ latency: 0 });
+    const events: StokeEvent[] = [];
+    await api.onEvent((e) => events.push(e));
+    const first = (await api.threadsList({ view: inbox, filter: "all", limit: 1, cursor: null })).threads[0];
+    api.failNextAction("Verschieben auf dem Server fehlgeschlagen: Ordner gesperrt.");
+    await api.threadsAction([first.id], { kind: "archive" });
+    await vi.waitFor(() => expect(events.some((e) => e.type === "opFailed")).toBe(true));
+    const failed = events.find((e) => e.type === "opFailed");
+    expect(failed).toMatchObject({ accountId: 1, message: "Verschieben auf dem Server fehlgeschlagen: Ordner gesperrt." });
+    const back = await api.threadsList({ view: inbox, filter: "all", limit: 1, cursor: null });
+    expect(back.threads[0].id).toBe(first.id);
+  });
+
+  it("answers at once with a pending body and announces the download", async () => {
+    const api = createMockApi({ latency: 0 });
+    const events: StokeEvent[] = [];
+    await api.onEvent((e) => events.push(e));
+    const thread = (await api.search("Board-Meeting", 1))[0];
+    const [first] = await api.threadGet(thread.id);
+    expect(first.body.pending).toBe(true);
+    await vi.waitFor(() => expect(events.some((e) => e.type === "mailChanged")).toBe(true));
+    expect((await api.threadGet(thread.id))[0].body.pending).toBe(false);
+  });
+
+  it("clears a missing password when a new one is stored", async () => {
+    const api = createMockApi({ latency: 0, scenario: "trouble" });
+    const accounts = await api.accountsList();
+    expect(accounts.map((a) => a.state.kind)).toEqual(["ok", "needsPassword", "ok", "offline", "error"]);
+    const wanderlog = accounts[1];
+    await api.accountUpdate(wanderlog.id, wanderlog, "geheim");
+    expect((await api.accountsList())[1].state.kind).toBe("ok");
   });
 
   it("never lets an undone activity run twice", async () => {

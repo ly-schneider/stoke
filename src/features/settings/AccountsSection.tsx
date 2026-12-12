@@ -15,7 +15,7 @@ export function StatePill({ state }: { state: AccountState }) {
     case "ok":
       return <Pill tone="ok">Verbunden</Pill>;
     case "syncing":
-      return <Pill>Synchronisiert {state.total ? Math.round((state.done / state.total) * 100) : 0} %</Pill>;
+      return <Pill>{state.total ? `Synchronisiert ${Math.floor((state.done / state.total) * 100)} %` : "Verbindet …"}</Pill>;
     case "needsPassword":
       return <Pill tone="danger">Passwort fehlt</Pill>;
     case "offline":
@@ -61,9 +61,16 @@ function AccountRow({ account }: { account: Account }) {
             {account.email}
             {account.lastSyncAt && ` · zuletzt ${relativeTime(account.lastSyncAt).replace(/^Heute, /, "")}`}
           </span>
+          {account.state.kind === "error" && <span className="block truncate text-small text-danger">{account.state.message}</span>}
         </span>
       </button>
-      <StatePill state={account.state} />
+      {account.state.kind === "needsPassword" ? (
+        <button type="button" onClick={() => ui.set({ passwordFor: account.id })} aria-label={`Passwort für ${account.name} eingeben`}>
+          <Pill tone="danger">Passwort fehlt</Pill>
+        </button>
+      ) : (
+        <StatePill state={account.state} />
+      )}
       <div className="w-px" />
       <Segmented<McpAccess>
         label={`Claude-Zugriff für ${account.name}`}

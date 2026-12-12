@@ -1,5 +1,5 @@
 import { CpuIcon, KeyboardIcon, LightningIcon, ShieldIcon, SlidersHorizontalIcon, UserIcon, type Icon } from "@phosphor-icons/react";
-import { cn, Kbd } from "../../components/ui";
+import { cn, Kbd, LoadError } from "../../components/ui";
 import { useSettings } from "../../lib/query";
 import { openSettings, useUi, type SettingsSection } from "../../lib/store";
 import { AccountsSection } from "./AccountsSection";
@@ -17,9 +17,9 @@ const SECTIONS: { id: SettingsSection; label: string; icon: Icon }[] = [
 ];
 
 function GeneralSection() {
-  const { data: s } = useSettings();
+  const { data: s, isError, error, refetch } = useSettings();
   const update = useSettingsUpdate();
-  if (!s) return null;
+  if (!s) return isError ? <LoadError what="Die Einstellungen" error={error} onRetry={() => void refetch()} /> : null;
   return (
     <>
       <SectionHeader title="Allgemein" text="Wie sich Stoke im Alltag verhält." />
@@ -42,9 +42,9 @@ function GeneralSection() {
 }
 
 function PrivacySection() {
-  const { data: s } = useSettings();
+  const { data: s, isError, error, refetch } = useSettings();
   const update = useSettingsUpdate();
-  if (!s) return null;
+  if (!s) return isError ? <LoadError what="Die Einstellungen" error={error} onRetry={() => void refetch()} /> : null;
   return (
     <>
       <SectionHeader title="Privatsphäre" text="Was Absender über dich erfahren." />

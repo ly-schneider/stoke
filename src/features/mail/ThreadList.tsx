@@ -8,6 +8,7 @@ import { folderLabel, runThreadAction, setVisibleOrder } from "../../lib/mailAct
 import { useAccounts, useFolders, useThreads } from "../../lib/query";
 import { ui, useUi } from "../../lib/store";
 import { openDraft } from "../compose/openCompose";
+import { AccountNotices, FirstSyncState, isFirstSync } from "./AccountNotices";
 import { ThreadRow, type RowMode } from "./ThreadRow";
 
 type Item = { kind: "group"; label: string; first: boolean } | { kind: "thread"; thread: ThreadSummary };
@@ -86,7 +87,24 @@ export function ThreadList() {
   const accountById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const selfEmails = useMemo(() => new Set(accounts.map((a) => a.email.toLowerCase())), [accounts]);
   const title = viewTitle(view, folders, (id) => accountById.get(id)?.name);
-  const threads = useMemo(() => query.data?.pages.flatMap((p) => p.threads) ?? [], [query.data]);
+  // Pages are refetched one by one after a change, so a thread can briefly sit on two pages.
+  const threads = useMemo(() => {
+    const seen = new Set<Id>();
+    const out: ThreadSummary[] = [];
+    for (const page of query.data?.pages ?? []) {
+      for (const t of page.threads) {
+        if (seen.has(t.id)) continue;
+        seen.add(t.id);
+        out.push(t);
+      }
+    }
+    return out;
+  }, [query.data]);
+  const viewAccounts = useMemo(() => {
+    if (view.kind === "unified") return accounts;
+    const accountId = folders.find((f) => f.id === view.folderId)?.accountId;
+    return accounts.filter((a) => a.id === accountId);
+  }, [view, accounts, folders]);
   const mode: RowMode = role === "sent" || role === "drafts" ? "outgoing" : "incoming";
   const showAccount = view.kind === "unified" && accounts.length > 1;
 
@@ -109,9 +127,16 @@ export function ThreadList() {
   }, [threads]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  // Scrolled down, new mail arriving above must not push the rows away (anchorTo "end"
+  // keeps the first visible row in place). At the top, new mail should simply appear.
+  const scrolled = useRef(false);
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => scrollRef.current,
+    anchorTo: scrolled.current ? "end" : "start",
+    onChange: (instance) => {
+      scrolled.current = (instance.scrollOffset ?? 0) > 8;
+    },
     estimateSize: (i) => (items[i].kind === "group" ? (items[i].first ? 46 : 36) : 86),
     overscan: 8,
     getItemKey: (i) => {
@@ -126,11 +151,15 @@ export function ThreadList() {
     if (lastIndex >= items.length - 10 && query.hasNextPage && !query.isFetchingNextPage) void query.fetchNextPage();
   }, [lastIndex, items.length, query]);
 
-  // Keep the keyboard cursor visible.
+  // Keep the keyboard cursor visible, but only when it moves: a refetch must not
+  // pull the list back to the open thread after the user scrolled away from it.
+  const revealed = useRef<Id | null>(null);
   useEffect(() => {
-    if (openThreadId === null) return;
+    if (openThreadId === null || openThreadId === revealed.current) return;
     const idx = items.findIndex((it) => it.kind === "thread" && it.thread.id === openThreadId);
-    if (idx >= 0) virtualizer.scrollToIndex(idx, { align: "auto" });
+    if (idx < 0) return;
+    revealed.current = openThreadId;
+    virtualizer.scrollToIndex(idx, { align: "auto" });
   }, [openThreadId, items, virtualizer]);
 
   const onRowClick = (t: ThreadSummary, e: React.MouseEvent) => {
@@ -155,12 +184,21 @@ export function ThreadList() {
   };
 
   const allFirst = allQuery.data?.pages[0];
+  // Folder counts are messages, page counts are threads. The title uses the folder
+  // count where one exists, so it always agrees with the sidebar.
+  const folderUnread =
+    view.kind === "folder"
+      ? folders.find((f) => f.id === view.folderId)?.unreadCount
+      : role === "inbox" || role === "spam"
+        ? folders.filter((f) => f.role === role).reduce((n, f) => n + f.unreadCount, 0)
+        : undefined;
   const count =
     role === "drafts" || role === "snoozed"
       ? allFirst?.total
       : role === "sent" || role === "archive" || role === "trash"
         ? 0
-        : allFirst?.unread;
+        : (folderUnread ?? allFirst?.unread);
+  const firstSync = viewAccounts.some(isFirstSync);
   const showTabs = role !== "drafts" && role !== "sent";
   const [emptyTitle, emptyText] = EMPTY[role] ?? EMPTY.custom;
 
@@ -228,6 +266,8 @@ export function ThreadList() {
         <div className="mt-3 h-[30px] shrink-0" />
       )}
 
+      <AccountNotices accounts={viewAccounts} />
+
       <div
         ref={scrollRef}
         role="listbox"
@@ -243,6 +283,8 @@ export function ThreadList() {
               Nochmals versuchen
             </Button>
           </EmptyState>
+        ) : items.length === 0 && filter === "all" && firstSync ? (
+          <FirstSyncState accounts={viewAccounts} />
         ) : items.length === 0 ? (
           <EmptyState
             icon={role === "inbox" ? CheckCircleIcon : TrayIcon}
