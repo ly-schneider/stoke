@@ -16,8 +16,11 @@ use tokio::sync::broadcast;
 use crate::config::EngineConfig;
 use crate::error::{Error, Result};
 use crate::events::SyncEvent;
+use crate::imap::FetchedEnvelope;
 use crate::imap::ImapSession;
-use crate::mime::parse::envelope_to_incoming;
+use crate::mime::parse::{
+    envelope_to_incoming, filename_from_mime_header, part_filename, set_part_filename,
+};
 
 /// What every sync step needs besides the session.
 pub(crate) struct Ctx<'a> {
@@ -80,7 +83,8 @@ pub(crate) async fn fetch_and_store<S: ImapSession>(
     if uids.is_empty() {
         return Ok(IngestReport::default());
     }
-    let envelopes = session.fetch_envelopes(uids).await?;
+    let mut envelopes = session.fetch_envelopes(uids).await?;
+    repair_part_names(session, &mut envelopes).await?;
     let now = now_ms();
     let incoming: Vec<_> = envelopes
         .iter()
@@ -95,6 +99,35 @@ pub(crate) async fn fetch_and_store<S: ImapSession>(
         cx.mail_changed(report.thread_ids.clone());
     }
     Ok(report)
+}
+
+/// Some servers (Apache James) decode file name parameters in BODYSTRUCTURE and replace what
+/// is not ASCII with `?`. Such names are read again from the part's own MIME header.
+async fn repair_part_names<S: ImapSession>(
+    session: &mut S,
+    envelopes: &mut [FetchedEnvelope],
+) -> Result<()> {
+    for env in envelopes.iter_mut().filter(|e| !e.deleted) {
+        let Some(parts) = env.parts.as_mut() else {
+            continue;
+        };
+        let suspicious: Vec<String> = parts
+            .iter()
+            .filter(|p| part_filename(p).is_some_and(|n| n.contains('?')))
+            .map(|p| p.section.clone())
+            .collect();
+        if suspicious.is_empty() {
+            continue;
+        }
+        for (section, header) in session.fetch_part_headers(env.uid, &suspicious).await? {
+            if let Some(name) = filename_from_mime_header(&header)
+                && let Some(p) = parts.iter_mut().find(|p| p.section == section)
+            {
+                set_part_filename(p, &name);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Roles whose new mail is offered for body prefetch.

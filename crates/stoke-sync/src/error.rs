@@ -125,10 +125,10 @@ impl Error {
             E::Bad(s) => Error::Protocol(server_text(&s)),
             E::No(s) => {
                 let text = server_text(&s);
-                if is_transient_no(&s) {
-                    Error::Unavailable(text)
-                } else {
+                if is_permanent_no(&s) {
                     Error::Rejected(text)
+                } else {
+                    Error::Unavailable(text)
                 }
             }
             E::Parse(p) => Error::Protocol(p.to_string()),
@@ -139,18 +139,35 @@ impl Error {
     }
 }
 
-/// Response codes of a NO that is worth retrying (RFC 5530).
-fn is_transient_no(raw: &str) -> bool {
+/// A NO that retrying cannot fix: a response code that says so (RFC 5530; async-imap writes
+/// `TryCreate` for `[TRYCREATE]`), or, without a code, a missing mailbox. Any other NO is
+/// retried: Apache James, for one, answers a database lock timeout with a plain NO.
+fn is_permanent_no(raw: &str) -> bool {
     let upper = raw.to_ascii_uppercase();
-    [
-        "UNAVAILABLE",
-        "INUSE",
-        "SERVERBUG",
+    let code = [
+        "TRYCREATE",
+        "NONEXISTENT",
+        "OVERQUOTA",
+        "NOPERM",
+        "CANNOT",
+        "ALREADYEXISTS",
         "LIMIT",
-        "EXPUNGEISSUED",
+        "AUTHORIZATIONFAILED",
+        "PRIVACYREQUIRED",
+        "CONTACTADMIN",
+        "EXPIRED",
     ]
     .iter()
-    .any(|c| upper.contains(c))
+    .any(|c| upper.contains(c));
+    let missing = [
+        "NO SUCH MAILBOX",
+        "NO SUCH FOLDER",
+        "DOES NOT EXIST",
+        "DOESN'T EXIST",
+    ]
+    .iter()
+    .any(|t| upper.contains(t));
+    code || missing
 }
 
 /// async-imap formats NO/BAD as `code: Some(..), info: Some("text")`; keep the server's text.
@@ -192,6 +209,16 @@ mod tests {
             "code: None, info: Some(\"[UNAVAILABLE] try later\")".into(),
         ));
         assert!(matches!(e, Error::Unavailable(_)));
+        // Apache James on a database lock timeout: no code, worth a retry.
+        let e = Error::from_imap(async_imap::error::Error::No(
+            "code: None, info: Some(\"STORE failed. Save failed.\")".into(),
+        ));
+        assert!(!e.is_permanent());
+        // GreenMail and James on SELECT of a missing folder: no code, but final.
+        let e = Error::from_imap(async_imap::error::Error::No(
+            "code: None, info: Some(\"SELECT failed. No such mailbox.\")".into(),
+        ));
+        assert!(e.is_permanent());
     }
 
     #[test]

@@ -34,9 +34,10 @@ pub trait Mailer: Send + Sync + 'static {
 #[derive(Debug, Clone, Default)]
 pub struct SmtpMailer;
 
+/// Without a password the transport connects and says EHLO but does not authenticate.
 fn transport(
     server: &ServerConfig,
-    password: &Secret,
+    password: Option<&Secret>,
 ) -> Result<AsyncSmtpTransport<Tokio1Executor>> {
     let builder = match server.security {
         Security::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&server.host),
@@ -48,14 +49,33 @@ fn transport(
     .map_err(|_| Error::Tls {
         host: server.host.clone(),
     })?;
-    Ok(builder
-        .port(server.port)
-        .credentials(Credentials::new(
+    let mut builder = builder.port(server.port).timeout(Some(SMTP_TIMEOUT));
+    if let Some(password) = password {
+        builder = builder.credentials(Credentials::new(
             server.username.clone(),
             password.expose().to_owned(),
-        ))
-        .timeout(Some(SMTP_TIMEOUT))
-        .build())
+        ));
+    }
+    Ok(builder.build())
+}
+
+/// lettre reports a failed TLS handshake (also after STARTTLS) as a connection error. The
+/// rustls error sits inside an `io::Error`, whose `source()` skips it, hence `get_ref`.
+fn tls_failure(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(e);
+    while let Some(err) = current {
+        if err.is::<rustls::Error>() {
+            return true;
+        }
+        if let Some(io) = err.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io.get_ref()
+            && tls_failure(inner)
+        {
+            return true;
+        }
+        current = err.source();
+    }
+    false
 }
 
 /// Maps a lettre error. Its text holds the server's reply, never our credentials.
@@ -70,7 +90,8 @@ pub(crate) fn smtp_error(e: &lettre::transport::smtp::Error, server: &ServerConf
         Error::Rejected(e.to_string())
     } else if e.is_transient() {
         Error::Unavailable(e.to_string())
-    } else if e.is_tls() {
+    } else if e.is_tls() || tls_failure(e) || (e.is_client() && e.to_string().contains("STARTTLS"))
+    {
         Error::Tls {
             host: server.host.clone(),
         }
@@ -103,7 +124,7 @@ impl Mailer for SmtpMailer {
             .collect::<Result<Vec<_>>>()?;
         let env = lettre::address::Envelope::new(Some(parse(&envelope.from)?), recipients)
             .map_err(|_| Error::Invalid("Der Entwurf hat keine Empfänger.".into()))?;
-        transport(server, password)?
+        transport(server, Some(password))?
             .send_raw(&env, raw)
             .await
             .map(|_| ())
@@ -121,10 +142,47 @@ impl Mailer for SmtpMailer {
                 host: server.host.clone(),
             });
         }
-        match transport(server, password)?.test_connection().await {
+        match transport(server, Some(password))?.test_connection().await {
             Ok(true) => Ok(()),
             Ok(false) => Err(Error::ConnectionLost),
             Err(e) => Err(smtp_error(&e, server)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rustls_errors_inside_io_errors_are_found() {
+        let inner = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        let io = std::io::Error::new(std::io::ErrorKind::InvalidData, inner);
+        assert!(tls_failure(&io));
+        assert!(!tls_failure(&std::io::Error::other("kein TLS")));
+    }
+
+    /// Public servers, no login: implicit TLS on 465 and STARTTLS on 587 with EHLO and NOOP.
+    #[tokio::test]
+    #[ignore = "needs the internet"]
+    async fn public_smtp_tls_and_starttls_handshakes() {
+        for (host, port, security) in [
+            ("smtp.gmail.com", 465, Security::Tls),
+            ("smtp.gmail.com", 587, Security::Starttls),
+            ("smtp.office365.com", 587, Security::Starttls),
+        ] {
+            let server = ServerConfig {
+                host: host.into(),
+                port,
+                security,
+                username: String::new(),
+            };
+            let ok = transport(&server, None)
+                .unwrap()
+                .test_connection()
+                .await
+                .unwrap_or_else(|e| panic!("{host}:{port} {security:?}: {e}"));
+            assert!(ok, "{host}:{port}");
         }
     }
 }

@@ -495,10 +495,15 @@ async fn idle_loop<C: Connector, M: Mailer>(
             }
         };
         if session.select("INBOX").await.is_ok() {
+            tracing::debug!(account = account.id, "idle: watching the inbox");
             failures = 0;
+            // IDLE only reports what happens from now on; anything that arrived while this
+            // connection was down needs a sync.
+            let _ = tx.send(Command::InboxChanged);
             loop {
                 match session.idle(inner.config.idle_timeout, stop.clone()).await {
                     Ok(IdleEvent::Changed) => {
+                        tracing::debug!(account = account.id, "idle: inbox changed");
                         let _ = tx.send(Command::InboxChanged);
                     }
                     // A change between DONE and the next IDLE would go unnoticed otherwise.
@@ -548,6 +553,7 @@ struct Worker<C: Connector, M: Mailer> {
     last_folder_list: Option<Instant>,
     state: Option<AccountState>,
     failures: u32,
+    last_quick_retry: Option<Instant>,
     idle: Option<(CancellationToken, JoinHandle<()>)>,
 }
 
@@ -581,6 +587,7 @@ impl<C: Connector, M: Mailer> Worker<C, M> {
             last_folder_list: None,
             state: None,
             failures: 0,
+            last_quick_retry: None,
             idle: None,
         }
     }
@@ -590,6 +597,10 @@ impl<C: Connector, M: Mailer> Worker<C, M> {
             if self.session.is_none() {
                 match self.connect().await {
                     Ok(()) => {
+                        if self.last_full.is_some() {
+                            // Changes may have been missed while disconnected.
+                            self.full_due = true;
+                        }
                         self.failures = 0;
                         self.start_idle();
                     }
@@ -618,6 +629,18 @@ impl<C: Connector, M: Mailer> Worker<C, M> {
                         s.logout().await;
                     }
                     self.password = None;
+                    // Servers and NAT routers close connections that sat idle between polls.
+                    // Reconnect at once instead of reporting the account offline, but not
+                    // in a loop when the server keeps dropping us.
+                    if broken
+                        && self.failures == 0
+                        && self
+                            .last_quick_retry
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
+                    {
+                        self.last_quick_retry = Some(Instant::now());
+                        continue;
+                    }
                     let wait = self.on_error(&e).await;
                     if !self.wait_retry(wait).await {
                         break;
@@ -941,6 +964,13 @@ impl<C: Connector, M: Mailer> Worker<C, M> {
 
     async fn sync_folder_list(&mut self, cx: &Ctx<'_>, session: &mut C::Session) -> Result<()> {
         let remote = session.list_folders().await?;
+        // Folders missing from the list are deleted locally with their mail, so an answer
+        // without INBOX (every server lists it) is not trusted.
+        if !remote.iter().any(|f| f.path.eq_ignore_ascii_case("INBOX")) {
+            return Err(Error::Protocol(
+                "Die Ordnerliste des Servers ist unvollständig.".into(),
+            ));
+        }
         let plan = plan_folders(&remote);
         let selectable: HashSet<String> = remote
             .iter()

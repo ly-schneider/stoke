@@ -176,6 +176,44 @@ async fn new_mail_is_reported_as_arrival() {
 }
 
 #[tokio::test]
+async fn mail_a_lagging_search_misses_is_still_reported_as_new() {
+    let h = Harness::new(ALL_CAPS);
+    h.deliver_many("INBOX", 2);
+    let mut s = h.session().await;
+    h.sync_folder_list(&mut s).await;
+    first_sync(&h, &mut s, "INBOX").await;
+    let inbox = h.folder("INBOX");
+    let uid = h.server.deliver(
+        "INBOX",
+        &simple(
+            "spaet@example.org",
+            "Spät",
+            "carla@example.org",
+            "1 Dec 2026 08:00:00 +0100",
+        ),
+    );
+    h.server.state().hidden_from_search = vec![uid];
+    let r = sync_folder(&h.cx(), &mut s, &inbox, 100, &[])
+        .await
+        .unwrap();
+    assert!(r.arrived.is_empty(), "not visible yet");
+    assert_eq!(
+        h.store.folder_sync_state(inbox.id).unwrap().uidnext,
+        Some(uid),
+        "UIDNEXT held back"
+    );
+    h.server.state().hidden_from_search.clear();
+    let r = sync_folder(&h.cx(), &mut s, &inbox, 100, &[])
+        .await
+        .unwrap();
+    assert_eq!(r.arrived, vec![h.message_for("INBOX", uid).id]);
+    assert_eq!(
+        h.store.folder_sync_state(inbox.id).unwrap().uidnext,
+        Some(uid + 1)
+    );
+}
+
+#[tokio::test]
 async fn deletions_on_the_server_are_mirrored() {
     for caps in [ALL_CAPS, NO_EXTENSIONS] {
         let h = Harness::new(caps);
@@ -275,6 +313,29 @@ async fn uidvalidity_change_refetches_without_duplicates() {
         Some(1001)
     );
     assert_eq!(h.message_for("INBOX", 1).subject, "Nachricht 2");
+}
+
+#[tokio::test]
+async fn reused_uidvalidity_is_caught_by_uidnext_going_back() {
+    let h = Harness::new(ALL_CAPS);
+    h.deliver_many("INBOX", 4);
+    let mut s = h.session().await;
+    h.sync_folder_list(&mut s).await;
+    first_sync(&h, &mut s, "INBOX").await;
+    let inbox = h.folder("INBOX");
+    h.server.expunge_uid("INBOX", 1);
+    h.server.expunge_uid("INBOX", 2);
+    h.server.renumber_keeping_uidvalidity("INBOX");
+    let r = sync_folder(&h.cx(), &mut s, &inbox, 100, &[])
+        .await
+        .unwrap();
+    assert!(r.reset);
+    assert_eq!(h.store.folder_uids(inbox.id).unwrap(), vec![1, 2]);
+    assert_eq!(
+        h.message_for("INBOX", 1).subject,
+        "Nachricht 3",
+        "not the old uid 1"
+    );
 }
 
 #[tokio::test]
@@ -743,6 +804,47 @@ async fn bodies_small_whole_and_large_by_section() {
         let by_section = h.server.log().iter().any(|l| l.starts_with("SECTION"));
         assert_eq!(by_section, full_max == 10);
     }
+}
+
+#[tokio::test]
+async fn file_names_mangled_by_the_server_are_read_again() {
+    let h = Harness::new(ALL_CAPS);
+    h.server.state().mangle_names = true;
+    let uid = h.server.deliver("INBOX", NESTED);
+    let plain = h.server.deliver(
+        "INBOX",
+        &simple(
+            "p@example.org",
+            "Ohne",
+            "a@example.org",
+            "1 Dec 2026 08:00:00 +0100",
+        ),
+    );
+    let mut s = h.session().await;
+    h.sync_folder_list(&mut s).await;
+    first_sync(&h, &mut s, "INBOX").await;
+    let names: Vec<String> = h
+        .message_for("INBOX", uid)
+        .attachments
+        .iter()
+        .map(|a| a.attachment.filename.clone())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["logo.png", "Rechnung März 2026.pdf", "Nachricht.eml"]
+    );
+    let asked: Vec<String> = h
+        .server
+        .log()
+        .into_iter()
+        .filter(|l| l.starts_with("PART HEADERS"))
+        .collect();
+    assert_eq!(
+        asked,
+        vec![format!("PART HEADERS {uid} [\"2\"]")],
+        "only the mangled part, only once"
+    );
+    assert!(h.message_for("INBOX", plain).attachments.is_empty());
 }
 
 #[tokio::test]

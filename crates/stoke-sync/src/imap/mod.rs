@@ -85,7 +85,10 @@ pub struct MailboxStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Search {
-    /// Every message not flagged `\Deleted`.
+    /// Every message.
+    All,
+    /// Every message not flagged `\Deleted`. Not used by the sync: Apache James leaves out
+    /// messages here that are not deleted at all.
     Undeleted,
     /// UIDs from this one upwards (`UID n:*`; the server may also return the highest UID).
     UidFrom(u32),
@@ -192,6 +195,17 @@ pub trait ImapSession: Send + 'static {
 
     /// The whole raw message (`BODY.PEEK[]`), or `None` when the UID is gone.
     fn fetch_message(&mut self, uid: u32) -> impl Future<Output = Result<Option<Vec<u8>>>> + Send;
+
+    /// The MIME headers (`BODY.PEEK[n.MIME]`) of these sections, as (section, header).
+    /// Used to read file names that the server mangled in BODYSTRUCTURE.
+    fn fetch_part_headers(
+        &mut self,
+        uid: u32,
+        sections: &[String],
+    ) -> impl Future<Output = Result<Vec<(String, Vec<u8>)>>> + Send {
+        let _ = (uid, sections);
+        async { Ok(Vec::new()) }
+    }
 
     /// One body section with its MIME header, or `None` when the server returned nothing.
     fn fetch_section(

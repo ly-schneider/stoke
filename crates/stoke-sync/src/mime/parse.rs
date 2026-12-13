@@ -157,6 +157,27 @@ pub(crate) fn part_filename(p: &PartInfo) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// The file name in a part's own MIME header (`BODY[n.MIME]`).
+pub(crate) fn filename_from_mime_header(header: &[u8]) -> Option<String> {
+    let msg = parser().parse_headers(header)?;
+    let name = msg.root().root_part().attachment_name()?.trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Replaces the part's name parameters with `name` (RFC 2231 encoded).
+pub(crate) fn set_part_filename(p: &mut PartInfo, name: &str) {
+    let mut encoded = String::new();
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+            encoded.push(char::from(b));
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    p.params.retain(|(k, _)| !k.starts_with("name"));
+    p.disposition_params = vec![("filename*".into(), format!("utf-8''{encoded}"))];
+}
+
 fn default_name(mime: &str) -> String {
     let (ty, sub) = mime.split_once('/').unwrap_or((mime, ""));
     match (ty, sub) {
@@ -614,6 +635,28 @@ mod tests {
         );
         let att = attachments_from_parts(&[rfc2231]);
         assert_eq!(att[0].size, 570);
+    }
+
+    #[test]
+    fn names_from_mime_headers_replace_mangled_ones() {
+        let header = b"Content-Type: application/pdf\r\nContent-Disposition: attachment;\r\n filename*=utf-8''Rechnung%20M%C3%A4rz.pdf\r\n\r\n";
+        let name = filename_from_mime_header(header).unwrap();
+        assert_eq!(name, "Rechnung März.pdf");
+        let mut p = PartInfo {
+            section: "2".into(),
+            mime: "application/pdf".into(),
+            params: vec![("name".into(), "Rechnung M?rz.pdf".into())],
+            disposition: Some("attachment".into()),
+            disposition_params: vec![("filename".into(), "Rechnung M?rz.pdf".into())],
+            ..Default::default()
+        };
+        set_part_filename(&mut p, &name);
+        assert_eq!(part_filename(&p).as_deref(), Some("Rechnung März.pdf"));
+        assert!(p.params.is_empty());
+        assert_eq!(
+            filename_from_mime_header(b"Content-Type: text/plain\r\n\r\n"),
+            None
+        );
     }
 
     #[test]

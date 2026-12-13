@@ -45,8 +45,14 @@ pub(crate) async fn sync_folder<S: ImapSession>(
     let mut out = FolderSync::default();
     let mut state = db(cx.store, move |s| s.folder_sync_state(folder_id)).await?;
     let mut queued: Vec<u32> = queued.to_vec();
-    if state.uidvalidity.is_some_and(|v| v != status.uidvalidity) {
-        tracing::info!(folder = %folder.path, "UIDVALIDITY changed, refetching");
+    // UIDNEXT never decreases while UIDVALIDITY holds (RFC 3501). Some servers keep the
+    // UIDVALIDITY of a folder that was deleted and recreated, and number from 1 again.
+    let uidnext_went_back = state
+        .uidnext
+        .zip(status.uidnext)
+        .is_some_and(|(before, now)| now < before);
+    if state.uidvalidity.is_some_and(|v| v != status.uidvalidity) || uidnext_went_back {
+        tracing::info!(folder = %folder.path, "UIDs were reassigned, refetching");
         db(cx.store, move |s| s.folder_reset(folder_id)).await?;
         cx.mail_changed(Vec::new());
         state = FolderSyncState::default();
@@ -55,6 +61,18 @@ pub(crate) async fn sync_folder<S: ImapSession>(
     }
     let first = state.uidvalidity.is_none();
     out.first_sync = first;
+    // Arrived since the last sync means a UID at or above the UIDNEXT seen then, however
+    // the message was found.
+    let prev_next = if first { None } else { state.uidnext };
+    tracing::debug!(
+        folder = %folder.path,
+        exists = status.exists,
+        uidnext = ?status.uidnext,
+        known_uidnext = ?state.uidnext,
+        modseq = ?status.highestmodseq,
+        known_modseq = ?state.highestmodseq,
+        "sync folder"
+    );
     let local: HashSet<u32> = db(cx.store, move |s| s.folder_uids(folder_id))
         .await?
         .into_iter()
@@ -77,14 +95,21 @@ pub(crate) async fn sync_folder<S: ImapSession>(
         );
     }
 
+    tracing::debug!(folder = %folder.path, ?arrivals, "arrivals");
     let mut pending: Option<HashSet<u32>> = None;
+    let mut consistent = true;
     let expected = local.len() + arrivals.len() + queued.len();
     if first || status.exists as usize != expected {
         let server: Vec<u32> = if status.exists == 0 {
             Vec::new()
         } else {
-            session.search(&Search::Undeleted).await?
+            // ALL, not UNDELETED: Apache James misses live messages in UNDELETED after a
+            // MOVE. Messages flagged \Deleted are dropped by the flag sync and the fetch.
+            session.search(&Search::All).await?
         };
+        // Apache James updates EXISTS and UIDNEXT before its search index: a search that
+        // finds fewer messages than EXISTS says this answer is not complete yet.
+        consistent = server.len() >= status.exists as usize;
         let on_server: HashSet<u32> = server.iter().copied().collect();
         let pending_uids: HashSet<u32> = db(cx.store, move |s| s.folder_pending_uids(folder_id))
             .await?
@@ -115,7 +140,6 @@ pub(crate) async fn sync_folder<S: ImapSession>(
 
     let take = window.min(queued.len());
     let window_uids: Vec<u32> = queued.drain(..take).collect();
-    let arriving: HashSet<u32> = arrivals.iter().copied().collect();
     let mut fetch_now = arrivals;
     fetch_now.extend(window_uids);
     for chunk in fetch_now.chunks(cx.config.batch_size.max(1)) {
@@ -123,7 +147,7 @@ pub(crate) async fn sync_folder<S: ImapSession>(
         let mut inserted = report.inserted;
         inserted.sort_unstable_by_key(|m| std::cmp::Reverse(m.uid));
         for m in inserted {
-            if m.first_copy && !first && arriving.contains(&m.uid) {
+            if m.first_copy && prev_next.is_some_and(|p| m.uid >= p) {
                 out.arrived.push(m.id);
             }
             out.inserted.push(m.id);
@@ -167,7 +191,13 @@ pub(crate) async fn sync_folder<S: ImapSession>(
     let max_uid = local.iter().copied().chain(fetch_now.iter().copied()).max();
     let new_state = FolderSyncState {
         uidvalidity: Some(status.uidvalidity),
-        uidnext: status.uidnext.or_else(|| max_uid.map(|m| m + 1)),
+        // Kept back while the server's answers do not add up, so that the next sync still
+        // reports what arrives in between as new.
+        uidnext: if first || consistent {
+            status.uidnext.or_else(|| max_uid.map(|m| m + 1))
+        } else {
+            state.uidnext
+        },
         highestmodseq: status.highestmodseq.and_then(|m| i64::try_from(m).ok()),
         synced_at: Some(now_ms()),
     };

@@ -20,6 +20,18 @@ struct Running {
 }
 
 fn engine(h: &Harness, password: &str) -> Running {
+    engine_with(
+        h,
+        password,
+        EngineConfig {
+            idle_timeout: Duration::from_millis(500),
+            max_backoff: Duration::from_secs(1),
+            ..EngineConfig::default()
+        },
+    )
+}
+
+fn engine_with(h: &Harness, password: &str, config: EngineConfig) -> Running {
     let secrets = Arc::new(MemorySecrets::default());
     secrets
         .set(&account_password_name(h.account.id), password)
@@ -31,11 +43,7 @@ fn engine(h: &Harness, password: &str) -> Running {
         Arc::clone(&secrets) as Arc<dyn SecretStore>,
         FakeConnector(h.server.clone()),
         FakeMailer::default(),
-        EngineConfig {
-            idle_timeout: Duration::from_millis(500),
-            max_backoff: Duration::from_secs(1),
-            ..EngineConfig::default()
-        },
+        config,
     );
     Running {
         engine,
@@ -256,4 +264,38 @@ fn engine_can_be_shared_across_threads() {
     fn shared<T: Send + Sync + Clone + 'static>() {}
     shared::<Engine>();
     shared::<Engine<FakeConnector, FakeMailer>>();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_list_without_inbox_is_not_trusted() {
+    let h = Harness::new(ALL_CAPS);
+    h.deliver_many("INBOX", 2);
+    let r = engine_with(
+        &h,
+        PASSWORD,
+        EngineConfig {
+            folder_list_interval: Duration::ZERO,
+            max_backoff: Duration::from_secs(1),
+            ..EngineConfig::default()
+        },
+    );
+    let mut events = r.engine.subscribe();
+    r.engine.start().await.unwrap();
+    wait_for(&mut events, is_state(h.account.id, AccountState::Ok)).await;
+    let before = h.store.folders_for_account(h.account.id).unwrap();
+    h.server.state().folders.remove("INBOX");
+    r.engine.sync_now(Some(h.account.id));
+    wait_for(&mut events, |e| {
+        matches!(
+            e,
+            SyncEvent::AccountState {
+                state: AccountState::Error { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(h.store.folders_for_account(h.account.id).unwrap(), before);
+    assert_eq!(h.store.folder_uids(h.folder("INBOX").id).unwrap().len(), 2);
+    r.engine.stop().await;
 }

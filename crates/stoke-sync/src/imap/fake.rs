@@ -14,7 +14,7 @@ use super::{
     MailboxStatus, RemoteFolder, Search, Section,
 };
 use crate::error::{Error, Result, Server};
-use crate::mime::parse::{parts_from_message, raw_section};
+use crate::mime::parse::{part_filename, parts_from_message, raw_section};
 use crate::secrets::Secret;
 
 pub(crate) const PASSWORD: &str = "geheim";
@@ -49,6 +49,10 @@ pub(crate) struct State {
     pub log: Vec<String>,
     /// Folders whose SELECT fails with a server error.
     pub broken: Vec<String>,
+    /// BODYSTRUCTURE file names decoded and stripped to ASCII, as Apache James does.
+    pub mangle_names: bool,
+    /// UIDs that SEARCH does not see yet, like a search index that trails the mailbox.
+    pub hidden_from_search: Vec<u32>,
 }
 
 /// Shared by all sessions of one fake account.
@@ -80,6 +84,8 @@ impl FakeServer {
                 connects: 0,
                 log: Vec::new(),
                 broken: Vec::new(),
+                mangle_names: false,
+                hidden_from_search: Vec::new(),
             })),
             changed: Arc::new(Notify::new()),
         };
@@ -152,6 +158,20 @@ impl FakeServer {
         let mut st = self.state();
         if let Some(fo) = st.folders.get_mut(path) {
             fo.uidvalidity += 1;
+            let old = std::mem::take(&mut fo.messages);
+            fo.uidnext = 1;
+            for (_, m) in old {
+                fo.messages.insert(fo.uidnext, m);
+                fo.uidnext += 1;
+            }
+        }
+    }
+
+    /// Messages renumbered from 1 under the same UIDVALIDITY, as a server that does not
+    /// change it when a folder is deleted and recreated.
+    pub fn renumber_keeping_uidvalidity(&self, path: &str) {
+        let mut st = self.state();
+        if let Some(fo) = st.folders.get_mut(path) {
             let old = std::mem::take(&mut fo.messages);
             fo.uidnext = 1;
             for (_, m) in old {
@@ -317,7 +337,9 @@ impl ImapSession for FakeSession {
         let path = self.path()?;
         let st = self.live()?;
         let msgs = &st.folders[&path].messages;
-        Ok(match query {
+        let hidden = &st.hidden_from_search;
+        let found: Vec<u32> = match query {
+            Search::All => msgs.keys().copied().collect(),
             Search::Undeleted => msgs
                 .iter()
                 .filter(|(_, m)| !m.deleted)
@@ -338,7 +360,8 @@ impl ImapSession for FakeSession {
                 })
                 .map(|(u, _)| *u)
                 .collect(),
-        })
+        };
+        Ok(found.into_iter().filter(|u| !hidden.contains(u)).collect())
     }
 
     async fn fetch_envelopes(&mut self, uids: &[u32]) -> Result<Vec<FetchedEnvelope>> {
@@ -354,19 +377,35 @@ impl ImapSession for FakeSession {
             self.dead = true;
             return Err(Error::ConnectionLost);
         }
+        let mangle = st.mangle_names;
         let msgs = &st.folders[&path].messages;
         Ok(uids
             .iter()
             .filter_map(|u| msgs.get(u).map(|m| (*u, m)))
-            .map(|(uid, m)| FetchedEnvelope {
-                uid,
-                flags: m.flags,
-                deleted: m.deleted,
-                modseq: condstore.then_some(m.modseq),
-                internal_date: Some(m.internal_date),
-                size: u32::try_from(m.raw.len()).ok(),
-                header: header_block(&m.raw),
-                parts: Some(parts_from_message(&m.raw)),
+            .map(|(uid, m)| {
+                let mut parts = parts_from_message(&m.raw);
+                if mangle {
+                    for p in &mut parts {
+                        if let Some(name) = part_filename(p).filter(|n| !n.is_ascii()) {
+                            let ascii: String = name
+                                .chars()
+                                .map(|c| if c.is_ascii() { c } else { '?' })
+                                .collect();
+                            p.params.retain(|(k, _)| !k.starts_with("name"));
+                            p.disposition_params = vec![("filename".into(), ascii)];
+                        }
+                    }
+                }
+                FetchedEnvelope {
+                    uid,
+                    flags: m.flags,
+                    deleted: m.deleted,
+                    modseq: condstore.then_some(m.modseq),
+                    internal_date: Some(m.internal_date),
+                    size: u32::try_from(m.raw.len()).ok(),
+                    header: header_block(&m.raw),
+                    parts: Some(parts),
+                }
             })
             .collect())
     }
@@ -399,6 +438,23 @@ impl ImapSession for FakeSession {
         let path = self.path()?;
         let st = self.live()?;
         Ok(st.folders[&path].messages.get(&uid).map(|m| m.raw.clone()))
+    }
+
+    async fn fetch_part_headers(
+        &mut self,
+        uid: u32,
+        sections: &[String],
+    ) -> Result<Vec<(String, Vec<u8>)>> {
+        let path = self.path()?;
+        let mut st = self.live()?;
+        st.log.push(format!("PART HEADERS {uid} {sections:?}"));
+        let Some(m) = st.folders[&path].messages.get(&uid) else {
+            return Ok(Vec::new());
+        };
+        Ok(sections
+            .iter()
+            .filter_map(|s| raw_section(&m.raw, s).map(|(h, _)| (s.clone(), h)))
+            .collect())
     }
 
     async fn fetch_section(&mut self, uid: u32, section: &str) -> Result<Option<Section>> {
