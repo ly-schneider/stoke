@@ -8,6 +8,7 @@
 //! - `background`: snooze wake-ups and noticing writes by the `stoke` CLI.
 //! - `demo`: sample data and a pretend server for `STOKE_DEMO=1`.
 
+mod ai;
 mod background;
 mod commands;
 mod core;
@@ -16,6 +17,8 @@ mod desktop;
 mod engine;
 mod error;
 mod events;
+#[cfg(test)]
+mod fake_openrouter;
 mod ingest;
 mod net;
 mod paths;
@@ -25,6 +28,7 @@ mod service;
 mod sync;
 #[cfg(test)]
 mod testutil;
+mod triage;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -135,11 +139,15 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         http: net::client(net::UNSUBSCRIBE_TIMEOUT)?,
         mcp_command: mcp_command(),
         spark_dir: stoke_import::locate,
+        ai: ai::AiConfig::default(),
     }));
     core.startup_cleanup();
     app.manage(Arc::clone(&core));
     app.manage(Arc::new(protocols::Fetchers::new()?));
     background::start(Arc::clone(&core));
+    tauri::async_runtime::spawn(triage::run(Arc::clone(&core)));
+    let check = Arc::clone(&core);
+    tauri::async_runtime::spawn_blocking(move || check.recheck_key_if_unknown());
     match sync_engine {
         Some(engine) => {
             // Subscribe before starting, so the first sync's events are not missed.
@@ -170,7 +178,8 @@ pub fn run() {
     init_logging();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init());
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init());
     let app = protocols::register(builder)
         .invoke_handler(tauri::generate_handler![
             commands::accounts_list,

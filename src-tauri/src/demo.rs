@@ -219,16 +219,6 @@ impl Mail {
         self
     }
 
-    fn important(mut self) -> Self {
-        self.0.important = Some(true);
-        self
-    }
-
-    fn category(mut self, c: Category) -> Self {
-        self.0.category = Some(c);
-        self
-    }
-
     fn verified(mut self, domain: &str) -> Self {
         self.0.headers.authentication_results = Some(format!(
             "mx.stoke-demo.example; dkim=pass header.d={domain}; spf=pass smtp.mailfrom={domain}"
@@ -453,7 +443,6 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
     s.put(atelier.inbox, Mail::new(jonas, &atelier, "Offerte Umbau Werkstatt", at)
         .id("offerte-1@brunner-holzbau.example")
         .text("Hallo Mara\n\nWie besprochen schicke ich dir bis Ende Woche die Offerte für den Umbau. Passt dir ein Termin vor Ort am Donnerstag?\n\nGruss\nJonas")
-        .category(Category::Person)
         .seen())?;
     let at = s.ago(DAY + 5 * HOUR);
     s.put(
@@ -480,8 +469,6 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
             )
             .html(OFFER_HTML)
             .verified("brunner-holzbau.example")
-            .category(Category::Person)
-            .important()
             .attach(AttachmentInput {
                 part_id: Some("2".into()),
                 filename: "Offerte-2026-114.pdf".into(),
@@ -514,31 +501,24 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
 
     let (_, figma_thread) = s.put(atelier.inbox, Mail::new(("Figma", "notifications@figma.com"), &atelier, "Selina Marti hat dich in «Website Relaunch» erwähnt", s.ago(3 * HOUR))
         .html("<p><strong>Selina Marti</strong> hat dich in einem Kommentar erwähnt:</p><blockquote>Kannst du die Farben im Header noch einmal prüfen?</blockquote>")
-        .verified("figma.com")
-        .category(Category::Notification))?;
+        .verified("figma.com"))?;
     let (stripe, _) = s.put(atelier.inbox, Mail::new(("Stripe", "notifications@stripe.com"), &atelier, "Auszahlung über CHF 4'280.00 ist unterwegs", s.ago(DAY + 2 * HOUR))
         .html("<p>Eine Auszahlung über <strong>CHF 4'280.00</strong> ist unterwegs auf dein Konto bei der Bank. Sie sollte in zwei Arbeitstagen ankommen.</p>")
         .verified("stripe.com")
-        .category(Category::Receipt)
         .seen())?;
     s.put(atelier.inbox, Mail::new(selina, &atelier, "Moodboard für Tramhaus", s.ago(5 * HOUR))
-        .html("<p>Hoi Mara</p><p>Ich habe das Moodboard für das Tramhaus-Plakat ergänzt: mehr Holz, weniger Grau. Sag mir, was du davon hältst.</p><p>Selina</p>")
-        .category(Category::Person))?;
+        .html("<p>Hoi Mara</p><p>Ich habe das Moodboard für das Tramhaus-Plakat ergänzt: mehr Holz, weniger Grau. Sag mir, was du davon hältst.</p><p>Selina</p>"))?;
 
     // Wanderlog
     let (_, github_thread) = s.put(wanderlog.inbox, Mail::new(("GitHub", "notifications@github.com"), &wanderlog, "[wanderlog/app] Offline-Karten für Touren (PR #482)", s.ago(25 * MINUTE))
         .text("timo-frei requested your review on this pull request.\n\nOffline-Karten werden jetzt pro Tour vorgeladen.\n\n3 files changed")
-        .verified("github.com")
-        .category(Category::Notification))?;
+        .verified("github.com"))?;
     s.put(wanderlog.inbox, Mail::new(timo, &wanderlog, "Investoren-Update Dezember", s.ago(DAY + 4 * HOUR))
         .html("<p>Hallo zusammen</p><p>Kurz zum Dezember:</p><ul><li>12'400 aktive Wandernde (+18 %)</li><li>Offline-Karten gehen nächste Woche live</li><li>Runway bis Oktober 2027</li></ul><p>Timo</p>")
-        .category(Category::Person)
         .starred()
         .seen())?;
     let (_, tanja_thread) = s.put(wanderlog.inbox, Mail::new(tanja, &wanderlog, "Termin nächste Woche?", s.ago(6 * HOUR))
-        .text("Hallo Mara\n\nHast du nächste Woche Zeit für einen Kaffee? Ich würde gerne über die Seed-Runde sprechen.\n\nBeste Grüsse\nTanja")
-        .category(Category::Person)
-        .important())?;
+        .text("Hallo Mara\n\nHast du nächste Woche Zeit für einen Kaffee? Ich würde gerne über die Seed-Runde sprechen.\n\nBeste Grüsse\nTanja"))?;
 
     // Privat
     s.put(privat.inbox, Mail::new(("Bergbahnen Alpina", "news@bergbahnen-alpina.example"), &privat, "Winterangebote: Tageskarte ab CHF 39", s.ago(2 * HOUR))
@@ -548,8 +528,7 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
             "<mailto:abmelden@bergbahnen-alpina.example?subject=Abmelden>, <https://news.bergbahnen-alpina.example/abmelden?u=4711>",
             true,
             "<winter.bergbahnen-alpina.example>",
-        )
-        .category(Category::Newsletter))?;
+        ))?;
     s.put(
         privat.inbox,
         Mail::new(
@@ -560,30 +539,24 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
         )
         .html(RECEIPT_HTML)
         .verified("galaxus.ch")
-        .category(Category::Receipt)
         .seen(),
     )?;
     s.put(privat.inbox, Mail::new(reto, &privat, "Velotour am Sonntag", s.ago(DAY))
-        .text("Hoi Mara\n\nSonntag 9 Uhr beim Bahnhof? Wir fahren dem See entlang bis Brunnen und nehmen das Schiff zurück.\n\nReto")
-        .category(Category::Person))?;
+        .text("Hoi Mara\n\nSonntag 9 Uhr beim Bahnhof? Wir fahren dem See entlang bis Brunnen und nehmen das Schiff zurück.\n\nReto"))?;
     s.put(privat.spam, Mail::new(("Gewinn-Aktion", "promo@gewinn-aktion.example"), &privat, "Sie haben gewonnen!!!", s.ago(2 * DAY))
         .html("<p>Herzlichen Glückwunsch! Klicken Sie <a href=\"https://gewinn-aktion.example/claim?id=1\">hier</a>, um Ihren Preis abzuholen.</p>"))?;
 
     // Tramhaus
     s.put(tramhaus.inbox, Mail::new(lea, &tramhaus, "Programm Januar: letzte Korrekturen", s.ago(90 * MINUTE))
-        .html("<p>Hallo Mara</p><p>Im Programm Januar fehlt noch die Lesung vom 17. Kannst du die Seite bis morgen ergänzen? Der Druck ist am Freitag.</p><p>Danke und Gruss<br>Lea</p>")
-        .category(Category::Person))?;
+        .html("<p>Hallo Mara</p><p>Im Programm Januar fehlt noch die Lesung vom 17. Kannst du die Seite bis morgen ergänzen? Der Druck ist am Freitag.</p><p>Danke und Gruss<br>Lea</p>"))?;
     s.put(tramhaus.inbox, Mail::new(("Infomaniak", "billing@infomaniak.com"), &tramhaus, "Ihre Rechnung 2026-12", s.ago(2 * DAY + HOUR))
         .html("<p>Guten Tag</p><p>Ihre Rechnung für Dezember über <strong>CHF 19.80</strong> ist bereit. Der Betrag wird am 20. Dezember belastet.</p>")
         .verified("infomaniak.com")
-        .category(Category::Receipt)
         .seen())?;
 
     // Ruderclub: one body is not downloaded yet.
     s.put(ruderclub.inbox, Mail::new(nora, &ruderclub, "Generalversammlung 2027", s.ago(30 * MINUTE))
-        .html("<p>Liebe Mara</p><p>Für die Generalversammlung am 24. Januar brauchen wir noch den Jahresbericht des Vorstands. Schaffst du das bis zum 10.?</p><p>Herzlich<br>Nora</p>")
-        .category(Category::Person)
-        .important())?;
+        .html("<p>Liebe Mara</p><p>Für die Generalversammlung am 24. Januar brauchen wir noch den Jahresbericht des Vorstands. Schaffst du das bis zum 10.?</p><p>Herzlich<br>Nora</p>"))?;
     s.put(
         ruderclub.inbox,
         Mail::new(
@@ -592,8 +565,25 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
             "Mitgliederbeiträge 2027",
             s.ago(DAY + 6 * HOUR),
         )
-        .pending("Die Rechnungen für die Mitgliederbeiträge 2027 sind bereit zum Versand …")
-        .category(Category::Person),
+        .pending("Die Rechnungen für die Mitgliederbeiträge 2027 sind bereit zum Versand …"),
+    )?;
+
+    // Mail the owner sent earlier: the triage worker knows these people as correspondents.
+    s.put(
+        wanderlog.sent,
+        Mail::sent(&wanderlog, timo, "Board-Meeting im Januar", s.ago(9 * DAY))
+            .text("Hoi Timo\n\nPasst dir der 14. Januar für das Board-Meeting?\n\nMara"),
+    )?;
+    s.put(
+        tramhaus.sent,
+        Mail::sent(&tramhaus, lea, "Programm Dezember", s.ago(20 * DAY)).text(
+            "Hallo Lea\n\nDas Programm Dezember ist im Druck. Danke fürs Gegenlesen!\n\nMara",
+        ),
+    )?;
+    s.put(
+        ruderclub.sent,
+        Mail::sent(&ruderclub, nora, "Jahresbericht", s.ago(12 * DAY))
+            .text("Liebe Nora\n\nDen Jahresbericht schicke ich dir Anfang Januar.\n\nMara"),
     )?;
 
     // Contacts

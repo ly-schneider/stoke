@@ -13,11 +13,13 @@ use std::time::Instant;
 use stoke_core::{Id, StokeEvent, Store};
 use stoke_sync::SecretStore;
 
+use crate::ai::{AiConfig, AiState};
 use crate::desktop::Desktop;
 use crate::engine::{EngineError, EngineFuture, MailEngine};
 use crate::events::EventSink;
 use crate::paths::Paths;
 use crate::render::RemoteImages;
+use crate::triage::TriageHandle;
 
 pub struct Core {
     pub store: Arc<Store>,
@@ -32,8 +34,8 @@ pub struct Core {
     pub http: reqwest::Client,
     /// `None` keeps the default command.
     pub(crate) mcp_command: Option<String>,
-    /// Cached hint of the OpenRouter key: outer `None` until the Keychain was read.
-    pub(crate) api_key_hint: Mutex<Option<Option<String>>>,
+    pub(crate) ai: AiState,
+    pub triage: TriageHandle,
     /// Body downloads by message: running, or failed at a time. A render asks once per
     /// message, not once per render.
     pub(crate) fetching: Arc<Mutex<HashMap<Id, BodyFetch>>>,
@@ -57,6 +59,7 @@ pub struct CoreParts {
     pub http: reqwest::Client,
     pub mcp_command: Option<String>,
     pub spark_dir: fn() -> Option<PathBuf>,
+    pub ai: AiConfig,
 }
 
 impl Core {
@@ -71,7 +74,8 @@ impl Core {
             paths: parts.paths,
             http: parts.http,
             mcp_command: parts.mcp_command,
-            api_key_hint: Mutex::new(None),
+            ai: AiState::new(parts.ai),
+            triage: TriageHandle::default(),
             fetching: Arc::default(),
             spark_dir: parts.spark_dir,
         }

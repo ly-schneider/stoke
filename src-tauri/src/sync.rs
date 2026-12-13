@@ -234,13 +234,16 @@ pub async fn forward_events(mut rx: tokio::sync::broadcast::Receiver<SyncEvent>,
                     Err(RecvError::Closed) => break,
                 }
                 for batch in new_mail {
-                    let store = Arc::clone(&core.store);
-                    tokio::task::spawn_blocking(move || on_new_messages(&store, batch));
+                    on_new_messages(&core, batch);
                 }
             }
             () = flush_at, if deadline.is_some() => {
                 let c = Arc::clone(&core);
                 for event in pump.flush(Instant::now(), move || c.all_account_ids()) {
+                    if matches!(event, StokeEvent::MailChanged { .. }) {
+                        // Sync activity: new or changed mail may wait for sorting.
+                        core.triage.wake();
+                    }
                     core.emit(event);
                 }
             }
@@ -412,7 +415,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn forwarding_coalesces_over_time() {
         let app = crate::testutil::TestApp::new();
-        let core = Arc::new(app.core);
+        let core = Arc::clone(&app.core);
         let (tx, rx) = tokio::sync::broadcast::channel(16);
         tokio::spawn(forward_events(rx, Arc::clone(&core)));
         for _ in 0..10 {

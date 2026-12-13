@@ -817,7 +817,7 @@ fn without_spark_the_preview_says_so() {
 }
 
 #[test]
-fn ai_is_still_stubbed() {
+fn ai_without_a_key_explains_itself_and_offers_the_configured_model() {
     let app = TestApp::new();
     let request = stoke_core::RewriteRequest {
         text: "Hallo".into(),
@@ -826,9 +826,11 @@ fn ai_is_still_stubbed() {
     };
     assert_eq!(
         app.core.ai_rewrite(&request).unwrap_err().to_string(),
-        "Die Schreibhilfe ist noch nicht verfügbar."
+        "Für die Schreibhilfe fehlt der OpenRouter-Schlüssel."
     );
-    assert!(app.core.ai_models().unwrap().is_empty());
+    let models = app.core.ai_models().unwrap();
+    assert_eq!(models.len(), 1, "offline: only the configured model");
+    assert_eq!(models[0].id, stoke_core::DEFAULT_AI_MODEL);
 }
 
 // ---------- Background ----------

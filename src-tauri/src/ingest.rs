@@ -1,7 +1,9 @@
-//! Where new mail arrives in the app. Rules, AI classification and notifications hook in
-//! here (a later package); today it only logs.
+//! Where new mail arrives in the app: it wakes the triage worker, which sorts it, runs the
+//! rules and the block list, asks the AI and notifies (see `triage`).
 
-use stoke_core::{FolderRole, Id, Store};
+use stoke_core::{FolderRole, Id};
+
+use crate::core::Core;
 
 /// Messages that arrived since the last sync, first copies only (`SyncEvent::NewMessages`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,13 +14,14 @@ pub struct NewMessages {
     pub message_ids: Vec<Id>,
 }
 
-/// Runs on a blocking thread for every batch of new mail. The UI already got `mailChanged`
-/// for the account; anything this changes must emit its own events.
-pub fn on_new_messages(_store: &Store, batch: NewMessages) {
+/// Called for every batch of new mail. Cheap: the work happens in the triage worker, which
+/// reads the messages from the store (their triage state is `pending`).
+pub fn on_new_messages(core: &Core, batch: NewMessages) {
     tracing::debug!(
         account_id = batch.account_id,
         folder_id = batch.folder_id,
         count = batch.message_ids.len(),
         "new messages"
     );
+    core.triage.wake();
 }

@@ -24,8 +24,9 @@ pub enum AppError {
     #[error("Dateizugriff fehlgeschlagen.")]
     Io(#[from] std::io::Error),
 
-    #[error("{0} ist noch nicht verfügbar.")]
-    NotYet(&'static str),
+    /// OpenRouter; `stoke-ai` keeps keys and mail text out of its messages.
+    #[error("{0}")]
+    Ai(#[from] stoke_ai::AiError),
 }
 
 impl AppError {

@@ -36,6 +36,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 stoke-sync = { version = "0.1.0", path = "../crates/stoke-sync" }
 stoke-import = { version = "0.1.0", path = "../crates/stoke-import" }
+tauri-plugin-notification = "2"
+stoke-ai = { version = "0.1.0", path = "../crates/stoke-ai" }
 
 [dev-dependencies]
 tempfile = "3.27.0"

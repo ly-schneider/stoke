@@ -28,6 +28,8 @@ pub struct FakeEngine {
     /// Passwords `test_account` was called with (fake only; the real one never keeps them).
     pub tested: Mutex<Vec<String>>,
     pub bodies: Mutex<usize>,
+    /// When set, `fetch_body` stores this text as the body, like a server would.
+    pub serve_body: Mutex<Option<(Arc<Store>, String)>>,
 }
 
 impl FakeEngine {
@@ -69,9 +71,23 @@ impl MailEngine for FakeEngine {
         self.kicked.lock().unwrap().push(account_id);
     }
 
-    fn fetch_body(&self, _message_id: Id) -> EngineFuture<'_, ()> {
+    fn fetch_body(&self, message_id: Id) -> EngineFuture<'_, ()> {
         *self.bodies.lock().unwrap() += 1;
-        Box::pin(async { Err(EngineError("Der Server antwortet nicht.".into())) })
+        let serve = self.serve_body.lock().unwrap().clone();
+        Box::pin(async move {
+            let Some((store, text)) = serve else {
+                return Err(EngineError("Der Server antwortet nicht.".into()));
+            };
+            store
+                .message_store_body(
+                    message_id,
+                    &stoke_core::BodyInput {
+                        html: None,
+                        text: Some(text),
+                    },
+                )
+                .map_err(EngineError::from_display)
+        })
     }
 
     fn fetch_attachment(&self, _attachment_id: Id) -> EngineFuture<'_, PathBuf> {
@@ -89,6 +105,8 @@ pub struct FakeDesktop {
     pub opened_paths: Mutex<Vec<PathBuf>>,
     pub to_pick: Mutex<Vec<PathBuf>>,
     pub save_to: Mutex<Option<PathBuf>>,
+    pub notified: Mutex<Vec<(String, String)>>,
+    pub badge: Mutex<Option<Option<i64>>>,
 }
 
 impl Desktop for FakeDesktop {
@@ -109,10 +127,21 @@ impl Desktop for FakeDesktop {
     fn save_file(&self, _suggested_name: &str) -> Option<PathBuf> {
         self.save_to.lock().unwrap().clone()
     }
+
+    fn notify(&self, title: &str, body: &str) {
+        self.notified
+            .lock()
+            .unwrap()
+            .push((title.to_owned(), body.to_owned()));
+    }
+
+    fn set_badge(&self, count: Option<i64>) {
+        *self.badge.lock().unwrap() = Some(count);
+    }
 }
 
 pub struct TestApp {
-    pub core: Core,
+    pub core: Arc<Core>,
     pub dir: tempfile::TempDir,
     pub events: Arc<RecordedEvents>,
     pub engine: Arc<FakeEngine>,
@@ -142,10 +171,16 @@ pub fn account_input(email: &str) -> AccountInput {
 }
 
 impl TestApp {
+    /// OpenRouter points at a dead local port: no test ever reaches the real service.
     pub fn new() -> TestApp {
+        Self::with_ai(crate::fake_openrouter::dead_config())
+    }
+
+    pub fn with_ai(ai: crate::ai::AiConfig) -> TestApp {
         Self::with_store(
             Store::open_in_memory().unwrap(),
             tempfile::tempdir().unwrap(),
+            ai,
         )
     }
 
@@ -153,10 +188,10 @@ impl TestApp {
     pub fn on_disk() -> TestApp {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("stoke.db")).unwrap();
-        Self::with_store(store, dir)
+        Self::with_store(store, dir, crate::fake_openrouter::dead_config())
     }
 
-    fn with_store(store: Store, dir: tempfile::TempDir) -> TestApp {
+    fn with_store(store: Store, dir: tempfile::TempDir, ai: crate::ai::AiConfig) -> TestApp {
         let store = Arc::new(store);
         let paths = Paths::new(dir.path().join("data"), dir.path().join("cache"));
         paths.create_all().unwrap();
@@ -187,7 +222,7 @@ impl TestApp {
             )
             .unwrap();
         let by = |role: FolderRole| folders.iter().find(|f| f.role == role).unwrap().id;
-        let core = Core::new(CoreParts {
+        let core = Arc::new(Core::new(CoreParts {
             store,
             engine: engine.clone(),
             secrets: secrets.clone(),
@@ -197,7 +232,8 @@ impl TestApp {
             http: crate::net::client(crate::net::UNSUBSCRIBE_TIMEOUT).unwrap(),
             mcp_command: None,
             spark_dir: || None,
-        });
+            ai,
+        }));
         TestApp {
             core,
             dir,

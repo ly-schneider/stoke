@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use stoke_core::{Id, StokeEvent};
+use stoke_core::{Id, MailboxView, StokeEvent, ThreadFilter, ThreadQuery, UnifiedRole};
 
 use crate::core::{Core, now_ms};
 use crate::error::AppResult;
@@ -19,6 +19,7 @@ pub struct WatchState {
     data_version: Option<i64>,
     last_activity: Id,
     mcp_connected: Option<bool>,
+    badge: Option<i64>,
 }
 
 impl Core {
@@ -82,6 +83,26 @@ impl Core {
         flipped
     }
 
+    /// The Dock badge shows the unread threads of the unified inbox.
+    pub fn update_badge(&self, state: &mut WatchState) {
+        let query = ThreadQuery {
+            view: MailboxView::Unified {
+                role: UnifiedRole::Inbox,
+            },
+            filter: ThreadFilter::All,
+            limit: 1,
+            cursor: None,
+        };
+        let Ok(page) = self.store.threads_list(&query) else {
+            return;
+        };
+        if state.badge != Some(page.unread) {
+            state.badge = Some(page.unread);
+            self.desktop
+                .set_badge((page.unread > 0).then_some(page.unread));
+        }
+    }
+
     /// Housekeeping once per start.
     pub fn startup_cleanup(&self) {
         if let Err(e) = self.store.ops_prune(now_ms() - KEEP_FINISHED_OPS_MS) {
@@ -119,6 +140,7 @@ pub fn start(core: Arc<Core>) {
             let result = blocking(&core, move |c| {
                 let r = c.check_external_writes(&mut state);
                 c.check_mcp_presence(&mut state);
+                c.update_badge(&mut state);
                 (r, state)
             })
             .await;

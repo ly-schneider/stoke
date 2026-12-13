@@ -1,11 +1,12 @@
-//! Settings, rules, the activity log, and the features of the next wave.
+//! Settings, rules and the activity log.
 
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use stoke_core::{
-    ActivityEntry, AiModel, Id, Origin, RewriteRequest, Rule, RuleInput, Settings, SettingsPatch,
-    SettingsRuntime, StokeEvent,
+    ActivityEntry, Id, Origin, Rule, RuleInput, Settings, SettingsPatch, SettingsRuntime,
+    StokeEvent,
 };
 use stoke_sync::secrets::OPENROUTER_KEY;
 
@@ -17,33 +18,13 @@ const MCP_STALE_AFTER: Duration = Duration::from_secs(45);
 const MAX_ACTIVITY: u32 = 500;
 
 impl Core {
-    /// Last four characters of the stored OpenRouter key, `None` without a key.
-    fn api_key_hint(&self) -> Option<String> {
-        let mut cached = self
-            .api_key_hint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hint) = &*cached {
-            return hint.clone();
-        }
-        // Read once: every Keychain read of an unsigned dev build can prompt the user.
-        match self.secrets.get(OPENROUTER_KEY) {
-            Ok(key) => {
-                let hint = key.as_ref().map(|k| key_hint(k.expose()));
-                *cached = Some(hint.clone());
-                hint
-            }
-            Err(_) => None,
-        }
-    }
-
     pub(crate) fn mcp_connected(&self) -> bool {
         heartbeat_fresh(&self.paths.mcp_heartbeat(), now_ms())
     }
 
     /// Fills what the store cannot know and derives the `enabled` flags.
     fn with_runtime(&self, settings: Settings) -> Settings {
-        let hint = self.api_key_hint();
+        let hint = self.openrouter_key().as_deref().map(key_hint);
         settings.with_runtime(&SettingsRuntime {
             has_api_key: hint.is_some(),
             api_key_hint: hint,
@@ -59,6 +40,10 @@ impl Core {
     pub fn settings_update(&self, patch: &SettingsPatch) -> AppResult<Settings> {
         let settings = self.with_runtime(self.store.settings_update(patch)?);
         self.emit(StokeEvent::SettingsChanged);
+        if patch.ai.is_some() {
+            self.ai.settings_gen.fetch_add(1, Ordering::Relaxed);
+            self.triage.wake();
+        }
         if patch.privacy.is_some() {
             // Bodies render differently now.
             self.mail_changed(Vec::new());
@@ -80,14 +65,15 @@ impl Core {
             }
             None => self.secrets.delete(OPENROUTER_KEY)?,
         }
-        *self
-            .api_key_hint
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(key.map(key_hint));
-        // A new key has not been checked against OpenRouter yet.
-        let settings = self.with_runtime(self.store.settings_set_api_key_valid(None)?);
+        self.remember_openrouter_key(key);
+        // A new key has not been checked yet; a removed one has nothing to check.
+        self.store.settings_set_api_key_valid(None)?;
+        if key.is_some() {
+            return self.check_openrouter_key();
+        }
         self.emit(StokeEvent::SettingsChanged);
-        Ok(settings)
+        self.triage.wake();
+        self.settings_get()
     }
 
     pub fn rules_list(&self) -> AppResult<Vec<Rule>> {
@@ -119,15 +105,6 @@ impl Core {
             self.emit(StokeEvent::Activity { entry });
         }
         Ok(())
-    }
-
-    /// The AI crate comes in the next wave; until then there is nothing to pick.
-    pub fn ai_models(&self) -> AppResult<Vec<AiModel>> {
-        Ok(Vec::new())
-    }
-
-    pub fn ai_rewrite(&self, _request: &RewriteRequest) -> AppResult<String> {
-        Err(AppError::NotYet("Die Schreibhilfe"))
     }
 }
 

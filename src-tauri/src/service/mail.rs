@@ -97,6 +97,7 @@ impl Core {
             .filter(|r| !r.body_fetched)
             .map(|r| (r.id, r.account_id))
             .collect();
+        self.summarise_later(&records);
         let details = records
             .into_iter()
             .map(|r| message_detail(r, &privacy, &self.images))
