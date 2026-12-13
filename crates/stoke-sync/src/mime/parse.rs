@@ -89,6 +89,8 @@ pub(crate) fn parse_header(raw: &[u8], now: UnixMs) -> ParsedHeader {
             list_unsubscribe_post: raw_header(&m, "List-Unsubscribe-Post"),
             list_id: raw_header(&m, "List-Id"),
             authentication_results,
+            auto_submitted: raw_header(&m, "Auto-Submitted"),
+            precedence: raw_header(&m, "Precedence"),
         },
     }
 }
@@ -115,6 +117,10 @@ pub(crate) fn envelope_to_incoming(env: &FetchedEnvelope, now: UnixMs) -> Incomi
         category: None,
         important: None,
         body: None,
+        has_calendar_part: env
+            .parts
+            .as_deref()
+            .map(|parts| parts.iter().any(|p| p.mime == "text/calendar")),
     }
 }
 
@@ -510,6 +516,37 @@ mod tests {
         let m = envelope_to_incoming(&env, now());
         assert_eq!(m.date, 1_700_000_000_000);
         assert_eq!(m.attachments, None);
+        assert_eq!(m.has_calendar_part, None, "unknown without a structure");
+    }
+
+    #[test]
+    fn triage_headers_and_calendar_parts() {
+        let raw = "From: Kalender <kalender@example.org>\r\nAuto-Submitted: auto-generated\r\nPrecedence: bulk\r\n\r\n";
+        let part = |mime: &str| PartInfo {
+            section: "1".into(),
+            mime: mime.into(),
+            ..Default::default()
+        };
+        let mut env = FetchedEnvelope {
+            uid: 1,
+            flags: Default::default(),
+            deleted: false,
+            modseq: None,
+            internal_date: None,
+            size: None,
+            header: raw.as_bytes().to_vec(),
+            parts: Some(vec![part("text/plain"), part("text/calendar")]),
+        };
+        let m = envelope_to_incoming(&env, now());
+        assert_eq!(m.headers.auto_submitted.as_deref(), Some("auto-generated"));
+        assert_eq!(m.headers.precedence.as_deref(), Some("bulk"));
+        assert_eq!(m.has_calendar_part, Some(true));
+
+        env.parts = Some(vec![part("text/plain")]);
+        assert_eq!(
+            envelope_to_incoming(&env, now()).has_calendar_part,
+            Some(false)
+        );
     }
 
     #[test]

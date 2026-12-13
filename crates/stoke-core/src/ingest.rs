@@ -42,6 +42,8 @@ pub struct MessageHeaders {
     pub list_id: Option<String>,
     /// Only the header added by the receiving server; it decides `senderVerified`.
     pub authentication_results: Option<String>,
+    pub auto_submitted: Option<String>,
+    pub precedence: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -88,6 +90,8 @@ pub struct IncomingMessage {
     pub category: Option<Category>,
     pub important: Option<bool>,
     pub body: Option<BodyInput>,
+    /// Whether the MIME structure holds a `text/calendar` part; `None` when it is unknown.
+    pub has_calendar_part: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,16 +196,18 @@ struct FolderCtx {
     uidnext: Option<u32>,
 }
 
-/// Headers the triage reads that `IncomingMessage` does not carry yet; empty until it does.
-#[derive(Debug, Clone, Default)]
 struct TriageHeaders {
     auto_submitted: Option<String>,
     precedence: Option<String>,
     has_calendar: Option<bool>,
 }
 
-fn triage_headers(_msg: &IncomingMessage) -> TriageHeaders {
-    TriageHeaders::default()
+fn triage_headers(msg: &IncomingMessage) -> TriageHeaders {
+    TriageHeaders {
+        auto_submitted: msg.headers.auto_submitted.clone(),
+        precedence: msg.headers.precedence.clone(),
+        has_calendar: msg.has_calendar_part,
+    }
 }
 
 impl Store {

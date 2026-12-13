@@ -461,12 +461,15 @@ mod tests {
         let mut news = msg(1, "Angebote", "news@shop.example.com", 2_000);
         news.headers.list_id = Some("<news.shop.example.com>".into());
         news.headers.list_unsubscribe = Some("<https://shop.example.com/u>".into());
+        news.headers.auto_submitted = Some("auto-generated".into());
+        news.headers.precedence = Some("bulk".into());
         news.body = Some(BodyInput {
             html: Some(format!("<p>{}</p>", "Rabatt ".repeat(2_000))),
             text: None,
         });
         let mut friend = msg(2, "Treffen?", "anna@example.org", 3_000);
         friend.cc = vec![Address::new(None, "beat@example.org")];
+        friend.has_calendar_part = Some(true);
         store.messages_upsert(acc.inbox, &[news, friend]).unwrap();
         let mut sent = msg(1, "Re: Treffen?", "acc@example.org", 4_000);
         sent.to = vec![Address::new(None, "anna@example.org")];
@@ -503,7 +506,11 @@ mod tests {
         assert!(news.text.starts_with("Rabatt Rabatt"));
         assert!(news.text.chars().count() <= TRIAGE_TEXT_CHARS + 1);
         assert_eq!(news.list_id.as_deref(), Some("<news.shop.example.com>"));
-        assert_eq!(news.auto_submitted, None, "not delivered by ingest yet");
+        assert_eq!(news.auto_submitted.as_deref(), Some("auto-generated"));
+        assert_eq!(news.precedence.as_deref(), Some("bulk"));
+        assert!(!news.has_calendar_part);
+        assert_eq!(friend.auto_submitted, None);
+        assert!(friend.has_calendar_part);
 
         let plan: Vec<String> = store
             .read(|c| {

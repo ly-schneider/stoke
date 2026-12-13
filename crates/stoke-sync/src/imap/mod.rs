@@ -165,7 +165,7 @@ pub enum IdleEvent {
 /// Header fields fetched with every new message.
 pub const HEADER_FIELDS: &str = "DATE FROM SENDER TO CC BCC REPLY-TO SUBJECT MESSAGE-ID \
      IN-REPLY-TO REFERENCES LIST-ID LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST \
-     AUTHENTICATION-RESULTS CONTENT-TYPE";
+     AUTHENTICATION-RESULTS AUTO-SUBMITTED PRECEDENCE CONTENT-TYPE";
 
 /// An authenticated IMAP connection. Message commands act on the selected mailbox.
 pub trait ImapSession: Send + 'static {
