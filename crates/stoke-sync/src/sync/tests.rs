@@ -455,12 +455,12 @@ async fn move_without_move_or_uidplus_uses_copy_and_adopts_later() {
     let log = h.server.log();
     assert!(log.iter().any(|l| l.starts_with("COPY INBOX")));
     assert!(log.iter().any(|l| l.contains("+[Deleted]")));
-    assert!(
-        log.iter().any(|l| l.starts_with("EXPUNGE INBOX")),
-        "{log:?}"
-    );
+    assert!(!log.iter().any(|l| l.starts_with("EXPUNGE")), "{log:?}");
     assert!(!log.iter().any(|l| l.starts_with("MOVE")));
-    assert_eq!(h.server.uids("INBOX"), vec![uids[1]]);
+    assert_eq!(h.server.uids("INBOX"), uids);
+    assert!(h.server.message("INBOX", uids[0]).unwrap().deleted);
+    assert!(!h.server.message("INBOX", uids[1]).unwrap().deleted);
+    assert_eq!(h.server.uids("Archiv"), vec![1]);
     let loc = &h.store.message_locations(&[rec.id]).unwrap()[0];
     assert_eq!((loc.folder_id, loc.uid), (archive.id, None));
 
@@ -518,6 +518,36 @@ async fn delete_forever_expunges_on_the_server() {
             .log()
             .iter()
             .any(|l| l.starts_with("UID EXPUNGE Papierkorb"))
+    );
+}
+
+#[tokio::test]
+async fn delete_forever_on_legacy_server_marks_only_the_selected_message() {
+    let h = Harness::new(NO_EXTENSIONS);
+    let uids = h.deliver_many("Papierkorb", 2);
+    h.server.set_deleted("Papierkorb", uids[1], true);
+    let mut s = h.session().await;
+    h.sync_folder_list(&mut s).await;
+    first_sync(&h, &mut s, "Papierkorb").await;
+    let rec = h.message_for("Papierkorb", uids[0]);
+    h.store
+        .threads_delete_forever(&[rec.thread_id], Actor::User)
+        .unwrap();
+
+    let ran = drain(&h, &mut s, &FakeMailer::default()).await;
+
+    assert_eq!(ran[0].0, OpKind::Delete);
+    let Err(error) = &ran[0].1 else {
+        panic!("legacy server reported permanent delete as successful: {ran:?}");
+    };
+    assert!(error.contains("kein gezieltes endgültiges Löschen"), "{error}");
+    assert_eq!(h.server.uids("Papierkorb"), uids);
+    assert!(h.server.message("Papierkorb", uids[0]).unwrap().deleted);
+    assert!(h.server.message("Papierkorb", uids[1]).unwrap().deleted);
+    assert!(
+        !h.server.log().iter().any(|line| line.starts_with("EXPUNGE")),
+        "{:?}",
+        h.server.log()
     );
 }
 
@@ -585,11 +615,13 @@ async fn drafts_are_appended_and_replaced() {
             vec![OpKind::AppendDraft, OpKind::DeleteDraft],
             "caps {caps:?}"
         );
-        assert_eq!(
-            h.server.uids("Entw&APw-rfe"),
-            vec![2],
-            "old copy gone, caps {caps:?}"
-        );
+        let draft_uids = h.server.uids("Entw&APw-rfe");
+        if caps == NO_EXTENSIONS {
+            assert_eq!(draft_uids, vec![1, 2], "old copy retained, caps {caps:?}");
+            assert!(h.server.message("Entw&APw-rfe", 1).unwrap().deleted);
+        } else {
+            assert_eq!(draft_uids, vec![2], "old copy gone, caps {caps:?}");
+        }
         assert_eq!(h.store.drafts_list(None).unwrap().len(), 1);
     }
 }

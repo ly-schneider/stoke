@@ -50,6 +50,10 @@ impl Capabilities {
         self.has("UIDPLUS")
     }
 
+    pub fn uid_expunge(&self) -> bool {
+        self.uidplus() || self.has("IMAP4REV2")
+    }
+
     pub fn move_command(&self) -> bool {
         self.has("MOVE")
     }
@@ -235,7 +239,7 @@ pub trait ImapSession: Send + 'static {
         target: &str,
     ) -> impl Future<Output = Result<Vec<(u32, u32)>>> + Send;
 
-    /// Removes messages flagged `\Deleted`: only these UIDs with UIDPLUS, all of them without.
+    /// Removes only these UIDs flagged `\Deleted`; requires UIDPLUS or IMAP4rev2.
     fn expunge(&mut self, uids: &[u32]) -> impl Future<Output = Result<()>> + Send;
 
     /// APPEND. Returns the new UID when the server reports APPENDUID.

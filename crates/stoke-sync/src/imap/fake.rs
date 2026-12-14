@@ -147,6 +147,17 @@ impl FakeServer {
         }
     }
 
+    pub fn set_deleted(&self, path: &str, uid: u32, deleted: bool) {
+        if let Some(message) = self
+            .state()
+            .folders
+            .get_mut(path)
+            .and_then(|folder| folder.messages.get_mut(&uid))
+        {
+            message.deleted = deleted;
+        }
+    }
+
     pub fn expunge_uid(&self, path: &str, uid: u32) {
         if let Some(fo) = self.state().folders.get_mut(path) {
             fo.messages.remove(&uid);
@@ -528,16 +539,15 @@ impl ImapSession for FakeSession {
 
     async fn expunge(&mut self, uids: &[u32]) -> Result<()> {
         let path = self.path()?;
-        let uidplus = self.caps.uidplus();
+        if !self.caps.uid_expunge() {
+            return Err(Error::Invalid(
+                "Dieser IMAP-Server unterstützt kein gezieltes endgültiges Löschen.".into(),
+            ));
+        }
         let mut st = self.live()?;
-        st.log.push(format!(
-            "{} {path} {uids:?}",
-            if uidplus { "UID EXPUNGE" } else { "EXPUNGE" }
-        ));
+        st.log.push(format!("UID EXPUNGE {path} {uids:?}"));
         let folder = st.folders.get_mut(&path).ok_or(Error::ConnectionLost)?;
-        folder
-            .messages
-            .retain(|u, m| !(m.deleted && (!uidplus || uids.contains(u))));
+        folder.messages.retain(|u, m| !(m.deleted && uids.contains(u)));
         Ok(())
     }
 

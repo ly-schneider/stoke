@@ -67,11 +67,30 @@ async fn locate<S: ImapSession>(cx: &Ctx<'_>, session: &mut S, ids: &[Id]) -> Re
     Ok(out)
 }
 
-async fn delete_uids<S: ImapSession>(session: &mut S, path: &str, uids: &[u32]) -> Result<()> {
+async fn mark_deleted<S: ImapSession>(session: &mut S, path: &str, uids: &[u32]) -> Result<bool> {
     if uids.is_empty() || !select_or_skip(session, path).await? {
-        return Ok(());
+        return Ok(false);
     }
     session.store_flags(uids, &[ImapFlag::Deleted], &[]).await?;
+    Ok(true)
+}
+
+async fn delete_uids<S: ImapSession>(session: &mut S, path: &str, uids: &[u32]) -> Result<()> {
+    if mark_deleted(session, path, uids).await? && session.capabilities().uid_expunge() {
+        session.expunge(uids).await?;
+    }
+    Ok(())
+}
+
+async fn delete_forever<S: ImapSession>(session: &mut S, path: &str, uids: &[u32]) -> Result<()> {
+    if !mark_deleted(session, path, uids).await? {
+        return Ok(());
+    }
+    if !session.capabilities().uid_expunge() {
+        return Err(Error::Invalid(
+            "Der Server hat die Nachricht als gelöscht markiert, unterstützt aber kein gezieltes endgültiges Löschen.".into(),
+        ));
+    }
     session.expunge(uids).await
 }
 
@@ -167,7 +186,9 @@ pub(crate) async fn execute<S: ImapSession, M: Mailer>(
                     session
                         .store_flags(&uids, &[ImapFlag::Deleted], &[])
                         .await?;
-                    session.expunge(&uids).await?;
+                    if session.capabilities().uid_expunge() {
+                        session.expunge(&uids).await?;
+                    }
                     pairs
                 };
                 for (old, new) in pairs {
@@ -184,7 +205,7 @@ pub(crate) async fn execute<S: ImapSession, M: Mailer>(
         OpPayload::Delete { folder_id, uids } => {
             let id = *folder_id;
             match db(cx.store, move |s| s.folder_get(id)).await {
-                Ok(f) => delete_uids(session, &f.path, uids).await?,
+                Ok(f) => delete_forever(session, &f.path, uids).await?,
                 Err(e) if not_found(&e) => {}
                 Err(e) => return Err(e),
             }

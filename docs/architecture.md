@@ -36,6 +36,8 @@ The `send` kind can only be enqueued through `ops_enqueue_send`, which exists on
 
 When an op fails for good, the store rolls the local change back and the app emits an `opFailed` event so the UI can tell the user.
 
+Permanent IMAP deletion uses `UID EXPUNGE`. On servers without it, Stoke marks only the selected messages as deleted and reports the server limitation for an explicit permanent delete. Move and draft replacement use the same selected-message marking when needed.
+
 ## Activity log and undo
 
 Each change with origin `mcp` or `rule` writes an activity entry: actor, human-readable summary, affected items and the state before the change. Undo replays the inverse as new ops. Sent mail cannot be undone.

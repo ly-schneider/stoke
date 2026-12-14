@@ -890,15 +890,15 @@ impl ImapSession for RealSession {
     }
 
     async fn expunge(&mut self, uids: &[u32]) -> Result<()> {
-        if self.caps.uidplus() {
-            for chunk in uids.chunks(CHUNK) {
-                let command = format!("UID EXPUNGE {}", uid_set(chunk));
-                let s = self.s()?;
-                imap(LONG_TIMEOUT, exec(s, &command, |_| {})).await?;
-            }
-        } else {
+        if !self.caps.uid_expunge() {
+            return Err(Error::Invalid(
+                "Dieser IMAP-Server unterstützt kein gezieltes endgültiges Löschen.".into(),
+            ));
+        }
+        for chunk in uids.chunks(CHUNK) {
+            let command = format!("UID EXPUNGE {}", uid_set(chunk));
             let s = self.s()?;
-            imap(LONG_TIMEOUT, exec(s, "EXPUNGE", |_| {})).await?;
+            imap(LONG_TIMEOUT, exec(s, &command, |_| {})).await?;
         }
         Ok(())
     }
