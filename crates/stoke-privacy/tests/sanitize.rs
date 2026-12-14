@@ -54,7 +54,7 @@ fn style_blocks_are_cleaned_and_hoisted() {
     );
     assert_eq!(
         result.html,
-        "<style>.x{color:red;background:none}p{margin:0}.y{color:blue}</style><p class=\"x\">Hi</p>"
+        "<style data-stoke-sanitized>.x{color:red;background:none}p{margin:0}.y{color:blue}</style><p class=\"x\">Hi</p>"
     );
     assert_eq!(result.report.images_blocked, 1);
     assert!(
@@ -472,7 +472,7 @@ fn style_text_cannot_break_out_of_the_style_element() {
     )
     .html;
     assert_safe(&out);
-    assert_eq!(out.matches("<style>").count(), 1);
+    assert_eq!(out.matches("<style data-stoke-sanitized>").count(), 1);
     assert!(!out.contains("<img"), "{out}");
 }
 

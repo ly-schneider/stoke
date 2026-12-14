@@ -262,7 +262,7 @@ pub fn sanitize(html: &str, policy: &Policy<'_>) -> Sanitized {
 
     let mut out = String::with_capacity(stylesheet.len() + cleaned.len() + 16);
     if !stylesheet.is_empty() {
-        out.push_str("<style>");
+        out.push_str("<style data-stoke-sanitized>");
         out.push_str(&stylesheet);
         out.push_str("</style>");
     }
@@ -1005,30 +1005,59 @@ fn valid_data_image(raw: &str, max_len: usize) -> Option<String> {
 
 /// True if the visible text of a link names a different site than the one it opens.
 fn link_text_mismatch(text: &str, host: &str) -> bool {
-    let text = text.trim().to_ascii_lowercase();
-    if text.is_empty() || text.contains(char::is_whitespace) || text.contains('@') {
-        return false;
-    }
-    let text = text
-        .strip_prefix("https://")
-        .or_else(|| text.strip_prefix("http://"))
-        .unwrap_or(&text);
-    let shown = text.split(['/', '?', '#', ':']).next().unwrap_or_default();
-    let labels: Vec<&str> = shown.split('.').collect();
-    let looks_like_domain = labels.len() >= 2
-        && labels.iter().all(|l| !l.is_empty())
-        && labels
-            .last()
-            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(char::is_alphabetic));
-    if !looks_like_domain {
-        return false;
-    }
-    let Some(shown) = normalize_host(shown) else {
-        return false;
-    };
-    let shown = shown.strip_prefix("www.").unwrap_or(&shown);
     let host = host.strip_prefix("www.").unwrap_or(host);
-    !(host == shown || host.ends_with(&format!(".{shown}")) || shown.ends_with(&format!(".{host}")))
+    text.split_whitespace().any(|raw_token| {
+        let token = raw_token.to_ascii_lowercase();
+        let token = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '.'
+                    | ','
+                    | ';'
+                    | '!'
+                    | '?'
+                    | '\"'
+                    | '\''
+                    | '<'
+                    | '>'
+                    | '«'
+                    | '»'
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+            )
+        });
+        if token.is_empty() || token.contains('@') {
+            return false;
+        }
+        let token = token
+            .strip_prefix("https://")
+            .or_else(|| token.strip_prefix("http://"))
+            .unwrap_or(token);
+        let shown = token.split(['/', '?', '#', ':']).next().unwrap_or_default();
+        let labels: Vec<&str> = shown.split('.').collect();
+        let looks_like_domain = labels.len() >= 2
+            && labels.iter().all(|label| !label.is_empty())
+            && labels.last().is_some_and(|tld| {
+                (tld.len() >= 2 && tld.chars().all(char::is_alphabetic)) || tld.starts_with("xn--")
+            });
+        if !looks_like_domain {
+            return false;
+        }
+        let Some(shown) = normalize_host(shown) else {
+            return false;
+        };
+        let shown = shown.strip_prefix("www.").unwrap_or(&shown);
+        !(host == shown
+            || host.ends_with(&format!(".{shown}"))
+            || shown.ends_with(&format!(".{host}")))
+    })
 }
 
 fn set_of(items: &'static [&'static str]) -> HashSet<&'static str> {
@@ -1155,6 +1184,24 @@ mod tests {
         assert!(!link_text_mismatch("Read more", "example.com"));
         assert!(!link_text_mismatch("v1.2", "example.com"));
         assert!(!link_text_mismatch("hello@example.com", "evil.example"));
+        assert!(link_text_mismatch(
+            "Visit paypal.com now!",
+            "login.example.net"
+        ));
+        assert!(link_text_mismatch(
+            "See https://www.bank.example/login, please.",
+            "bank-example.evil"
+        ));
+        assert!(!link_text_mismatch(
+            "Visit example.com today!",
+            "click.example.com"
+        ));
+        assert!(!link_text_mismatch("Version v1.2 is ready!", "example.com"));
+        assert!(link_text_mismatch("Visit «shop.example».", "other.example"));
+        assert!(!link_text_mismatch(
+            "Visit «shop.example».",
+            "www.shop.example"
+        ));
     }
 
     #[test]

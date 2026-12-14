@@ -11,20 +11,33 @@ const DEVICE_HEIGHT: f64 = 900.0;
 const PIXEL_RATIO: f64 = 2.0;
 
 /// True if the media query list in an `@media` prelude matches the reading pane.
+#[cfg(test)]
 pub(crate) fn matches(prelude: &str) -> bool {
-    if prelude.trim().is_empty() {
-        return true;
-    }
-    let mut parser = Parser::new(prelude);
-    parser
-        .parse_comma_separated_ignoring_errors(|p| Ok::<_, ParseError<()>>(query(p)))
-        .into_iter()
-        .any(|m| m)
+    evaluate(prelude) == Some(true)
 }
 
-fn query(p: &mut Parser<'_>) -> bool {
+/// `None` means a feature was valid CSS but cannot be evaluated by the fixed pane model.
+pub(crate) fn evaluate(prelude: &str) -> Option<bool> {
+    if prelude.trim().is_empty() {
+        return Some(true);
+    }
+    let mut parser = Parser::new(prelude);
+    let queries = parser
+        .parse_comma_separated_ignoring_errors(|p| Ok::<_, ParseError<()>>(query(p)))
+        .into_iter()
+        .collect::<Vec<_>>();
+    if queries.contains(&Some(true)) {
+        Some(true)
+    } else if queries.iter().any(Option::is_none) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+fn query(p: &mut Parser<'_>) -> Option<bool> {
     let mut negate = false;
-    let mut result = true;
+    let mut result = Some(true);
     let mut first = true;
     while let Ok(token) = p.next() {
         let token = token.clone();
@@ -33,23 +46,23 @@ fn query(p: &mut Parser<'_>) -> bool {
                 "not" if first => negate = true,
                 "only" if first => {}
                 "and" | "all" | "screen" => {}
-                _ => result = false,
+                _ => result = Some(false),
             },
             Token::ParenthesisBlock => {
                 let inner = p
                     .parse_nested_block(|p| Ok::<_, ParseError<()>>(condition(p)))
-                    .unwrap_or(false);
-                result &= inner;
+                    .unwrap_or(Some(false));
+                result = tri_and(result, inner);
             }
-            _ => result = false,
+            _ => result = Some(false),
         }
         first = false;
     }
-    result != negate
+    Some(result?).map(|value| value != negate)
 }
 
 /// Inside parentheses: a feature, or `not`/`and`/`or` over nested conditions.
-fn condition(p: &mut Parser<'_>) -> bool {
+fn condition(p: &mut Parser<'_>) -> Option<bool> {
     let state = p.state();
     let nested = match p.next() {
         Ok(Token::ParenthesisBlock) => true,
@@ -61,7 +74,7 @@ fn condition(p: &mut Parser<'_>) -> bool {
         return feature(&tokens(p));
     }
 
-    let mut result: Option<bool> = None;
+    let mut result: Option<Option<bool>> = None;
     let mut and = true;
     let mut negate = false;
     while let Ok(token) = p.next() {
@@ -71,24 +84,40 @@ fn condition(p: &mut Parser<'_>) -> bool {
                 "not" => negate = true,
                 "and" => and = true,
                 "or" => and = false,
-                _ => return false,
+                _ => return Some(false),
             },
             Token::ParenthesisBlock => {
                 let value = p
                     .parse_nested_block(|p| Ok::<_, ParseError<()>>(condition(p)))
-                    .unwrap_or(false)
-                    != negate;
+                    .unwrap_or(Some(false))
+                    .map(|value| value != negate);
                 negate = false;
                 result = Some(match result {
                     None => value,
-                    Some(r) if and => r && value,
-                    Some(r) => r || value,
+                    Some(r) if and => tri_and(r, value),
+                    Some(r) => tri_or(r, value),
                 });
             }
-            _ => return false,
+            _ => return Some(false),
         }
     }
-    result.unwrap_or(false)
+    result.flatten()
+}
+
+fn tri_and(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), other) | (other, Some(true)) => other,
+        (None, None) => None,
+    }
+}
+
+fn tri_or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), other) | (other, Some(false)) => other,
+        (None, None) => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,20 +222,23 @@ fn base_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-fn range(name: &str, op: &str, value: f64, unit: &str) -> bool {
-    match (actual(base_name(name)), to_number(value, unit)) {
-        (Some(Actual::Number(a)), Some(v)) => compare(a, op, v),
-        _ => false,
+fn range(name: &str, op: &str, value: f64, unit: &str) -> Option<bool> {
+    let actual = actual(base_name(name))?;
+    let Some(value) = to_number(value, unit) else {
+        return Some(false);
+    };
+    match actual {
+        Actual::Number(a) => Some(compare(a, op, value)),
+        Actual::Keyword(_) => Some(false),
     }
 }
 
-fn feature(tokens: &[Tok]) -> bool {
+fn feature(tokens: &[Tok]) -> Option<bool> {
     match tokens {
-        [Tok::Ident(name)] => match actual(base_name(name)) {
-            Some(Actual::Number(n)) => n != 0.0,
-            Some(Actual::Keyword(k)) => k != "none",
-            None => false,
-        },
+        [Tok::Ident(name)] => actual(base_name(name)).map(|actual| match actual {
+            Actual::Number(n) => n != 0.0,
+            Actual::Keyword(k) => k != "none",
+        }),
         [Tok::Ident(name), Tok::Colon, rest @ ..] => {
             let name = base_name(name);
             let (op, base) = if let Some(b) = name.strip_prefix("min-") {
@@ -216,13 +248,14 @@ fn feature(tokens: &[Tok]) -> bool {
             } else {
                 ("=", name)
             };
-            match (actual(base), rest) {
-                (Some(Actual::Number(a)), [Tok::Value(v, unit)]) => {
+            let actual = actual(base)?;
+            Some(match (actual, rest) {
+                (Actual::Number(a), [Tok::Value(v, unit)]) => {
                     to_number(*v, unit).is_some_and(|v| compare(a, op, v))
                 }
-                (Some(Actual::Keyword(k)), [Tok::Ident(v)]) => op == "=" && k == v,
+                (Actual::Keyword(k), [Tok::Ident(v)]) => op == "=" && k == v,
                 _ => false,
-            }
+            })
         }
         [Tok::Ident(name), Tok::Op(op), Tok::Value(v, unit)] => range(name, op, *v, unit),
         [Tok::Value(v, unit), Tok::Op(op), Tok::Ident(name)] => range(name, reversed(op), *v, unit),
@@ -232,8 +265,11 @@ fn feature(tokens: &[Tok]) -> bool {
             Tok::Ident(name),
             Tok::Op(hi_op),
             Tok::Value(hi, hi_unit),
-        ] => range(name, reversed(lo_op), *lo, lo_unit) && range(name, hi_op, *hi, hi_unit),
-        _ => false,
+        ] => tri_and(
+            range(name, reversed(lo_op), *lo, lo_unit),
+            range(name, hi_op, *hi, hi_unit),
+        ),
+        _ => Some(false),
     }
 }
 

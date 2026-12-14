@@ -168,6 +168,55 @@ fn colour_blending_into_the_background() {
 }
 
 #[test]
+fn uncertain_styles_do_not_send_unreadable_text_to_models() {
+    for snippet in [
+        "<span style=\"filter:blur(3px)\">SECRET</span>",
+        "<span style=\"mask-image:linear-gradient(transparent, transparent)\">SECRET</span>",
+        "<span style=\"mix-blend-mode:screen\">SECRET</span>",
+        "<span style=\"backdrop-filter:blur(8px)\">SECRET</span>",
+    ] {
+        assert_hidden(&hidden(snippet));
+    }
+    assert_shown("<p style=\"filter:blur(0)\">SECRET</p>");
+    assert_shown("<p style=\"filter:opacity(0.8)\">SECRET</p>");
+    assert_shown("<p style=\"mask-image:none;mix-blend-mode:normal\">SECRET</p>");
+}
+
+#[test]
+fn effective_size_and_clipped_line_boxes_are_bounded() {
+    for snippet in [
+        "<span style=\"font-size:5px\">SECRET</span>",
+        "<span style=\"font-size:8px;transform:scale(.2)\">SECRET</span>",
+        "<span style=\"font-size:8px;scale:.2\">SECRET</span>",
+        "<p style=\"height:5px;line-height:18px;overflow:hidden\">SECRET</p>",
+        "<h2 style=\"max-height:4px;overflow:clip\">SECRET</h2>",
+    ] {
+        assert_hidden(&hidden(snippet));
+    }
+    assert_shown("<h2 style=\"font-size:12px;transform:scale(.9)\">SECRET</h2>");
+    assert_shown("<p style=\"height:18px;line-height:18px;overflow:hidden\">SECRET</p>");
+}
+
+#[test]
+fn uncertain_fill_and_frame_offsets_are_omitted() {
+    for snippet in [
+        "<p style=\"background:linear-gradient(#000,#fff);color:#000\">SECRET</p>",
+        "<p style=\"background-color:color-mix(in srgb,#fff,#000);color:#fff\">SECRET</p>",
+        "<p style=\"color:light-dark(#fff,#000)\">SECRET</p>",
+        "<p style=\"-webkit-text-fill-color:#1a1a19\">SECRET</p>",
+        "<p style=\"position:absolute;left:720px\">SECRET</p>",
+        "<p style=\"position:relative;left:-410px\">SECRET</p>",
+        "<p style=\"position:absolute;right:-4000px\">SECRET</p>",
+        "<p style=\"position:fixed;bottom:4000px\">SECRET</p>",
+        "<p style=\"margin-left:4000px\">SECRET</p>",
+    ] {
+        assert_hidden(&hidden(snippet));
+    }
+    assert_shown("<p style=\"background:#000;color:#fff\">SECRET</p>");
+    assert_shown("<p style=\"position:relative;left:-320px\">SECRET</p>");
+}
+
+#[test]
 fn inheritance_and_overrides() {
     // display:none cannot be undone below.
     assert_hidden(&hidden(
@@ -212,6 +261,12 @@ fn stylesheet_rules_apply() {
         "<style>a:hover .x{display:none}</style><a href=\"#\"><span class=\"x\">SECRET</span></a>",
     );
     assert_shown("<style>p::after{display:none}</style><p>SECRET</p>");
+    assert_hidden(&hidden(
+        "<style>@container (width > 400px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+    ));
+    assert_hidden(&hidden(
+        "<style>.x{display:none}@container (width > 400px){.x{display:block!important}}</style><p class=\"x\">SECRET</p>",
+    ));
 }
 
 #[test]
@@ -228,6 +283,9 @@ fn media_queries_are_evaluated_for_the_reading_pane() {
     );
     assert_hidden(&hidden(
         "<style>@media print{.p{display:block}} .p{display:none}</style><p class=\"p\">SECRET</p>",
+    ));
+    assert_hidden(&hidden(
+        "<style>.x{display:none}@media (future-feature:value){.x{display:block!important}}</style><p class=\"x\">SECRET</p>",
     ));
 }
 

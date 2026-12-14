@@ -158,11 +158,21 @@ export function prepareMailHtml(html: string): PreparedMail {
     a.after(hint);
   }
 
+  doc.querySelectorAll("style:not([data-stoke-sanitized])").forEach((style) => style.remove());
+  // Rust emits this marker only after tokenising the stylesheet and removing unsafe CSS.
+  const senderStyleNodes = [...doc.querySelectorAll("style[data-stoke-sanitized]")];
+  const senderStyles = senderStyleNodes
+    .map((style) => style.textContent ?? "")
+    .filter((style) => style && !style.includes("<"))
+    .map((style) => `<style>${style}</style>`)
+    .join("");
+  senderStyleNodes.forEach((style) => style.remove());
   const head = [
     `<meta charset="utf-8">`,
     `<meta http-equiv="Content-Security-Policy" content="${MAIL_CSP}">`,
     `<meta name="referrer" content="no-referrer">`,
     `<meta name="color-scheme" content="${light ? "light" : "dark"}">`,
+    senderStyles,
     `<style>${css(light)}</style>`,
   ].join("");
   return { srcdoc: `<!doctype html><html><head>${head}</head><body>${doc.body.innerHTML}</body></html>`, light };

@@ -19,6 +19,24 @@ interface LinkBox extends LinkTarget {
   height: number;
 }
 
+export function clipLinkRect(
+  rect: Pick<DOMRect, "left" | "top" | "right" | "bottom">,
+  offset: { x: number; y: number },
+  bounds: { width: number; height: number },
+): Pick<LinkBox, "left" | "top" | "width" | "height"> | null {
+  const frameLeft = Math.max(0, rect.left);
+  const frameTop = Math.max(0, rect.top);
+  const frameRight = Math.min(bounds.width, rect.right);
+  const frameBottom = Math.min(bounds.height, rect.bottom);
+  if (frameRight - frameLeft < 1 || frameBottom - frameTop < 1) return null;
+  return {
+    left: frameLeft + offset.x,
+    top: frameTop + offset.y,
+    width: frameRight - frameLeft,
+    height: frameBottom - frameTop,
+  };
+}
+
 /**
  * Sanitised mail HTML in a sandboxed iframe without scripts.
  *
@@ -43,10 +61,16 @@ export function MailFrame({
   const [links, setLinks] = useState<LinkBox[]>([]);
 
   const measure = useCallback(() => {
-    const doc = frame.current?.contentDocument;
+    const iframe = frame.current;
+    const container = wrap.current;
+    const doc = iframe?.contentDocument;
     if (!doc?.body) return;
+    if (!iframe || !container) return;
     const h = Math.ceil(doc.documentElement.scrollHeight);
     setHeight((prev) => (Math.abs(prev - h) > 1 ? h : prev));
+    const frameRect = iframe.getBoundingClientRect();
+    const containerRect = container.getBoundingClientRect();
+    const offset = { x: frameRect.left - containerRect.left, y: frameRect.top - containerRect.top };
     const boxes: LinkBox[] = [];
     doc.querySelectorAll<HTMLAnchorElement>("a[href]").forEach((a, i) => {
       const href = a.getAttribute("href") ?? "";
@@ -55,8 +79,12 @@ export function MailFrame({
       const host = a.getAttribute("data-stoke-host");
       const mismatch = a.getAttribute("data-stoke-mismatch") === "true";
       [...a.getClientRects()].forEach((r, j) => {
-        if (r.width < 1 || r.height < 1) return;
-        boxes.push({ key: `${i}-${j}`, href, text, host, mismatch, left: r.left, top: r.top, width: r.width, height: r.height });
+        const clipped = clipLinkRect(r, offset, {
+          width: iframe.clientWidth,
+          height: iframe.clientHeight,
+        });
+        if (!clipped) return;
+        boxes.push({ key: `${i}-${j}`, href, text, host, mismatch, ...clipped });
       });
     });
     setLinks(boxes);
@@ -75,7 +103,7 @@ export function MailFrame({
   }, [measure, prepared]);
 
   return (
-    <div ref={wrap} className={cn("relative", prepared.light && "overflow-hidden rounded-card bg-paper p-4")}>
+    <div ref={wrap} className={cn("relative overflow-hidden", prepared.light && "rounded-card bg-paper p-4")}>
       <iframe
         ref={frame}
         title="Nachricht"
@@ -85,7 +113,7 @@ export function MailFrame({
         className="block w-full border-0 bg-transparent"
         style={{ height, colorScheme: prepared.light ? "light" : "dark" }}
       />
-      <div className={cn("pointer-events-none absolute", prepared.light ? "inset-4" : "inset-0")}>
+      <div className="pointer-events-none absolute inset-0">
         {links.map((l) => (
           <button
             key={l.key}

@@ -25,13 +25,20 @@ use crate::text::{Kind, SKIPPED, Writer, kind_of};
 use crate::{css, html, media};
 
 const ROOT_FONT_PX: f64 = 16.0;
-/// Text smaller than this is unreadable; `font-size: 1px` and `0` are classic hiding tricks.
-const MIN_FONT_PX: f64 = 2.0;
+const MIN_FONT_PX: f64 = 6.0;
 const MIN_OPACITY: f64 = 0.1;
 /// WCAG contrast below this is indistinguishable from the background (`#f2f2f2` on white).
 const MIN_CONTRAST: f64 = 1.15;
-const OFFSCREEN_BEFORE_PX: f64 = -500.0;
-const OFFSCREEN_AFTER_PX: f64 = 3000.0;
+// The extractor has no layout engine. Omit large negative offsets and offsets beyond the pane.
+const OFFSCREEN_BEFORE_PX: f64 = -384.0;
+const OFFSCREEN_AFTER_PX: f64 = media::VIEWPORT_WIDTH;
+// The WebKit fill can survive Stoke's dark-mode `color` override. Match --bg-pane in tokens.css.
+const DARK_PANE: Rgba = Rgba {
+    r: 26.0 / 255.0,
+    g: 26.0 / 255.0,
+    b: 25.0 / 255.0,
+    a: 1.0,
+};
 const MIN_SCALE: f64 = 0.1;
 /// No property that can hide text needs a longer value; longer ones (and `var()` expansions
 /// that grow past this) are ignored so a huge custom property cannot cost time per element.
@@ -105,6 +112,12 @@ pub(crate) fn extract(sanitized: &str, budget: usize) -> String {
             writer.hard_break();
             continue;
         }
+        if rules
+            .iter()
+            .any(|rule| rule.uncertain_condition && node.is_match(&rule.matcher))
+        {
+            continue;
+        }
         let declared = cascade(&node, &name, &rules);
         let Some(style) = compute(&name, &parent, &declared) else {
             continue;
@@ -151,13 +164,37 @@ fn push_children<'a>(
 struct Computed {
     font_size: f64,
     zoom: f64,
+    scale: f64,
+    line_height: LineHeight,
     opacity: f64,
     visibility_hidden: bool,
     color: Option<Rgba>,
     fill: Option<Rgba>,
+    color_uncertain: bool,
+    fill_uncertain: bool,
     /// Opaque colour behind the text: the nearest declared background on a white page.
     background: Rgba,
+    background_uncertain: bool,
     vars: Rc<HashMap<String, String>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LineHeight {
+    Normal,
+    Number(f64),
+    Length(f64),
+    Unknown,
+}
+
+impl LineHeight {
+    fn px(self, font_size: f64) -> f64 {
+        match self {
+            Self::Normal => font_size * 1.2,
+            Self::Number(value) => font_size * value,
+            Self::Length(value) => value,
+            Self::Unknown => f64::NAN,
+        }
+    }
 }
 
 impl Computed {
@@ -165,21 +202,34 @@ impl Computed {
         Self {
             font_size: ROOT_FONT_PX,
             zoom: 1.0,
+            scale: 1.0,
+            line_height: LineHeight::Normal,
             opacity: 1.0,
             visibility_hidden: false,
             color: None,
             fill: None,
+            color_uncertain: false,
+            fill_uncertain: false,
             background: WHITE,
+            background_uncertain: false,
             vars: Rc::new(HashMap::new()),
         }
     }
 
     fn text_visible(&self) -> bool {
-        if self.visibility_hidden || self.font_size * self.zoom < MIN_FONT_PX {
+        if self.visibility_hidden
+            || self.font_size * self.zoom * self.scale < MIN_FONT_PX
+            || self.color_uncertain
+            || self.fill_uncertain
+            || self.background_uncertain
+        {
             return false;
         }
         let ink = self.fill.or(self.color).unwrap_or(BLACK);
         if ink.a * self.opacity < MIN_OPACITY {
+            return false;
+        }
+        if self.fill.is_some() && color::contrast(ink.over(DARK_PANE), DARK_PANE) < MIN_CONTRAST {
             return false;
         }
         color::contrast(ink.over(self.background), self.background) >= MIN_CONTRAST
@@ -204,6 +254,7 @@ struct Rule {
     matcher: Matcher,
     specificity: u32,
     order: usize,
+    uncertain_condition: bool,
     declarations: Rc<[Declaration]>,
 }
 
@@ -233,6 +284,7 @@ impl Declared {
 const RELEVANT: &[&str] = &[
     "background",
     "background-color",
+    "background-image",
     "bottom",
     "clip-path",
     "color",
@@ -244,12 +296,17 @@ const RELEVANT: &[&str] = &[
     "font-size",
     "height",
     "left",
+    "line-height",
     "margin",
     "margin-left",
     "margin-top",
     "max-height",
     "max-width",
     "mso-hide",
+    "mask",
+    "mask-image",
+    "mix-blend-mode",
+    "backdrop-filter",
     "opacity",
     "overflow",
     "overflow-x",
@@ -265,6 +322,9 @@ const RELEVANT: &[&str] = &[
     "width",
     "zoom",
     "-webkit-clip-path",
+    "-webkit-mask",
+    "-webkit-mask-image",
+    "-webkit-transform",
     "-webkit-text-fill-color",
 ];
 
@@ -304,7 +364,7 @@ fn stylesheet_rules(doc: &Document) -> Vec<Rule> {
         if node.has_name("style") {
             let css = node.text();
             let mut parser = Parser::new(&css);
-            rule_list(&mut parser, &mut rules);
+            rule_list(&mut parser, &mut rules, false);
         }
     }
     rules
@@ -317,7 +377,7 @@ fn skip_to_block(p: &mut Parser<'_>, delimiters: cssparser::Delimiters) {
     });
 }
 
-fn rule_list(p: &mut Parser<'_>, rules: &mut Vec<Rule>) {
+fn rule_list(p: &mut Parser<'_>, rules: &mut Vec<Rule>, uncertain_condition: bool) {
     loop {
         p.skip_whitespace();
         let start = p.state();
@@ -332,14 +392,17 @@ fn rule_list(p: &mut Parser<'_>, rules: &mut Vec<Rule>) {
             if !matches!(p.next(), Ok(Token::CurlyBracketBlock)) {
                 continue;
             }
-            let applies = match name.to_ascii_lowercase().as_str() {
-                "media" => media::matches(&prelude),
-                "supports" | "layer" => true,
-                _ => false,
+            let (applies, condition_uncertain) = match name.to_ascii_lowercase().as_str() {
+                "media" => match media::evaluate(&prelude) {
+                    Some(matches) => (matches, false),
+                    None => (true, true),
+                },
+                "supports" | "layer" | "container" => (true, true),
+                _ => (false, false),
             };
             let _ = p.parse_nested_block(|p| {
                 if applies {
-                    rule_list(p, rules);
+                    rule_list(p, rules, uncertain_condition || condition_uncertain);
                 }
                 Ok::<_, ParseError<()>>(())
             });
@@ -361,12 +424,12 @@ fn rule_list(p: &mut Parser<'_>, rules: &mut Vec<Rule>) {
                 body = p.slice_from(body_start).to_owned();
                 Ok::<_, ParseError<()>>(())
             });
-            add_rules(&selectors, &body, rules);
+            add_rules(&selectors, &body, rules, uncertain_condition);
         }
     }
 }
 
-fn add_rules(selectors: &str, body: &str, rules: &mut Vec<Rule>) {
+fn add_rules(selectors: &str, body: &str, rules: &mut Vec<Rule>, uncertain_condition: bool) {
     let declarations: Rc<[Declaration]> = declarations(body).into();
     if declarations.is_empty() {
         return;
@@ -388,6 +451,7 @@ fn add_rules(selectors: &str, body: &str, rules: &mut Vec<Rule>) {
             matcher,
             specificity: specificity(&selector),
             order: rules.len(),
+            uncertain_condition,
             declarations: Rc::clone(&declarations),
         });
     }
@@ -748,7 +812,7 @@ fn functions(value: &str) -> Vec<(String, Vec<String>)> {
             .rev()
             .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '-'))
             .map_or(0, |(i, c)| i + c.len_utf8());
-        let name = rest[name_start..open].to_owned();
+        let name = rest[name_start..open].to_ascii_lowercase();
         let mut depth = 0usize;
         let mut close = None;
         for (i, ch) in rest[open..].char_indices() {
@@ -777,8 +841,57 @@ fn functions(value: &str) -> Vec<(String, Vec<String>)> {
     out
 }
 
-fn offscreen(px: f64) -> bool {
-    px <= OFFSCREEN_BEFORE_PX
+fn off_frame(px: f64) -> bool {
+    px <= OFFSCREEN_BEFORE_PX || px >= OFFSCREEN_AFTER_PX
+}
+
+fn scale_property(value: &str) -> Option<f64> {
+    if value.trim() == "none" {
+        return Some(1.0);
+    }
+    let factors: Vec<f64> = value
+        .split_whitespace()
+        .map(number_or_percent)
+        .collect::<Option<_>>()?;
+    let x = factors.first()?.abs();
+    Some(x.min(factors.get(1).copied().unwrap_or(x).abs()))
+}
+
+fn transform_scale(value: &str) -> Option<f64> {
+    let mut scale: f64 = 1.0;
+    for (name, args) in functions(value) {
+        let factor = |i: usize| args.get(i).and_then(|a| number_or_percent(a));
+        let next = match name.as_str() {
+            "scale" | "scale3d" => {
+                let x = factor(0)?;
+                x.abs().min(factor(1).unwrap_or(x).abs())
+            }
+            "scalex" | "scaley" => factor(0)?.abs(),
+            "matrix" => {
+                let a = factor(0)?;
+                let b = factor(1)?;
+                let c = factor(2)?;
+                let d = factor(3)?;
+                (a.hypot(b)).min(c.hypot(d))
+            }
+            "matrix3d" => {
+                let values: Vec<f64> = args
+                    .iter()
+                    .map(|a| number_or_percent(a))
+                    .collect::<Option<_>>()?;
+                if values.len() != 16 {
+                    return None;
+                }
+                let x = values[0].hypot(values[1]).hypot(values[2]);
+                let y = values[4].hypot(values[5]).hypot(values[6]);
+                x.min(y)
+            }
+            "rotatex" | "rotatey" | "rotate3d" | "perspective" => return None,
+            _ => 1.0,
+        };
+        scale *= next;
+    }
+    Some(scale)
 }
 
 fn transform_hides(value: &str, font_px: f64) -> bool {
@@ -786,13 +899,8 @@ fn transform_hides(value: &str, font_px: f64) -> bool {
         let len = |i: usize| args.get(i).and_then(|a| length_px(a, font_px));
         let factor = |i: usize| args.get(i).and_then(|a| number_or_percent(a));
         match name.as_str() {
-            "translate" | "translate3d" => [len(0), len(1)]
-                .into_iter()
-                .flatten()
-                .any(|v| offscreen(v) || v >= OFFSCREEN_AFTER_PX),
-            "translatex" | "translatey" => {
-                len(0).is_some_and(|v| offscreen(v) || v >= OFFSCREEN_AFTER_PX)
-            }
+            "translate" | "translate3d" => [len(0), len(1)].into_iter().flatten().any(off_frame),
+            "translatex" | "translatey" => len(0).is_some_and(off_frame),
             "scale" | "scale3d" => [factor(0), factor(1)]
                 .into_iter()
                 .flatten()
@@ -805,8 +913,8 @@ fn transform_hides(value: &str, font_px: f64) -> bool {
                 let f = len(5).or_else(|| factor(5)).unwrap_or(0.0);
                 (a.abs() < MIN_SCALE && factor(1).unwrap_or(0.0).abs() < MIN_SCALE)
                     || (d.abs() < MIN_SCALE && factor(2).unwrap_or(0.0).abs() < MIN_SCALE)
-                    || offscreen(e)
-                    || offscreen(f)
+                    || off_frame(e)
+                    || off_frame(f)
             }
             _ => false,
         }
@@ -903,6 +1011,24 @@ fn declared_background(value: &str, current: Option<Rgba>) -> Option<Rgba> {
         ],
     );
     first_colour(&without_functions, current).or(found)
+}
+
+fn background_has_ambiguous_image(value: &str, current: Option<Rgba>) -> bool {
+    let fallback = declared_background(value, current);
+    functions(value)
+        .iter()
+        .any(|(name, args)| match name.as_str() {
+            "url" => {
+                // Embedded images appear even when remote content is blocked.
+                let embedded = args.first().is_some_and(|url| {
+                    url.trim_start_matches(['\'', '"'])
+                        .get(..5)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+                });
+                embedded || fallback.is_none_or(|color| color.a < 0.95)
+            }
+            _ => name.ends_with("gradient") && fallback.is_none(),
+        })
 }
 
 fn first_colour(value: &str, current: Option<Rgba>) -> Option<Rgba> {
@@ -1009,12 +1135,40 @@ fn compute(name: &str, parent: &Computed, declared: &Declared) -> Option<Compute
     }
     if let Some(filter) = style.get("filter") {
         for (function, args) in functions(&filter) {
-            if function == "opacity"
-                && let Some(o) = args.first().and_then(|a| number_or_percent(a))
-            {
-                opacity *= o.clamp(0.0, 1.0);
+            match function.as_str() {
+                "opacity" => {
+                    if let Some(o) = args.first().and_then(|a| number_or_percent(a)) {
+                        opacity *= o.clamp(0.0, 1.0);
+                    }
+                }
+                "blur" => {
+                    let radius = args.first().and_then(|a| length_px(a, parent.font_size))?;
+                    if radius > 1.0 {
+                        return None;
+                    }
+                }
+                _ => return None,
             }
         }
+    }
+    for property in ["mask", "mask-image", "-webkit-mask", "-webkit-mask-image"] {
+        if style.get(property).is_some_and(|value| {
+            !matches!(value.as_str(), "none" | "initial" | "inherit" | "unset")
+        }) {
+            return None;
+        }
+    }
+    if style
+        .get("backdrop-filter")
+        .is_some_and(|value| !matches!(value.as_str(), "none" | "initial" | "inherit" | "unset"))
+    {
+        return None;
+    }
+    if style
+        .get("mix-blend-mode")
+        .is_some_and(|value| !matches!(value.as_str(), "normal" | "initial" | "inherit" | "unset"))
+    {
+        return None;
     }
     if opacity < MIN_OPACITY {
         return None;
@@ -1037,6 +1191,27 @@ fn compute(name: &str, parent: &Computed, declared: &Declared) -> Option<Compute
     {
         zoom *= z;
     }
+    let mut scale = parent.scale;
+    if let Some(value) = style.get("scale") {
+        scale *= scale_property(&value)?;
+    }
+    let transform = style.winner("transform", "-webkit-transform");
+    if let Some(value) = transform.as_deref() {
+        scale *= transform_scale(value)?;
+    }
+
+    let mut line_height = parent.line_height;
+    if let Some(value) = style.get("line-height") {
+        line_height = match value.as_str() {
+            "normal" | "initial" => LineHeight::Normal,
+            "inherit" | "unset" => parent.line_height,
+            _ if number(&value).is_some() => LineHeight::Number(number(&value)?),
+            _ if value.ends_with('%') => {
+                LineHeight::Length(number(value.trim_end_matches('%'))? * font / 100.0)
+            }
+            _ => length_px(&value, font).map_or(LineHeight::Unknown, LineHeight::Length),
+        };
+    }
 
     let position = style.get("position").unwrap_or_default();
     // Absolutely positioned and floated elements become blocks, so a `<span>` can clip too.
@@ -1045,7 +1220,13 @@ fn compute(name: &str, parent: &Computed, declared: &Declared) -> Option<Compute
         || style
             .get("float")
             .is_some_and(|f| matches!(f.as_str(), "left" | "right"));
-    let clips = ["overflow", "overflow-x", "overflow-y"].iter().any(|p| {
+    let clips_x = ["overflow", "overflow-x"].iter().any(|p| {
+        style.get(p).is_some_and(|v| {
+            v.split_whitespace()
+                .any(|w| matches!(w, "hidden" | "clip" | "scroll" | "auto"))
+        })
+    });
+    let clips_y = ["overflow", "overflow-y"].iter().any(|p| {
         style.get(p).is_some_and(|v| {
             v.split_whitespace()
                 .any(|w| matches!(w, "hidden" | "clip" | "scroll" | "auto"))
@@ -1059,7 +1240,26 @@ fn compute(name: &str, parent: &Computed, declared: &Declared) -> Option<Compute
                 .and_then(|v| length_px(&v, font))
                 .is_some_and(|l| l <= 1.0)
         });
-    if boxed && clips && collapsed {
+    if boxed && (clips_x || clips_y) && collapsed {
+        return None;
+    }
+    let dimension = |property: &str| style.get(property).and_then(|v| length_px(&v, font));
+    let max_height = [dimension("height"), dimension("max-height")]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min);
+    if boxed
+        && clips_y
+        && (line_height.px(font).is_nan()
+            || max_height.is_some_and(|height| height < line_height.px(font) * 0.75))
+    {
+        return None;
+    }
+    let max_width = [dimension("width"), dimension("max-width")]
+        .into_iter()
+        .flatten()
+        .reduce(f64::min);
+    if boxed && clips_x && max_width.is_some_and(|width| width < font * 0.75) {
         return None;
     }
 
@@ -1070,8 +1270,7 @@ fn compute(name: &str, parent: &Computed, declared: &Declared) -> Option<Compute
         let at = |p: &str| style.get(p).and_then(|v| length_px(&v, font));
         if ["left", "top", "right", "bottom"]
             .iter()
-            .any(|p| at(p).is_some_and(offscreen))
-            || at("left").is_some_and(|v| v >= OFFSCREEN_AFTER_PX)
+            .any(|p| at(p).is_some_and(off_frame))
         {
             return None;
         }
@@ -1090,7 +1289,7 @@ fn compute(name: &str, parent: &Computed, declared: &Declared) -> Option<Compute
     if margins
         .iter()
         .flatten()
-        .any(|m| length_px(m, font).is_some_and(offscreen))
+        .any(|m| length_px(m, font).is_some_and(off_frame))
     {
         return None;
     }
@@ -1098,13 +1297,13 @@ fn compute(name: &str, parent: &Computed, declared: &Declared) -> Option<Compute
         && style
             .get("text-indent")
             .and_then(|v| length_px(&v, font))
-            .is_some_and(offscreen)
+            .is_some_and(off_frame)
     {
         return None;
     }
-    if style
-        .get("transform")
-        .is_some_and(|t| transform_hides(&t, font))
+    if transform
+        .as_deref()
+        .is_some_and(|t| transform_hides(t, font))
         || style
             .get("translate")
             .is_some_and(|t| transform_hides(&format!("translate({t})"), font))
@@ -1124,9 +1323,13 @@ fn compute(name: &str, parent: &Computed, declared: &Declared) -> Option<Compute
         _ => parent.visibility_hidden,
     };
 
+    let mut color_uncertain = parent.color_uncertain;
     let color = match style.get("color").as_deref() {
         None | Some("inherit" | "unset" | "currentcolor") => parent.color,
-        Some("initial") => None,
+        Some("initial") => {
+            color_uncertain = false;
+            None
+        }
         Some(value) => {
             let parsed =
                 if declared.priority("color").map(|p| p.origin) == Some(ORIGIN_PRESENTATIONAL) {
@@ -1134,16 +1337,33 @@ fn compute(name: &str, parent: &Computed, declared: &Declared) -> Option<Compute
                 } else {
                     color::parse(value)
                 };
+            color_uncertain = parsed.is_none();
             parsed.or(parent.color)
         }
     };
+    let mut fill_uncertain = parent.fill_uncertain;
     let fill = match style.get("-webkit-text-fill-color").as_deref() {
         None | Some("inherit" | "unset") => parent.fill,
-        Some("initial" | "currentcolor") => None,
-        Some(value) => color::parse(value).or(parent.fill),
+        Some("initial" | "currentcolor") => {
+            fill_uncertain = false;
+            None
+        }
+        Some(value) => {
+            let parsed = color::parse(value);
+            fill_uncertain = parsed.is_none();
+            parsed.or(parent.fill)
+        }
     };
 
     let mut background = parent.background;
+    let mut background_uncertain = parent.background_uncertain;
+    let background_image = style.winner("background", "background-image");
+    if background_image.as_deref().is_some_and(|value| {
+        !matches!(value, "none" | "initial" | "inherit" | "unset")
+            && background_has_ambiguous_image(value, color)
+    }) {
+        background_uncertain = true;
+    }
     if let Some(value) = style.winner("background-color", "background") {
         let presentational = declared
             .priority("background-color")
@@ -1158,17 +1378,35 @@ fn compute(name: &str, parent: &Computed, declared: &Declared) -> Option<Compute
             && bg.a >= 0.05
         {
             background = bg.over(parent.background);
+            let opaque_background = bg.a >= 0.95;
+            if opaque_background
+                && !background_image
+                    .as_deref()
+                    .is_some_and(|value| background_has_ambiguous_image(value, color))
+            {
+                background_uncertain = false;
+            }
+        } else if !matches!(
+            value.as_str(),
+            "transparent" | "none" | "initial" | "inherit" | "unset"
+        ) {
+            background_uncertain = true;
         }
     }
 
     Some(Computed {
         font_size: font,
         zoom,
+        scale,
+        line_height,
         opacity,
         visibility_hidden,
         color,
         fill,
+        color_uncertain,
+        fill_uncertain,
         background,
+        background_uncertain,
         vars,
     })
 }

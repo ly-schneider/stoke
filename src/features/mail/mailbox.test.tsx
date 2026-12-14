@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { handleEvent } from "../../lib/query";
 import { renderApp } from "../../test/render";
 import { MAIL_CSP, placeholderSize, prepareMailHtml } from "./prepareMail";
+import { clipLinkRect } from "./MailFrame";
 
 async function list() {
   const box = await screen.findByRole("listbox", { name: "Unterhaltungen" });
@@ -122,6 +123,22 @@ describe("mail html", () => {
     expect(srcdoc).toContain('<meta name="referrer" content="no-referrer">');
   });
 
+  it("keeps only Rust-sanitized stylesheet rules before the reader styles", () => {
+    const sanitized =
+      '<style data-stoke-sanitized>.newsletter-title{color:#24364b;font-size:24px}</style><h1 class="newsletter-title">Quarterly update</h1>';
+    const raw = '<style>.untrusted{display:none}</style><p>Newsletter body</p>';
+    const srcdoc = prepareMailHtml(`${sanitized}${raw}`).srcdoc;
+    const doc = new DOMParser().parseFromString(srcdoc, "text/html");
+    const styles = [...doc.head.querySelectorAll("style")];
+    expect(styles).toHaveLength(2);
+    expect(styles[0].textContent).toBe(".newsletter-title{color:#24364b;font-size:24px}");
+    expect(styles[1].textContent).toContain('body{font:400 15px/24px');
+    expect(doc.body.innerHTML).toContain("Quarterly update");
+    expect(doc.head.innerHTML).toContain('http-equiv="Content-Security-Policy"');
+    expect(doc.head.innerHTML).toContain('name="referrer" content="no-referrer"');
+    expect(srcdoc).not.toContain(".untrusted");
+  });
+
   it("turns sanitiser placeholders into tiles and keeps the alt text for screen readers", () => {
     const doc = new DOMParser().parseFromString(prepareMailHtml(`<p>Hallo</p>${placeholder}`).srcdoc, "text/html");
     const tile = doc.querySelector("[data-stoke-placeholder]")!;
@@ -152,5 +169,29 @@ describe("mail html", () => {
     expect(prepareMailHtml('<table bgcolor="#f6f9fc"><tr><td>x</td></tr></table>').light).toBe(true);
     expect(prepareMailHtml('<div style="background-color: #fff">x</div>').light).toBe(true);
     expect(prepareMailHtml('<div style="background: transparent">x</div>').light).toBe(false);
+  });
+
+  it("keeps link hitboxes inside the iframe in either layout", () => {
+    expect(
+      clipLinkRect(
+        { left: -8, top: 12, right: 42, bottom: 32 },
+        { x: 16, y: 16 },
+        { width: 200, height: 100 },
+      ),
+    ).toEqual({ left: 16, top: 28, width: 42, height: 20 });
+    expect(
+      clipLinkRect(
+        { left: 190, top: 90, right: 220, bottom: 110 },
+        { x: 0, y: 0 },
+        { width: 200, height: 100 },
+      ),
+    ).toEqual({ left: 190, top: 90, width: 10, height: 10 });
+    expect(
+      clipLinkRect(
+        { left: 220, top: 20, right: 240, bottom: 40 },
+        { x: 0, y: 0 },
+        { width: 200, height: 100 },
+      ),
+    ).toBeNull();
   });
 });

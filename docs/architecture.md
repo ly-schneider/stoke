@@ -59,6 +59,7 @@ The user's own thread actions are recorded the same way so the UI can offer undo
 - The sanitiser marks its output for the frontend, and strips any `data-*` attribute a sender supplied so these cannot be faked:
   - a blocked or missing image becomes `<span data-stoke-placeholder="blocked|missing">` carrying the image's size;
   - a link gets `data-stoke-host` (the real destination), `data-stoke-mismatch="true"` when its text names another site, and `data-stoke-cleaned="true"` when tracking parameters or a redirect wrapper were removed.
+  - sanitised stylesheets carry `data-stoke-sanitized` so the reader can put them in the iframe head.
 - Quoted mail in a reply or forward is a `<blockquote type="cite">`.
 - The frontend wraps mail HTML for the iframe with its own CSP (`default-src 'none'; img-src stoke-remote: stoke-att: data:; style-src 'unsafe-inline'; font-src 'self'`) and a `no-referrer` meta as a second line of defence, and catches link clicks itself. `font-src 'self'` only lets the frame use the Figtree files bundled with the app; it reaches nothing outside the app's own origin.
 - Draft bodies are untrusted too: MCP and other mail apps can write them. The app sanitises `Draft.bodyHtml` before the compose view loads it.
