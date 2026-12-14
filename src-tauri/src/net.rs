@@ -15,6 +15,8 @@ use stoke_privacy::{OneClickRequest, is_blocked_host};
 use url::{Host, Url};
 
 pub const IMAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const IMAGE_MAX_DIMENSION: usize = 16_384;
+pub const IMAGE_MAX_PIXELS: usize = 32_000_000;
 pub const LOGO_MAX_BYTES: usize = 1024 * 1024;
 pub const PAGE_MAX_BYTES: usize = 512 * 1024;
 pub const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -283,6 +285,17 @@ pub fn validate_image(bytes: &[u8], content_type: Option<&str>) -> Result<ImageI
         _ => return Err(Refusal::NotImage),
     };
     let size = imagesize::blob_size(bytes).map_err(|_| Refusal::NotImage)?;
+    if size.width == 0
+        || size.height == 0
+        || size.width > IMAGE_MAX_DIMENSION
+        || size.height > IMAGE_MAX_DIMENSION
+        || size
+            .width
+            .checked_mul(size.height)
+            .is_none_or(|pixels| pixels > IMAGE_MAX_PIXELS)
+    {
+        return Err(Refusal::TooLarge);
+    }
     Ok(ImageInfo {
         mime,
         width: size.width,
@@ -398,6 +411,13 @@ mod tests {
         crate::demo::solid_png(width, height, [200, 80, 40])
     }
 
+    fn png_with_header_dimensions(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = png(1, 1);
+        bytes[16..20].copy_from_slice(&width.to_be_bytes());
+        bytes[20..24].copy_from_slice(&height.to_be_bytes());
+        bytes
+    }
+
     #[test]
     fn images_are_judged_by_their_bytes() {
         let ok = validate_image(&png(40, 20), Some("image/png")).unwrap();
@@ -422,6 +442,36 @@ mod tests {
         let pixel = validate_image(&png(1, 1), Some("image/png")).unwrap();
         assert!(is_tracking_pixel(&pixel));
         assert!(!is_tracking_pixel(&ok));
+    }
+
+    #[test]
+    fn image_dimensions_and_pixel_area_are_bounded_from_headers() {
+        let ordinary = png_with_header_dimensions(IMAGE_MAX_DIMENSION as u32, 1);
+        let info = validate_image(&ordinary, Some("image/png")).unwrap();
+        assert_eq!(info.width, IMAGE_MAX_DIMENSION);
+
+        let too_wide = png_with_header_dimensions(IMAGE_MAX_DIMENSION as u32 + 1, 1);
+        assert_eq!(
+            validate_image(&too_wide, Some("image/png")),
+            Err(Refusal::TooLarge)
+        );
+
+        let area_limit = png_with_header_dimensions(4_000, 8_000);
+        assert!(validate_image(&area_limit, Some("image/png")).is_ok());
+
+        let too_many_pixels = png_with_header_dimensions(4_001, 8_000);
+        assert_eq!(
+            validate_image(&too_many_pixels, Some("image/png")),
+            Err(Refusal::TooLarge)
+        );
+
+        for dimensions in [(0, 1), (1, 0)] {
+            let malformed = png_with_header_dimensions(dimensions.0, dimensions.1);
+            assert_eq!(
+                validate_image(&malformed, Some("image/png")),
+                Err(Refusal::TooLarge)
+            );
+        }
     }
 
     #[tokio::test]
