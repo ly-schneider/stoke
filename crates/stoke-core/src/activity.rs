@@ -25,6 +25,8 @@ pub(crate) enum Change {
     Mail {
         messages: Vec<MessageChange>,
         snoozes: Vec<SnoozeChange>,
+        #[serde(default)]
+        move_op_ids: Vec<Id>,
     },
     DraftCreated {
         draft_id: Id,
@@ -75,7 +77,9 @@ impl Change {
     /// Every account the change touched; empty for contacts and rules without an account.
     fn accounts(&self, account_id: Option<Id>) -> Vec<Id> {
         let mut ids: Vec<Id> = match self {
-            Change::Mail { messages, snoozes } => messages
+            Change::Mail {
+                messages, snoozes, ..
+            } => messages
                 .iter()
                 .map(|m| m.account_id)
                 .chain(snoozes.iter().map(|s| s.account_id))
@@ -112,7 +116,9 @@ fn mcp_undo_scope(
     let mut global = false;
     let mut accounts = change.accounts(entry.account_id);
     match change {
-        Change::Mail { messages, snoozes } => {
+        Change::Mail {
+            messages, snoozes, ..
+        } => {
             for message in messages {
                 add_scope_account(
                     &mut accounts,
@@ -463,8 +469,19 @@ impl Store {
             }
             let mut outcome = ActionOutcome::default();
             match &change {
-                Change::Mail { messages, snoozes } => {
-                    let inverse = actions::revert(tx, messages, mask::ALL, origin, true, now)?;
+                Change::Mail {
+                    messages,
+                    snoozes,
+                    move_op_ids,
+                } => {
+                    let inverse = actions::revert_activity(
+                        tx,
+                        messages,
+                        mask::ALL,
+                        move_op_ids,
+                        origin,
+                        now,
+                    )?;
                     let snooze_inverse = actions::revert_snoozes(tx, snoozes, origin, now)?;
                     outcome.messages_changed = inverse.len();
                     let mut accounts: Vec<Id> = inverse
@@ -546,6 +563,17 @@ mod tests {
     use crate::testutil::*;
     use crate::types::*;
     use crate::{DraftFields, RuleAction, RuleCondition, RuleField, RuleInput, RuleMatch, RuleOp};
+
+    #[test]
+    fn legacy_mail_change_has_no_move_lineage() {
+        let change: Change = serde_json::from_value(serde_json::json!({
+            "type": "mail",
+            "messages": [],
+            "snoozes": []
+        }))
+        .unwrap();
+        assert!(matches!(change, Change::Mail { move_op_ids, .. } if move_op_ids.is_empty()));
+    }
 
     #[test]
     fn scoped_activity_hides_entries_touching_hidden_accounts() {

@@ -6,6 +6,8 @@
 //! and are resolved to (folder, UID) at drain time with `message_locations`, so an op still
 //! works after an earlier move changed the UID.
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
@@ -202,6 +204,12 @@ pub(crate) struct Rollback {
     pub changes: Vec<MessageChange>,
 }
 
+#[derive(Default)]
+pub(crate) struct MoveUndoOps {
+    pub canceled: HashSet<Id>,
+    pub superseded: HashSet<Id>,
+}
+
 const OP_COLS: &str =
     "id, account_id, payload, origin, status, attempts, error, not_before, created_at, updated_at";
 
@@ -309,6 +317,119 @@ fn release_targets(conn: &Connection, op_id: Id) -> Result<()> {
     conn.prepare_cached("DELETE FROM op_targets WHERE op_id = ?1")?
         .execute([op_id])?;
     Ok(())
+}
+
+/// Classifies which inverse moves can be canceled and which later moves supersede.
+pub(crate) fn cancel_unstarted_moves(
+    conn: &Connection,
+    inverse: &[MessageChange],
+    move_op_ids: &[Id],
+) -> Result<MoveUndoOps> {
+    let mut candidates = HashMap::new();
+    for change in inverse {
+        if change.before.folder_id != change.after.folder_id {
+            candidates.insert(change.message_id, change);
+        }
+    }
+    if candidates.is_empty() || move_op_ids.is_empty() {
+        return Ok(MoveUndoOps::default());
+    }
+
+    let mut result = MoveUndoOps::default();
+    for &op_id in move_op_ids {
+        let record: Option<(String, String, String, i64)> = conn
+            .query_row(
+                "SELECT payload, rollback, status, attempts FROM ops
+                 WHERE id = ?1 AND kind = 'move' AND status IN ('pending', 'running', 'done')",
+                [op_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        let Some((payload, rollback, status, attempts)) = record else {
+            continue;
+        };
+        let payload: OpPayload = serde_json::from_str(&payload)?;
+        let rollback: Rollback = serde_json::from_str(&rollback)?;
+        let OpPayload::Move {
+            message_ids,
+            to_folder_id,
+        } = payload
+        else {
+            continue;
+        };
+        let rollback_by_id: HashMap<Id, &MessageChange> = rollback
+            .changes
+            .iter()
+            .map(|change| (change.message_id, change))
+            .collect();
+        let mut remove = HashSet::new();
+        for id in &message_ids {
+            let (Some(requested), Some(applied)) = (candidates.get(id), rollback_by_id.get(id))
+            else {
+                continue;
+            };
+            let matches_lineage = to_folder_id == requested.before.folder_id
+                && applied.after.folder_id == requested.before.folder_id
+                && applied.before.folder_id == requested.after.folder_id;
+            if !matches_lineage {
+                continue;
+            }
+            let has_later_move: bool = conn.query_row(
+                "SELECT EXISTS (
+                    SELECT 1 FROM op_targets t
+                    JOIN ops later ON later.id = t.op_id
+                    WHERE t.message_id = ?1 AND later.id > ?2
+                      AND later.kind = 'move'
+                      AND later.status IN ('pending', 'running')
+                 )",
+                params![id, op_id],
+                |row| row.get(0),
+            )?;
+            if !has_later_move {
+                if status == "pending" && attempts == 0 {
+                    remove.insert(*id);
+                }
+            } else {
+                result.superseded.insert(*id);
+            }
+        }
+        if remove.is_empty() {
+            continue;
+        }
+
+        result.canceled.extend(remove.iter().copied());
+        let remaining: Vec<Id> = message_ids
+            .into_iter()
+            .filter(|id| !remove.contains(id))
+            .collect();
+        if remaining.is_empty() {
+            conn.execute("DELETE FROM ops WHERE id = ?1", [op_id])?;
+        } else {
+            let payload = OpPayload::Move {
+                message_ids: remaining.clone(),
+                to_folder_id,
+            };
+            let mut rollback = rollback;
+            rollback
+                .changes
+                .retain(|change| !remove.contains(&change.message_id));
+            conn.execute(
+                "UPDATE ops SET payload = ?2, rollback = ?3 WHERE id = ?1",
+                params![
+                    op_id,
+                    serde_json::to_string(&payload)?,
+                    serde_json::to_string(&rollback)?
+                ],
+            )?;
+            for id in remove {
+                conn.execute(
+                    "DELETE FROM op_targets WHERE op_id = ?1 AND message_id = ?2",
+                    params![op_id, id],
+                )?;
+            }
+        }
+    }
+    Ok(result)
 }
 
 fn backoff_ms(attempt: i64) -> i64 {

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::accounts::{folder_get, require_folder};
 use crate::activity::{self, Change};
 use crate::error::{Error, Result};
-use crate::ops::{self, ImapFlag, OpPayload, Rollback, mask};
+use crate::ops::{self, ImapFlag, OpKind, OpPayload, Rollback, mask};
 use crate::rules::{self, RuleHit};
 use crate::store::Store;
 use crate::threading;
@@ -406,6 +406,17 @@ fn enqueue_ops(
     Ok(op_ids)
 }
 
+fn move_op_ids(conn: &Connection, op_ids: &[Id]) -> Result<Vec<Id>> {
+    op_ids
+        .iter()
+        .filter_map(|id| match ops::op_get(conn, *id) {
+            Ok(op) if op.kind() == OpKind::Move => Some(Ok(*id)),
+            Ok(_) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
+}
+
 /// Puts fields back to their before-state where they still hold the after-state (a newer
 /// change wins). Returns the changes it made.
 pub(crate) fn revert(
@@ -415,6 +426,45 @@ pub(crate) fn revert(
     origin: Origin,
     enqueue: bool,
     now: i64,
+) -> Result<Vec<MessageChange>> {
+    let inverse = inverse_changes(conn, changes, fields)?;
+    commit(conn, &inverse, &[], origin, enqueue, now)?;
+    Ok(inverse)
+}
+
+/// Undoes a mail activity entry and folds its move into an unstarted move op when safe.
+pub(crate) fn revert_activity(
+    conn: &Connection,
+    changes: &[MessageChange],
+    fields: i64,
+    move_op_ids: &[Id],
+    origin: Origin,
+    now: i64,
+) -> Result<Vec<MessageChange>> {
+    let inverse = inverse_changes(conn, changes, fields)?;
+    let lineage = ops::cancel_unstarted_moves(conn, &inverse, move_op_ids)?;
+    let mut applied_inverse = inverse.clone();
+    for change in &mut applied_inverse {
+        if lineage.superseded.contains(&change.message_id) {
+            change.after.folder_id = change.before.folder_id;
+        }
+    }
+    applied_inverse.retain(|change| change.before != change.after);
+    let mut server_changes = applied_inverse.clone();
+    for change in &mut server_changes {
+        if lineage.canceled.contains(&change.message_id) {
+            change.after.folder_id = change.before.folder_id;
+        }
+    }
+    commit(conn, &applied_inverse, &[], origin, false, now)?;
+    enqueue_ops(conn, &server_changes, origin, now)?;
+    Ok(applied_inverse)
+}
+
+fn inverse_changes(
+    conn: &Connection,
+    changes: &[MessageChange],
+    fields: i64,
 ) -> Result<Vec<MessageChange>> {
     let ids: Vec<Id> = changes.iter().map(|c| c.message_id).collect();
     let current: HashMap<Id, Row> = load_rows(conn, "m.id", &ids)?
@@ -468,7 +518,6 @@ pub(crate) fn revert(
             });
         }
     }
-    commit(conn, &inverse, &[], origin, enqueue, now)?;
     Ok(inverse)
 }
 
@@ -679,6 +728,7 @@ pub(crate) fn apply_rule_in(
     }
     let changes = changes_of(&rows);
     let op_ids = commit(tx, &changes, &[], Origin::Rule, true, now)?;
+    let move_op_ids = move_op_ids(tx, &op_ids)?;
     mark_decided(tx, &changes, Decider::Rule)?;
     let activity_id = if changes.is_empty() {
         None
@@ -702,6 +752,7 @@ pub(crate) fn apply_rule_in(
             &Change::Mail {
                 messages: changes.clone(),
                 snoozes: Vec::new(),
+                move_op_ids,
             },
         )?)
     };
@@ -777,6 +828,7 @@ impl Store {
 
             let label = thread_label(tx, &existing)?;
             let op_ids = commit(tx, &changes, &snoozes, origin, true, now)?;
+            let move_op_ids = move_op_ids(tx, &op_ids)?;
             let by = if origin == Origin::Rule {
                 Decider::Rule
             } else {
@@ -798,6 +850,7 @@ impl Store {
                     &Change::Mail {
                         messages: changes.clone(),
                         snoozes: snoozes.clone(),
+                        move_op_ids,
                     },
                 )?)
             } else {
@@ -950,10 +1003,7 @@ mod tests {
         assert_eq!(folder_of(&store, inbox_msg), acc.inbox);
         assert!(store.activity_list(10).unwrap()[0].undone);
         let ops = store.ops_list(Some(acc.id), None, 10).unwrap();
-        assert_eq!(ops.len(), 2, "undo enqueues the inverse move");
-        assert!(
-            matches!(ops[1].payload, OpPayload::Move { to_folder_id, .. } if to_folder_id == acc.inbox)
-        );
+        assert_eq!(ops.len(), 0, "undo cancels the unstarted move");
         assert!(
             store.activity_undo(entry.id, Actor::User).is_err(),
             "only once"
@@ -996,6 +1046,175 @@ mod tests {
             .unwrap();
         assert!(out.activity_id.is_some());
         assert_eq!(out.undo_id, out.activity_id);
+    }
+
+    #[test]
+    fn undo_cancels_a_move_that_has_never_been_claimed() {
+        let (store, acc) = store_with_account();
+        let message = msg(1, "A", "a@example.org", 1_000);
+        let inserted = store.messages_upsert(acc.inbox, &[message]).unwrap();
+        let mid = inserted.inserted[0].id;
+        let tid = inserted.inserted[0].thread_id;
+        let action = store
+            .apply_thread_action(
+                &[tid],
+                &ThreadAction::Move {
+                    folder_id: acc.archive,
+                },
+                Actor::User,
+            )
+            .unwrap();
+
+        store
+            .activity_undo(action.undo_id.unwrap(), Actor::User)
+            .unwrap();
+
+        assert_eq!(folder_of(&store, mid), acc.inbox);
+        assert!(store.ops_list(Some(acc.id), None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn undo_keeps_a_move_that_has_already_been_attempted() {
+        let (store, acc) = store_with_account();
+        store.set_clock(Some(1_000_000));
+        let inserted = store
+            .messages_upsert(acc.inbox, &[msg(1, "A", "a@example.org", 1_000)])
+            .unwrap();
+        let tid = inserted.inserted[0].thread_id;
+        let action = store
+            .apply_thread_action(
+                &[tid],
+                &ThreadAction::Move {
+                    folder_id: acc.archive,
+                },
+                Actor::User,
+            )
+            .unwrap();
+        let attempted = store.ops_claim_next(acc.id).unwrap().unwrap();
+        store
+            .ops_mark_failed(attempted.id, "temporary", false)
+            .unwrap();
+
+        store
+            .activity_undo(action.undo_id.unwrap(), Actor::User)
+            .unwrap();
+
+        let ops = store.ops_list(Some(acc.id), None, 10).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].id, attempted.id);
+        assert_eq!(ops[0].attempts, 1);
+        assert_eq!(ops[0].status, crate::ops::OpStatus::Pending);
+        assert!(
+            matches!(ops[1].payload, OpPayload::Move { to_folder_id, .. } if to_folder_id == acc.inbox)
+        );
+    }
+
+    #[test]
+    fn undo_shrinks_a_batched_move_around_a_later_edit() {
+        let (store, acc) = store_with_account();
+        let first = store
+            .messages_upsert(acc.inbox, &[msg(1, "A", "a@example.org", 1_000)])
+            .unwrap()
+            .inserted[0];
+        let second = store
+            .messages_upsert(acc.inbox, &[msg(2, "B", "b@example.org", 2_000)])
+            .unwrap()
+            .inserted[0];
+        let action = store
+            .apply_thread_action(
+                &[first.thread_id, second.thread_id],
+                &ThreadAction::Move {
+                    folder_id: acc.archive,
+                },
+                Actor::User,
+            )
+            .unwrap();
+        store
+            .apply_thread_action(
+                &[second.thread_id],
+                &ThreadAction::Move {
+                    folder_id: acc.custom,
+                },
+                Actor::User,
+            )
+            .unwrap();
+
+        store
+            .activity_undo(action.undo_id.unwrap(), Actor::User)
+            .unwrap();
+
+        let ops = store.ops_list(Some(acc.id), None, 10).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert!(
+            matches!(&ops[0].payload, OpPayload::Move { message_ids, to_folder_id }
+            if message_ids == &vec![second.id] && *to_folder_id == acc.archive)
+        );
+        assert!(
+            matches!(&ops[1].payload, OpPayload::Move { message_ids, to_folder_id }
+            if message_ids == &vec![second.id] && *to_folder_id == acc.custom)
+        );
+        assert_eq!(folder_of(&store, first.id), acc.inbox);
+        assert_eq!(folder_of(&store, second.id), acc.custom);
+    }
+
+    #[test]
+    fn undo_keeps_the_newer_move_choice_in_a_returning_lineage() {
+        let (store, acc) = store_with_account();
+        let inserted = store
+            .messages_upsert(acc.inbox, &[msg(1, "A", "a@example.org", 1_000)])
+            .unwrap();
+        let mid = inserted.inserted[0].id;
+        let tid = inserted.inserted[0].thread_id;
+        let first = store
+            .apply_rule(
+                mid,
+                &RuleHit {
+                    rule_id: 1,
+                    rule_name: "Move and read".into(),
+                    actions: vec![
+                        RuleAction::MarkRead,
+                        RuleAction::Move {
+                            folder_id: acc.archive,
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+        store
+            .apply_thread_action(
+                &[tid],
+                &ThreadAction::Move {
+                    folder_id: acc.inbox,
+                },
+                Actor::User,
+            )
+            .unwrap();
+        store
+            .apply_thread_action(
+                &[tid],
+                &ThreadAction::Move {
+                    folder_id: acc.archive,
+                },
+                Actor::User,
+            )
+            .unwrap();
+
+        store
+            .activity_undo(first.undo_id.unwrap(), Actor::User)
+            .unwrap();
+
+        let current = store.message_get(mid).unwrap();
+        assert_eq!(current.folder_id, acc.archive);
+        assert!(!current.flags.seen, "unrelated flag undo still applies");
+        let ops = store.ops_list(Some(acc.id), None, 10).unwrap();
+        let moves: Vec<Id> = ops
+            .iter()
+            .filter_map(|op| match &op.payload {
+                OpPayload::Move { to_folder_id, .. } => Some(*to_folder_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moves, vec![acc.archive, acc.inbox, acc.archive]);
     }
 
     #[test]
