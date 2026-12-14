@@ -26,10 +26,10 @@ import { api, errorMessage, type Folder, type Id, type MessageDetail, type Threa
 import { displayName, formatCount, futureTime } from "../../lib/format";
 import { openExternal } from "../../lib/links";
 import { actionTargets, folderLabel, runThreadAction } from "../../lib/mailActions";
-import { findCachedThread, keys, useAccounts, useFolders, useSettings, useThread, useThreads } from "../../lib/query";
+import { findCachedThread, invalidateMail, keys, queryClient, useAccounts, useFolders, useSettings, useThread, useThreads } from "../../lib/query";
 import { toast, ui, useUi } from "../../lib/store";
 import { htmlToText, splitQuote } from "../compose/composeHtml";
-import { openDraft, openReplyCompose } from "../compose/openCompose";
+import { cancelDraftSend, openDraft, openReplyCompose } from "../compose/openCompose";
 import { displayHost } from "./prepareMail";
 import { CollapsedMessage, DraftRow, MessageView } from "./MessageView";
 import type { LinkTarget } from "./MailFrame";
@@ -259,14 +259,27 @@ function ThreadContent({ threadId, summary }: { threadId: Id; summary: ThreadSum
 function DraftPreview({ draftId }: { draftId: Id }) {
   const { data: draft } = useQuery({ queryKey: keys.draft(draftId), queryFn: () => api.draftGet(draftId) });
   const { data: accounts = [] } = useAccounts();
+  const takeBack = useMutation({
+    mutationFn: () => cancelDraftSend(draftId),
+    onSuccess: (restored) => {
+      if (!restored) return;
+      queryClient.setQueryData(keys.draft(draftId), restored);
+      invalidateMail();
+      toast("Senden zurückgenommen");
+    },
+    onError: (err) => toast(errorMessage(err), { tone: "danger" }),
+  });
   if (!draft) return <div data-tauri-drag-region className="h-16 shrink-0" />;
   const to = draft.to.map(displayName).join(", ");
+  const queued = draft.sendAt !== null;
   return (
     <>
       <div data-tauri-drag-region className="flex h-16 shrink-0 items-center justify-end px-3.5">
-        <Button variant="primary" icon={PencilSimpleIcon} onClick={() => void openDraft(draftId)}>
-          Weiter bearbeiten
-        </Button>
+        {queued ? (
+          <Button variant="soft" disabled={takeBack.isPending} onClick={() => takeBack.mutate()}>Senden zurücknehmen</Button>
+        ) : (
+          <Button variant="primary" icon={PencilSimpleIcon} onClick={() => void openDraft(draftId)}>Weiter bearbeiten</Button>
+        )}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-[764px] px-14 pt-3.5 pb-10">
@@ -276,6 +289,7 @@ function DraftPreview({ draftId }: { draftId: Id }) {
             {to ? ` an ${to}` : ", noch ohne Empfänger"} · {accounts.find((a) => a.id === draft.accountId)?.name}
             {draft.sendAt ? ` · wird ${futureTime(draft.sendAt)} gesendet` : ""}
           </p>
+          {draft.sendError && <p className="mt-3 text-small text-danger">Senden fehlgeschlagen: {draft.sendError}</p>}
           <div className="mt-[22px] text-body-l text-ink-secondary whitespace-pre-wrap select-text">
             {htmlToText(splitQuote(draft.bodyHtml).body)}
           </div>

@@ -115,7 +115,7 @@ export function findCachedThread(id: Id): ThreadSummary | undefined {
 }
 
 export function invalidateMail() {
-  for (const key of [keys.threadsAll, ["thread"], keys.folders, keys.accounts, ["search"], ["contact"], keys.snoozedCount]) {
+  for (const key of [keys.threadsAll, ["thread"], ["draft"], keys.folders, keys.accounts, ["search"], ["contact"], keys.snoozedCount]) {
     void queryClient.invalidateQueries({ queryKey: key });
   }
 }

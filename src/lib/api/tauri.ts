@@ -44,6 +44,7 @@ export function createTauriApi(): StokeApi {
     draftAttach: (id) => call("draft_attach", { id }),
     draftDetach: (id, attachmentId) => call("draft_detach", { id, attachmentId }),
     draftSend: (id, sendAt) => call("draft_send", { id, sendAt }),
+    draftCancelSend: (id) => call("draft_cancel_send", { id }),
 
     aiRewrite: (request) => call("ai_rewrite", { request }),
     aiModels: () => call("ai_models"),

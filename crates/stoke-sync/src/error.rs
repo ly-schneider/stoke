@@ -55,6 +55,13 @@ pub enum Error {
     #[error("Die Nachricht ist nicht mehr auf dem Server.")]
     MessageGone,
 
+    /// The connection broke after the message was handed over, before the server answered:
+    /// it may have been accepted. Never retried, so no one gets it twice.
+    #[error(
+        "Die Verbindung brach beim Senden ab. Ob die Nachricht angekommen ist, ist unklar. Frag beim Empfänger nach, bevor du sie nochmals sendest."
+    )]
+    SendUnclear,
+
     #[error("Die Synchronisation für dieses Konto läuft nicht.")]
     NotRunning,
 
@@ -100,6 +107,7 @@ impl Error {
             | Error::Protocol(_)
             | Error::Invalid(_)
             | Error::MessageGone
+            | Error::SendUnclear
             | Error::Auth(Server::Smtp) => true,
             Error::Store(e) => !matches!(e, stoke_core::Error::Sqlite(_)),
             _ => false,

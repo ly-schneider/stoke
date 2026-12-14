@@ -335,7 +335,7 @@ class Builder {
     return threadId;
   }
 
-  draft(account: Id, threadId: Id | null, d: Omit<Draft, "id" | "accountId" | "updatedAt" | "sendAt" | "attachments"> & { date: UnixMs }) {
+  draft(account: Id, threadId: Id | null, d: Omit<Draft, "id" | "accountId" | "updatedAt" | "sendAt" | "sendError" | "attachments"> & { date: UnixMs }) {
     const tid = threadId ?? this.thread({ account, subject: d.subject, messages: [] });
     const id = this.id();
     this.state.messages.set(id, {
@@ -379,6 +379,7 @@ class Builder {
       attachments: [],
       updatedAt: d.date,
       sendAt: null,
+      sendError: null,
     });
     return id;
   }
@@ -416,7 +417,7 @@ export function defaultSettings(): Settings {
       command: "stoke mcp",
     },
     privacy: { blockTrackers: true, blockRemoteImages: true, cleanLinks: true },
-    general: { notifications: true, markReadOnOpen: true },
+    general: { notifications: true, markReadOnOpen: true, undoSendSeconds: 5 },
   };
 }
 

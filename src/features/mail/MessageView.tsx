@@ -17,9 +17,9 @@ import { Button, cn, IconButton, Pill } from "../../components/ui";
 import { api, errorMessage, type Address, type Attachment, type Category, type Id, type MessageDetail } from "../../lib/api";
 import { displayName, domainOf, formatBytes, fullDate, plural, relativeTime } from "../../lib/format";
 import { openExternal } from "../../lib/links";
-import { keys, queryClient } from "../../lib/query";
+import { invalidateMail, keys, queryClient } from "../../lib/query";
 import { toast } from "../../lib/store";
-import { openDraft, openNewCompose } from "../compose/openCompose";
+import { cancelDraftSend, openDraft, openNewCompose } from "../compose/openCompose";
 import { MailFrame, type LinkTarget } from "./MailFrame";
 import { hostOf } from "./prepareMail";
 
@@ -231,6 +231,16 @@ export function CollapsedMessage({ m, onExpand }: { m: MessageDetail; onExpand: 
 export function DraftRow({ m, draftId }: { m: MessageDetail; draftId: Id }) {
   const { data: draft } = useQuery({ queryKey: keys.draft(draftId), queryFn: () => api.draftGet(draftId), staleTime: 5_000 });
   const to = m.to.map(displayName).join(", ");
+  const takeBack = useMutation({
+    mutationFn: () => cancelDraftSend(draftId),
+    onSuccess: (restored) => {
+      if (!restored) return;
+      queryClient.setQueryData(keys.draft(draftId), restored);
+      invalidateMail();
+      toast("Senden zurückgenommen");
+    },
+    onError: (err) => toast(errorMessage(err), { tone: "danger" }),
+  });
   return (
     <div className="flex items-center gap-3 rounded-card bg-raised py-3 pr-3 pl-4">
       <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-hover text-ink-secondary">
@@ -244,10 +254,15 @@ export function DraftRow({ m, draftId }: { m: MessageDetail; draftId: Id }) {
         <div className="truncate text-small text-ink-tertiary">
           {draft?.sendAt ? `Wird gesendet: ${fullDate(draft.sendAt)}` : `Zuletzt bearbeitet ${relativeTime(draft?.updatedAt ?? m.date)}`}
         </div>
+        {draft?.sendError && <div className="truncate text-small text-danger">Senden fehlgeschlagen: {draft.sendError}</div>}
       </div>
-      <Button variant="soft" onClick={() => void openDraft(draftId)}>
-        Weiter bearbeiten
-      </Button>
+      {draft?.sendAt !== null && draft?.sendAt !== undefined ? (
+        <Button variant="soft" disabled={takeBack.isPending} onClick={() => takeBack.mutate()}>
+          Senden zurücknehmen
+        </Button>
+      ) : (
+        <Button variant="soft" onClick={() => void openDraft(draftId)}>Weiter bearbeiten</Button>
+      )}
     </div>
   );
 }

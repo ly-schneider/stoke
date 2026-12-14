@@ -291,7 +291,10 @@ export interface Draft {
   origin: DraftOrigin;
   attachments: DraftAttachment[];
   updatedAt: UnixMs;
+  /** Earliest send time. The draft stays frozen until the send finishes or is taken back. */
   sendAt: UnixMs | null;
+  /** User-facing reason when a failed send returned this draft for editing. */
+  sendError: string | null;
 }
 
 export interface DraftInput {
@@ -411,6 +414,8 @@ export interface PrivacySettings {
 export interface GeneralSettings {
   notifications: boolean;
   markReadOnOpen: boolean;
+  /** How long "Senden" can be taken back: 0 (off), 5, 10, 20 or 30 seconds. */
+  undoSendSeconds: number;
 }
 
 export interface Settings {
@@ -523,8 +528,17 @@ export interface StokeApi {
   /** Opens the native file picker and attaches the chosen files. */
   draftAttach(id: Id): Promise<Draft>;
   draftDetach(id: Id, attachmentId: Id): Promise<Draft>;
-  /** The only way mail leaves Stoke. sendAt null sends now. */
-  draftSend(id: Id, sendAt: UnixMs | null): Promise<void>;
+  /**
+   * The only way mail leaves Stoke. A null sendAt uses the undo window from settings.
+   * Resolves with the earliest time the send can start. draftCancelSend takes it back before
+   * the send starts. The draft stays frozen while the send is queued or running.
+   */
+  draftSend(id: Id, sendAt: UnixMs | null): Promise<UnixMs>;
+  /**
+   * Takes back a send that has not started (undo window or scheduled); the draft is editable
+   * again. Rejects when the mail is already on its way.
+   */
+  draftCancelSend(id: Id): Promise<Draft>;
 
   aiRewrite(request: RewriteRequest): Promise<string>;
   /** The models the user can pick, with the privacy properties the backend has verified. */

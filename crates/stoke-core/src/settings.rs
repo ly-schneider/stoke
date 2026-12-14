@@ -44,6 +44,8 @@ use crate::util::month_key;
 /// EU region and by zero-retention endpoints.
 pub const DEFAULT_AI_MODEL: &str = "anthropic/claude-haiku-5.5";
 pub const DEFAULT_MCP_COMMAND: &str = "stoke mcp";
+/// The undo windows for sending the settings offer, in seconds.
+pub const UNDO_SEND_CHOICES: &[u32] = &[0, 5, 10, 20, 30];
 
 pub fn default_settings() -> Settings {
     Settings {
@@ -81,6 +83,7 @@ pub fn default_settings() -> Settings {
         general: GeneralSettings {
             notifications: true,
             mark_read_on_open: true,
+            undo_send_seconds: 5,
         },
     }
 }
@@ -190,6 +193,13 @@ impl Store {
             && model.trim().is_empty()
         {
             return Err(Error::invalid("Bitte ein Modell angeben."));
+        }
+        if let Some(seconds) = patch.general.as_ref().and_then(|g| g.undo_send_seconds)
+            && !UNDO_SEND_CHOICES.contains(&seconds)
+        {
+            return Err(Error::invalid(
+                "Senden lässt sich 0, 5, 10, 20 oder 30 Sekunden lang zurücknehmen.",
+            ));
         }
         let now = self.now();
         self.write(|tx| {
@@ -357,5 +367,30 @@ mod tests {
 
         let s = store.settings_set_api_key_valid(None).unwrap();
         assert_eq!(s.ai.eu_available, None, "a new key forgets the old check");
+    }
+
+    #[test]
+    fn undo_send_window_takes_only_the_offered_values() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.settings_get().unwrap().general.undo_send_seconds, 5);
+        let patch = |n: u32| SettingsPatch {
+            general: Some(GeneralSettingsPatch {
+                undo_send_seconds: Some(n),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for n in UNDO_SEND_CHOICES {
+            assert_eq!(
+                store
+                    .settings_update(&patch(*n))
+                    .unwrap()
+                    .general
+                    .undo_send_seconds,
+                *n
+            );
+        }
+        assert!(store.settings_update(&patch(7)).is_err());
+        assert_eq!(store.settings_get().unwrap().general.undo_send_seconds, 30);
     }
 }

@@ -40,6 +40,12 @@ When an op fails for good, the store rolls the local change back and the app emi
 
 Each change with origin `mcp` or `rule` writes an activity entry: actor, human-readable summary, affected items and the state before the change. Undo replays the inverse as new ops. Sent mail cannot be undone.
 
+## Sending
+
+`draft_send` is the only way mail leaves Stoke, and only the user can call it. It enqueues a `send` op that becomes due after the undo window (`general.undoSendSeconds`, default 5, 0 turns it off) or at the scheduled time. It returns that earliest send time and sets it as `send_at` on the draft. The draft is frozen while the send is queued or running. The store refuses edits, attachment changes, deletion and activity undo in the same transaction that checks the queue. `draft_cancel_send`, a user-only command, removes the op and unfreezes the draft while the op is pending.
+
+A failed send returns the draft to the drafts folder and makes it editable. The app reports the failure immediately and keeps the reason with the draft across restarts. If the app quits inside the undo window, the queued send becomes eligible at its original due time after the app starts again.
+
 The user's own thread actions are recorded the same way so the UI can offer undo: `threadsAction` returns an `undoId` for `activityUndo`. Those entries are kept out of `activityList`, which shows only what MCP and rules did.
 
 ## Mail rendering and privacy

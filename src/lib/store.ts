@@ -9,6 +9,7 @@ export interface Toast {
   message: string;
   tone?: "default" | "danger";
   action?: { label: string; run: () => void };
+  durationMs?: number;
 }
 
 export interface UiState {
@@ -115,7 +116,7 @@ let toastId = 1;
 export function toast(message: string, opts: Omit<Toast, "id" | "message"> = {}) {
   const id = toastId++;
   ui.set((s) => ({ toasts: [...s.toasts.slice(-2), { id, message, ...opts }] }));
-  setTimeout(() => dismissToast(id), opts.action ? 6000 : 3500);
+  setTimeout(() => dismissToast(id), opts.durationMs ?? (opts.action ? 6000 : 3500));
   return id;
 }
 

@@ -27,4 +27,5 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 
 [dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
 tempfile = "3.27.0"

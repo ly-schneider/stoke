@@ -42,6 +42,9 @@ pub(crate) struct FakeMailer {
     pub sent: Sent,
     /// When set, every send is rejected permanently with this text.
     pub reject: Arc<Mutex<Option<String>>>,
+    /// When set, the connection breaks after the message was handed over: the server got
+    /// it (it counts as sent here) but the answer never arrives.
+    pub lose_answer: Arc<Mutex<bool>>,
 }
 
 impl FakeMailer {
@@ -68,6 +71,9 @@ impl Mailer for FakeMailer {
             .lock()
             .unwrap()
             .push((envelope.clone(), raw.to_vec()));
+        if *self.lose_answer.lock().unwrap() {
+            return Err(Error::SendUnclear);
+        }
         Ok(())
     }
 

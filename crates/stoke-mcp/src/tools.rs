@@ -1244,6 +1244,8 @@ fn create_draft(g: &Gate<'_>, p: CreateDraft) -> Result<Value> {
             .transpose()?
             .map(text_to_html),
         drop_quote: !p.keep_quote.unwrap_or(true),
+        // The gate fills it from the visible text of the source message.
+        source_text: None,
     };
     let (draft, entries) =
         g.draft_create(p.mode.into(), p.account_id, p.source_message_id, &fields)?;

@@ -19,6 +19,17 @@ use crate::types::{FolderRole, Id, Origin, UnixMs};
 pub const MAX_ATTEMPTS: i64 = 5;
 const BACKOFF_BASE_MS: i64 = 5_000;
 const BACKOFF_MAX_MS: i64 = 10 * 60_000;
+const MAX_ERROR_CHARS: usize = 512;
+
+fn bounded_error(error: &str) -> String {
+    error
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_ERROR_CHARS)
+        .collect()
+}
 
 /// Field bits. Ops protect the first five on their target messages; undo also uses the rest.
 pub(crate) mod mask {
@@ -319,19 +330,22 @@ impl Store {
         })
     }
 
-    /// Enqueues sending a draft, now or at `send_at`. The draft is sent as it is when the op
-    /// runs.
+    /// Enqueues sending a draft, at `send_at` (the end of the undo window, or a scheduled
+    /// time) or at once. From here until it left or `draft_cancel_send`, the draft is frozen.
     #[cfg(feature = "send")]
     pub fn ops_enqueue_send(&self, draft_id: Id, send_at: Option<UnixMs>) -> Result<Id> {
         let now = self.now();
         self.write(|tx| {
             let draft = drafts::draft_get(tx, draft_id)?;
+            if drafts::is_sending(tx, draft_id)? {
+                return Err(Error::invalid("Dieser Entwurf wird bereits gesendet."));
+            }
             if draft.to.is_empty() && draft.cc.is_empty() && draft.bcc.is_empty() {
                 return Err(Error::invalid("Der Entwurf hat keine Empfänger."));
             }
             tx.execute(
-                "UPDATE drafts SET send_at = ?2 WHERE id = ?1",
-                params![draft_id, send_at],
+                "UPDATE drafts SET send_at = ?2, send_error = NULL WHERE id = ?1",
+                params![draft_id, send_at.unwrap_or(now)],
             )?;
             enqueue_plain(
                 tx,
@@ -425,6 +439,7 @@ impl Store {
     /// is rolled back.
     pub fn ops_mark_failed(&self, op_id: Id, error: &str, permanent: bool) -> Result<FailOutcome> {
         let now = self.now();
+        let error = bounded_error(error);
         self.write(|tx| {
             let op = op_get(tx, op_id)?;
             if !permanent && op.attempts < MAX_ATTEMPTS {
@@ -458,7 +473,10 @@ impl Store {
                 now,
             )?;
             if let OpPayload::Send { draft_id } = op.payload {
-                tx.execute("UPDATE drafts SET send_at = NULL WHERE id = ?1", [draft_id])?;
+                tx.execute(
+                    "UPDATE drafts SET send_at = NULL, send_error = ?2 WHERE id = ?1",
+                    params![draft_id, error],
+                )?;
             }
             Ok(FailOutcome::RolledBack {
                 messages_restored: restored.len(),

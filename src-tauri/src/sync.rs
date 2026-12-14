@@ -201,12 +201,16 @@ pub fn op_failed_message(kind: OpKind, error: &str) -> String {
         OpKind::DeleteDraft => "Entwurf konnte nicht vom Server gelöscht werden",
         OpKind::Send => "Senden fehlgeschlagen, die Nachricht liegt wieder bei den Entwürfen",
     };
-    let reason = error.trim();
-    if reason.is_empty() || reason.chars().count() > 160 {
-        format!("{what}.")
-    } else {
-        format!("{what}: {reason}")
+    let flattened = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flattened.is_empty() {
+        return format!("{what}.");
     }
+    let truncated = flattened.chars().count() > 157;
+    let mut reason: String = flattened.chars().take(157).collect();
+    if truncated {
+        reason.push('…');
+    }
+    format!("{what}: {reason}")
 }
 
 /// Forwards engine events to the webview until the engine is dropped. Spawn it before
@@ -223,6 +227,9 @@ pub async fn forward_events(mut rx: tokio::sync::broadcast::Receiver<SyncEvent>,
                 let mut new_mail = Vec::new();
                 match received {
                     Ok(event) => {
+                        if let SyncEvent::MessageSent { attachment_paths, .. } = &event {
+                            core.forget_sent_attachments(attachment_paths);
+                        }
                         if let Some(urgent) = pump.take(event, Instant::now(), &mut new_mail) {
                             core.emit(urgent);
                         }
@@ -300,6 +307,7 @@ mod tests {
             SyncEvent::MessageSent {
                 account_id: 4,
                 draft_id: 9,
+                attachment_paths: Vec::new(),
             },
             t0,
             &mut new_mail,
@@ -381,6 +389,36 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_send_announces_the_smtp_reason_and_refreshes_drafts() {
+        let t0 = Instant::now();
+        let mut pump = EventPump::default();
+        let mut new_mail = Vec::new();
+        assert_eq!(
+            pump.take(
+                SyncEvent::OpFailed {
+                    account_id: 2,
+                    op_id: 7,
+                    kind: OpKind::Send,
+                    error: "Der Server hat abgelehnt: 550 Mailbox unavailable".into(),
+                },
+                t0,
+                &mut new_mail,
+            ),
+            Some(StokeEvent::OpFailed {
+                account_id: 2,
+                message: "Senden fehlgeschlagen, die Nachricht liegt wieder bei den Entwürfen: Der Server hat abgelehnt: 550 Mailbox unavailable".into(),
+            })
+        );
+        assert_eq!(
+            pump.flush(t0, Vec::new),
+            vec![StokeEvent::MailChanged {
+                account_ids: vec![2]
+            }],
+            "draft queries refresh after rollback"
+        );
+    }
+
+    #[test]
     fn lost_events_refresh_everything() {
         let t0 = Instant::now();
         let mut pump = EventPump::default();
@@ -408,8 +446,17 @@ mod tests {
         );
         assert_eq!(
             op_failed_message(OpKind::Delete, &"x".repeat(500)),
-            "Endgültiges Löschen auf dem Server fehlgeschlagen."
+            format!(
+                "Endgültiges Löschen auf dem Server fehlgeschlagen: {}…",
+                "x".repeat(157)
+            )
         );
+        let line = op_failed_message(OpKind::Send, "550 Mailbox\nunavailable");
+        assert_eq!(
+            line,
+            "Senden fehlgeschlagen, die Nachricht liegt wieder bei den Entwürfen: 550 Mailbox unavailable"
+        );
+        assert!(!line.contains('\n'));
     }
 
     #[tokio::test(start_paused = true)]

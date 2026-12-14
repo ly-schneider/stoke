@@ -20,6 +20,8 @@ mod events;
 #[cfg(test)]
 mod fake_openrouter;
 mod ingest;
+#[cfg(test)]
+mod live_tests;
 mod net;
 mod paths;
 mod protocols;
@@ -209,6 +211,7 @@ pub fn run() {
             commands::draft_attach,
             commands::draft_detach,
             commands::draft_send,
+            commands::draft_cancel_send,
             commands::ai_rewrite,
             commands::ai_models,
             commands::rules_list,

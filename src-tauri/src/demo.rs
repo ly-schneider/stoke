@@ -751,7 +751,7 @@ impl DemoEngine {
         let (wake, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<Id>>();
         let worker_store = Arc::clone(&store);
         tauri::async_runtime::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(10));
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
             loop {
                 let target = tokio::select! {
                     Some(target) = rx.recv() => target,

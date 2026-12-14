@@ -96,6 +96,7 @@ describe("mock adapter", () => {
 
   it("saves drafts, refuses to send without recipients and sends into Sent", async () => {
     const api = createMockApi({ latency: 0 });
+    await api.settingsUpdate({ general: { undoSendSeconds: 0 } });
     const draft = await api.draftCreate("new", 1, null);
     await expect(api.draftSend(draft.id, null)).rejects.toThrow(/Empfänger/);
 
@@ -111,10 +112,59 @@ describe("mock adapter", () => {
     expect(saved.subject).toBe("Termin");
     expect((await api.draftGet(draft.id)).bodyHtml).toBe("<p>Hoi Jonas</p>");
 
-    await api.draftSend(draft.id, null);
+    await expect(api.draftSend(draft.id, null)).resolves.toBeLessThanOrEqual(Date.now());
     await expect(api.draftGet(draft.id)).rejects.toThrow();
     const sent = await api.threadsList({ view: { kind: "unified", role: "sent" }, filter: "all", limit: 50, cursor: null });
     expect(sent.threads.some((t) => t.subject === "Termin")).toBe(true);
+  });
+
+  it("freezes queued drafts until they are taken back", async () => {
+    const api = createMockApi({ latency: 0 });
+    const draft = await api.draftCreate("new", 1, null);
+    await api.draftSave({
+      id: draft.id,
+      accountId: 1,
+      to: [{ name: "Nora Aebi", email: "nora@ruderclub-see.ch" }],
+      cc: [],
+      bcc: [],
+      subject: "Besprechung",
+      bodyHtml: "<p>Hoi Nora</p>",
+    });
+    const sendAt = Date.now() + 60_000;
+    await expect(api.draftSend(draft.id, sendAt)).resolves.toBe(sendAt);
+    await expect(api.draftSave({ id: draft.id, accountId: 1, to: [], cc: [], bcc: [], subject: "Änderung", bodyHtml: "" })).rejects.toThrow(/eingefroren|lässt sich nicht mehr ändern/);
+    const restored = await api.draftCancelSend(draft.id);
+    expect(restored.sendAt).toBeNull();
+    await expect(api.draftSave({ id: draft.id, accountId: 1, to: [], cc: [], bcc: [], subject: "Änderung", bodyHtml: "" })).resolves.toMatchObject({ subject: "Änderung" });
+  });
+
+  it("stores and reports a permanent send failure with the server reason", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = createMockApi({ latency: 0 });
+      const events: StokeEvent[] = [];
+      await api.onEvent((event) => events.push(event));
+      const draft = await api.draftCreate("new", 1, null);
+      await api.draftSave({
+        id: draft.id,
+        accountId: 1,
+        to: [{ name: "Nora Aebi", email: "nora@ruderclub-see.ch" }],
+        cc: [],
+        bcc: [],
+        subject: "Besprechung",
+        bodyHtml: "<p>Hoi Nora</p>",
+      });
+      api.failNextSend("550 Empfänger unbekannt.");
+      const leavesAt = await api.draftSend(draft.id, Date.now() + 100);
+      await vi.advanceTimersByTimeAsync(110);
+      expect(await api.draftGet(draft.id)).toMatchObject({ sendAt: null, sendError: "550 Empfänger unbekannt." });
+      expect(events.find((event) => event.type === "opFailed")).toMatchObject({
+        message: expect.stringContaining("550 Empfänger unbekannt."),
+      });
+      expect(leavesAt).toBeGreaterThan(Date.now() - 110);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("prefills replies with recipient, subject and quote", async () => {

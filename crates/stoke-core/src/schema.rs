@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -401,6 +401,10 @@ UPDATE activity SET accounts = json_array(account_id)
   WHERE kind <> 'mail' AND account_id IS NOT NULL;
 "#;
 
+const V4: &str = r#"
+ALTER TABLE drafts ADD COLUMN send_error TEXT;
+"#;
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
@@ -539,5 +543,30 @@ mod tests {
         assert_eq!(contact.kind, crate::ActivityKind::Contact);
         assert!(contact.account_ids.is_empty());
         assert_eq!(store.activity_list_scoped(10, &[1]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn v4_adds_a_nullable_send_error_to_existing_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(super::V1).unwrap();
+            conn.execute_batch(super::V2).unwrap();
+            conn.execute_batch(super::V3).unwrap();
+            conn.pragma_update(None, "user_version", 3).unwrap();
+            conn.execute_batch(
+                "INSERT INTO accounts (id, name, email, display_name, imap_host, imap_port,
+                   imap_security, imap_username, smtp_host, smtp_port, smtp_security,
+                   smtp_username, created_at)
+                 VALUES (1, 'a', 'a@example.org', 'A', 'h', 993, 'tls', 'u', 'h', 465, 'tls', 'u', 0);
+                 INSERT INTO drafts (id, account_id, mode, origin, message_id_header, created_at, updated_at)
+                 VALUES (1, 1, 'new', 'user', '<x@example.org>', 0, 0);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), super::SCHEMA_VERSION);
+        assert_eq!(store.draft_get(1).unwrap().send_error, None);
     }
 }

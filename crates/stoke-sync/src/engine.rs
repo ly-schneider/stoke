@@ -1153,10 +1153,11 @@ impl<C: Connector, M: Mailer> Worker<C, M> {
                     if let Some(marker) = done.sent_marker {
                         let _ = tokio::fs::remove_file(marker).await;
                     }
-                    if let Some(draft_id) = done.sent_draft {
+                    if let Some((draft_id, attachment_paths)) = done.sent_draft {
                         cx.emit(SyncEvent::MessageSent {
                             account_id: acc,
                             draft_id,
+                            attachment_paths,
                         });
                     }
                     self.sync_soon.extend(done.sync_folders);
@@ -1171,6 +1172,21 @@ impl<C: Connector, M: Mailer> Worker<C, M> {
                     })
                     .await?;
                     if let FailOutcome::RolledBack { .. } = outcome {
+                        if op.kind() == OpKind::Send {
+                            // The op is over; a new send of the draft is a new op.
+                            let marker = crate::sync::ops::sending_marker(
+                                &inner.cache_dir,
+                                op_id,
+                                op.created_at,
+                            );
+                            let _ = tokio::fs::remove_file(marker).await;
+                            let temporary = crate::sync::ops::sent_marker_temp(
+                                &inner.cache_dir,
+                                op_id,
+                                op.created_at,
+                            );
+                            let _ = tokio::fs::remove_file(temporary).await;
+                        }
                         cx.emit(SyncEvent::OpFailed {
                             account_id: acc,
                             op_id,

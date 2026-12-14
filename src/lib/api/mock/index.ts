@@ -66,6 +66,8 @@ export interface MockApi extends StokeApi {
   setAccountState(accountId: Id, state: AccountState): void;
   /** The next thread action is applied locally, then fails on the "server" and is rolled back. */
   failNextAction(message: string): void;
+  /** Makes the next queued send fail with a server reason. */
+  failNextSend(message: string): void;
   /** Releases the mail of a fresh database in batches, newest first, like a first sync. */
   startFirstSync(): void;
 }
@@ -89,6 +91,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
   const latency = options.latency ?? 0;
   const s = createFixtures(options.now ?? Date.now());
   const hidden = new Set<Id>();
+  const pendingSends = new Map<Id, ReturnType<typeof setTimeout>>();
   if (options.scenario === "firstrun") {
     s.accounts.forEach((a) => hidden.add(a.id));
     s.spark.accounts.forEach((a) => (a.alreadyAdded = false));
@@ -406,10 +409,22 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     }
   }
 
+  function ensureEditable(d: Draft) {
+    if (d.sendAt !== null) throw new ApiError("Dieser Entwurf wird gesendet und lässt sich nicht mehr ändern. Nimm das Senden zuerst zurück.");
+  }
+
   function sendDraft(id: Id) {
     const d = s.drafts.get(id);
     const m = s.messages.get(id);
     if (!d || !m) return;
+    const failure = nextSendFailure;
+    nextSendFailure = null;
+    if (failure) {
+      writeDraft({ ...d, sendAt: null, sendError: failure, updatedAt: Date.now() });
+      emit({ type: "opFailed", accountId: d.accountId, message: `Senden fehlgeschlagen, die Nachricht liegt wieder bei den Entwürfen: ${failure}` });
+      mailChanged(d.accountId);
+      return;
+    }
     m.draft = false;
     m.seen = true;
     m.folderId = folderOf(d.accountId, "sent").id;
@@ -427,6 +442,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
   // Undo for the user's own actions. Not listed in activityList, but activityUndo accepts the ids.
   const undoStack = new Map<Id, () => void>();
   let nextFailure: string | null = null;
+  let nextSendFailure: string | null = null;
 
   const attachPool: [string, string, number][] = [
     ["Offerte-2027.pdf", "application/pdf", 182_000],
@@ -841,6 +857,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
         attachments,
         updatedAt: now,
         sendAt: null,
+        sendError: null,
       };
       s.messages.set(id, {
         id,
@@ -883,8 +900,10 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     async draftSave(input) {
       const d = s.drafts.get(input.id);
       if (!d) throw new ApiError("Entwurf nicht gefunden.");
+      ensureEditable(d);
       account(input.accountId);
       const next: Draft = { ...d, ...input, updatedAt: Date.now() };
+      next.sendError = null;
       writeDraft(next);
       mailChanged(next.accountId, d.accountId);
       return next;
@@ -893,6 +912,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     async draftDelete(id) {
       const d = s.drafts.get(id);
       if (!d) return;
+      ensureEditable(d);
       const m = s.messages.get(id);
       s.drafts.delete(id);
       s.messages.delete(id);
@@ -903,6 +923,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     async draftAttach(id) {
       const d = s.drafts.get(id);
       if (!d) throw new ApiError("Entwurf nicht gefunden.");
+      ensureEditable(d);
       const [filename, mime, size] = attachPool[attachCounter++ % attachPool.length];
       const next = { ...d, attachments: [...d.attachments, { id: s.nextId++, filename, mime, size }], updatedAt: Date.now() };
       writeDraft(next);
@@ -912,6 +933,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     async draftDetach(id, attachmentId) {
       const d = s.drafts.get(id);
       if (!d) throw new ApiError("Entwurf nicht gefunden.");
+      ensureEditable(d);
       const next = { ...d, attachments: d.attachments.filter((a) => a.id !== attachmentId), updatedAt: Date.now() };
       writeDraft(next);
       return next;
@@ -921,16 +943,36 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       const d = s.drafts.get(id);
       const m = s.messages.get(id);
       if (!d || !m) throw new ApiError("Entwurf nicht gefunden.");
+      ensureEditable(d);
       if (d.to.length + d.cc.length + d.bcc.length === 0) throw new ApiError("Füge mindestens einen Empfänger hinzu.");
       const bad = [...d.to, ...d.cc, ...d.bcc].find((a) => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(a.email));
       if (bad) throw new ApiError(`«${bad.email}» ist keine gültige Adresse.`);
-      if (sendAt === null) {
+      const leavesAt = sendAt ?? Date.now() + s.settings.general.undoSendSeconds * 1000;
+      writeDraft({ ...d, sendAt: leavesAt, sendError: null });
+      if (leavesAt <= Date.now()) {
         sendDraft(id);
-        return;
+      } else {
+        pendingSends.set(id, setTimeout(() => {
+          pendingSends.delete(id);
+          sendDraft(id);
+        }, Math.max(0, Math.min(leavesAt - Date.now(), 2 ** 31 - 1))));
       }
-      writeDraft({ ...d, sendAt });
-      setTimeout(() => sendDraft(id), Math.max(0, Math.min(sendAt - Date.now(), 2 ** 31 - 1)));
       mailChanged(d.accountId);
+      return leavesAt;
+    },
+
+    async draftCancelSend(id) {
+      const d = s.drafts.get(id);
+      if (!d) throw new ApiError("Entwurf nicht gefunden.");
+      if (d.sendAt === null) throw new ApiError("Dieser Entwurf wird nicht gesendet.");
+      if (d.sendAt <= Date.now()) throw new ApiError("Dieser Entwurf wird bereits gesendet.");
+      const timer = pendingSends.get(id);
+      if (timer) clearTimeout(timer);
+      pendingSends.delete(id);
+      const restored = { ...d, sendAt: null, sendError: null, updatedAt: Date.now() };
+      writeDraft(restored);
+      mailChanged(d.accountId);
+      return restored;
     },
 
     async aiModels() {
@@ -1136,6 +1178,10 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
 
     failNextAction(message) {
       nextFailure = message;
+    },
+
+    failNextSend(message) {
+      nextSendFailure = message;
     },
 
     startFirstSync() {

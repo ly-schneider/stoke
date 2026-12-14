@@ -263,8 +263,18 @@ impl Fixture {
             .draft_create(ComposeMode::New, Some(verein.id), None, Origin::User)
             .unwrap()
             .id;
+        // As the app creates it: the quote is the visible text of the original.
         let privat_draft = store
-            .draft_create(ComposeMode::Reply, None, Some(velo_message), Origin::User)
+            .draft_create_with(
+                ComposeMode::Reply,
+                None,
+                Some(velo_message),
+                &stoke_core::DraftFields {
+                    source_text: Some("Text zu Velotour am Samstag".into()),
+                    ..Default::default()
+                },
+                Origin::User,
+            )
             .unwrap()
             .id;
         let secret_rule = store

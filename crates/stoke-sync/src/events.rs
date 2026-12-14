@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use stoke_core::OpKind;
 use stoke_core::types::{AccountState, FolderRole, Id};
 
@@ -28,5 +30,9 @@ pub enum SyncEvent {
         error: String,
     },
     /// A draft went out over SMTP.
-    MessageSent { account_id: Id, draft_id: Id },
+    MessageSent {
+        account_id: Id,
+        draft_id: Id,
+        attachment_paths: Vec<PathBuf>,
+    },
 }

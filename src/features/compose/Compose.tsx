@@ -38,6 +38,7 @@ import { invalidateMail, keys, queryClient, useAccounts, useSettings } from "../
 import { toast, ui } from "../../lib/store";
 import { MailFrame } from "../mail/MailFrame";
 import { htmlToText, isBlank, sanitizeComposeHtml, splitQuote, textToHtml } from "./composeHtml";
+import { cancelDraftSend, openDraft } from "./openCompose";
 import { RecipientField } from "./RecipientField";
 
 const TITLES: Record<ComposeMode, string> = {
@@ -63,6 +64,19 @@ const IMPROVE_DONE: Record<RewriteStyle, string> = {
 };
 
 type SaveState = "idle" | "saving" | "saved" | "error";
+
+async function takeBackAndReopen(id: Id) {
+  try {
+    const draft = await cancelDraftSend(id);
+    if (!draft) return;
+    queryClient.setQueryData(keys.draft(id), draft);
+    invalidateMail();
+    toast("Senden zurückgenommen");
+    await openDraft(id);
+  } catch (err) {
+    toast(errorMessage(err), { tone: "danger" });
+  }
+}
 
 function sendLaterOptions(now = new Date()) {
   const at = (days: number, hour: number) => {
@@ -138,6 +152,8 @@ export function Compose({ draftId }: { draftId: Id }) {
   const [rewrite, setRewrite] = useState<{ style: RewriteStyle; text: string } | null>(null);
   const [rewriting, setRewriting] = useState(false);
   const [sending, setSending] = useState(false);
+  const sendInProgress = useRef(false);
+  const takingBackInCompose = useRef(false);
 
   const editor = useRef<HTMLDivElement>(null);
   const savedRange = useRef<Range | null>(null);
@@ -195,26 +211,38 @@ export function Compose({ draftId }: { draftId: Id }) {
 
   const bodyHtml = () => (editor.current?.innerHTML ?? "") + fields.current.quote;
 
-  const save = useCallback(async () => {
+  const save = useCallback(async (): Promise<void> => {
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
-    const f = fields.current;
-    if (!dirty.current || f.accountId === null) return pending.current;
-    dirty.current = false;
-    setSaveState("saving");
-    const run = api
-      .draftSave({ id: draftId, accountId: f.accountId, to: f.to, cc: f.cc, bcc: f.bcc, subject: f.subject, bodyHtml: bodyHtml() })
-      .then((saved) => {
-        queryClient.setQueryData(keys.draft(draftId), saved);
-        setSaveState((s) => (dirty.current ? s : "saved"));
-      })
-      .catch((err) => {
-        dirty.current = true;
-        setSaveState("error");
-        toast(errorMessage(err), { tone: "danger" });
-      });
-    pending.current = run;
-    return run;
+    if (pending.current) {
+      const inFlight = pending.current;
+      return inFlight.then(() => (dirty.current ? save() : undefined));
+    }
+    if (!dirty.current) return;
+    const run = async () => {
+      while (dirty.current) {
+        const f = fields.current;
+        if (f.accountId === null) return;
+        const body = bodyHtml();
+        dirty.current = false;
+        setSaveState("saving");
+        try {
+          const saved = await api.draftSave({ id: draftId, accountId: f.accountId, to: f.to, cc: f.cc, bcc: f.bcc, subject: f.subject, bodyHtml: body });
+          queryClient.setQueryData(keys.draft(draftId), saved);
+          setDraft(saved);
+          setSaveState((s) => (dirty.current ? s : "saved"));
+        } catch (err) {
+          dirty.current = true;
+          setSaveState("error");
+          throw err;
+        }
+      }
+    };
+    const promise = run().finally(() => {
+      if (pending.current === promise) pending.current = null;
+    });
+    pending.current = promise;
+    return promise;
   }, [draftId]);
 
   const touch = useCallback(() => {
@@ -222,7 +250,7 @@ export function Compose({ draftId }: { draftId: Id }) {
     edited.current = true;
     setSaveState((s) => (s === "saving" ? s : "idle"));
     if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => void save(), 700);
+    timer.current = setTimeout(() => void save().catch(() => undefined), 700);
   }, [save]);
 
   // Field changes go through the same debounce as typing. Comparing snapshots
@@ -262,8 +290,12 @@ export function Compose({ draftId }: { draftId: Id }) {
       return;
     }
     const hadChanges = dirty.current;
+    try {
+      await save();
+    } catch {
+      return;
+    }
     ui.set({ compose: null });
-    await save();
     if (hadChanges) toast("Als Entwurf gespeichert");
   };
 
@@ -280,17 +312,52 @@ export function Compose({ draftId }: { draftId: Id }) {
   };
 
   const send = async (sendAt: number | null) => {
-    if (sending) return;
+    if (sendInProgress.current || draft?.sendAt !== null && draft?.sendAt !== undefined) return;
+    sendInProgress.current = true;
     setSending(true);
     dirty.current = true;
-    await save();
     try {
-      await api.draftSend(draftId, sendAt);
+      await save();
+      const leavesAt = await api.draftSend(draftId, sendAt);
+      queryClient.setQueryData<Draft>(keys.draft(draftId), (current) => current ? { ...current, sendAt: leavesAt } : current);
       ui.set({ compose: null });
-      toast(sendAt ? `Wird ${futureTime(sendAt)} gesendet` : "Gesendet");
+      invalidateMail();
+      const remaining = Math.max(0, leavesAt - Date.now());
+      if (sendAt !== null) {
+        toast(`Wird ${futureTime(leavesAt)} gesendet`, {
+          action: { label: "Zurücknehmen", run: () => void takeBackAndReopen(draftId) },
+        });
+      } else if (remaining > 0) {
+        toast("Wird gesendet", {
+          durationMs: remaining,
+          action: { label: "Rückgängig", run: () => void takeBackAndReopen(draftId) },
+        });
+      } else {
+        toast("Wird gesendet");
+      }
     } catch (err) {
       toast(errorMessage(err), { tone: "danger" });
+      sendInProgress.current = false;
       setSending(false);
+    }
+  };
+
+  const queued = draft?.sendAt !== null && draft?.sendAt !== undefined;
+  const locked = queued || sending;
+  const takeBack = async () => {
+    if (!queued || takingBackInCompose.current) return;
+    takingBackInCompose.current = true;
+    try {
+      const restored = await cancelDraftSend(draftId);
+      if (!restored) return;
+      queryClient.setQueryData(keys.draft(draftId), restored);
+      setDraft(restored);
+      invalidateMail();
+      toast("Senden zurückgenommen");
+    } catch (err) {
+      toast(errorMessage(err), { tone: "danger" });
+    } finally {
+      takingBackInCompose.current = false;
     }
   };
 
@@ -355,7 +422,7 @@ export function Compose({ draftId }: { draftId: Id }) {
       <div
         className="flex min-h-0 flex-1 flex-col"
         onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+          if (!locked && e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
             void send(null);
           }
@@ -390,6 +457,20 @@ export function Compose({ draftId }: { draftId: Id }) {
         </header>
 
         <div className="shrink-0 px-6">
+          {queued && draft && (
+            <div className="mb-2 flex min-h-10 items-center gap-3 rounded-row bg-pane px-4 text-small text-ink-secondary">
+              <ClockIcon size={16} />
+              <span className="flex-1">Wird {futureTime(draft.sendAt!)} gesendet.</span>
+              <Button size="sm" variant="soft" onClick={() => void takeBack()}>Senden zurücknehmen</Button>
+            </div>
+          )}
+          {draft?.sendError && (
+            <div role="alert" className="mb-3 flex items-start gap-2 rounded-row bg-danger-bg px-4 py-3 text-small text-danger">
+              <WarningCircleIcon size={15} className="mt-0.5 shrink-0" />
+              <span>Senden fehlgeschlagen: {draft.sendError}</span>
+            </div>
+          )}
+          <fieldset disabled={locked} className="m-0 min-w-0 border-0 p-0">
           <FieldRow label="Von">
             <Menu
               width={300}
@@ -463,9 +544,11 @@ export function Compose({ draftId }: { draftId: Id }) {
               aria-label="Betreff"
               value={subject}
               onChange={(e) => setSubject(e.target.value)}
+              disabled={locked}
               className="h-10 min-w-0 flex-1 bg-transparent text-body font-semibold text-ink-primary outline-none"
             />
           </FieldRow>
+          </fieldset>
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-6 pt-3 pb-4">
@@ -501,7 +584,9 @@ export function Compose({ draftId }: { draftId: Id }) {
             role="textbox"
             aria-multiline="true"
             aria-label="Nachricht"
-            contentEditable
+            contentEditable={!locked}
+            aria-readonly={locked}
+            onBeforeInput={(e) => { if (locked) e.preventDefault(); }}
             suppressContentEditableWarning
             onInput={touch}
             onKeyUp={rememberSelection}
@@ -541,6 +626,7 @@ export function Compose({ draftId }: { draftId: Id }) {
                     type="button"
                     aria-label={`${a.filename} entfernen`}
                     onClick={() => void detach(a.id)}
+                    disabled={locked}
                     className="text-ink-tertiary hover:text-ink-primary"
                   >
                     <XIcon size={12} />
@@ -585,12 +671,13 @@ export function Compose({ draftId }: { draftId: Id }) {
         )}
 
         <footer className="flex h-[68px] shrink-0 items-center gap-1 pr-4 pl-3.5">
-          <IconButton icon={TextAaIcon} label="Format" variant="ghost" active={showFormat} onClick={() => setShowFormat((v) => !v)} />
-          <IconButton icon={PaperclipIcon} label="Anhang hinzufügen" variant="ghost" onClick={() => void attach()} />
+          <IconButton icon={TextAaIcon} label="Format" variant="ghost" active={showFormat} disabled={locked} onClick={() => setShowFormat((v) => !v)} />
+          <IconButton icon={PaperclipIcon} label="Anhang hinzufügen" variant="ghost" disabled={locked} onClick={() => void attach()} />
           <IconButton
             icon={LinkIcon}
             label="Link einfügen"
             variant="ghost"
+            disabled={locked}
             onMouseDown={(e) => {
               e.preventDefault();
               rememberSelection();
@@ -623,13 +710,13 @@ export function Compose({ draftId }: { draftId: Id }) {
             </Menu>
           )}
           <div className="flex-1" />
-          <IconButton icon={TrashIcon} label="Entwurf verwerfen" variant="ghost" onClick={() => void discard()} />
+          <IconButton icon={TrashIcon} label="Entwurf verwerfen" variant="ghost" disabled={locked} onClick={() => void discard()} />
           <Menu
             side="top"
             align="end"
             width={250}
             trigger={(p) => (
-              <Button {...p} variant="ghost" icon={ClockIcon}>
+              <Button {...p} variant="ghost" icon={ClockIcon} disabled={locked}>
                 Später senden
               </Button>
             )}
@@ -641,7 +728,7 @@ export function Compose({ draftId }: { draftId: Id }) {
               </MenuItem>
             ))}
           </Menu>
-          <Button variant="primary" className="ml-0.5 pr-[10px]!" disabled={sending} hint="⌘↵" onClick={() => void send(null)}>
+          <Button variant="primary" className="ml-0.5 pr-[10px]!" disabled={locked} hint="⌘↵" onClick={() => void send(null)}>
             Senden
           </Button>
         </footer>

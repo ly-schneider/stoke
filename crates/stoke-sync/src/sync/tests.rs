@@ -670,12 +670,43 @@ async fn rejected_send_rolls_back_and_keeps_the_draft() {
     assert_eq!(ran.len(), 1);
     assert!(ran[0].1.is_err());
     let op = h.store.ops_list(Some(h.account.id), None, 10).unwrap();
+    let failed = op
+        .iter()
+        .find(|o| o.kind() == OpKind::Send)
+        .expect("send op retained for its failure reason");
+    assert_eq!(failed.status, stoke_core::OpStatus::Failed);
     assert!(
-        op.iter()
-            .any(|o| o.kind() == OpKind::Send && o.status == stoke_core::OpStatus::Failed)
+        failed
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("550 Mailbox unavailable")
     );
     let draft = h.store.draft_get(id).unwrap();
     assert_eq!(draft.send_at, None);
+    assert_eq!(draft.subject, "Bewerbung");
+    h.store
+        .draft_save(
+            &DraftInput {
+                id,
+                account_id: draft.account_id,
+                to: draft.to,
+                cc: draft.cc,
+                bcc: draft.bcc,
+                subject: "Bewerbung aktualisiert".into(),
+                body_html: draft.body_html,
+            },
+            stoke_core::types::Actor::User,
+        )
+        .unwrap();
+    assert_eq!(
+        h.store.draft_get(id).unwrap().subject,
+        "Bewerbung aktualisiert"
+    );
+    assert!(
+        mailer.sent().is_empty(),
+        "a refusal delivered to no recipients"
+    );
     assert!(h.server.uids("Gesendet").is_empty());
 }
 
@@ -690,7 +721,7 @@ async fn a_send_marker_prevents_a_second_smtp_delivery() {
     let op = h.store.ops_claim_next(h.account.id).unwrap().unwrap();
     assert_eq!(op.id, op_id);
     let cache = tempfile::tempdir().unwrap();
-    let marker = cache.path().join("outbox").join(format!("op-{op_id}.eml"));
+    let marker = super::ops::sent_marker(cache.path(), op_id, op.created_at);
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(
         &marker,
@@ -709,9 +740,178 @@ async fn a_send_marker_prevents_a_second_smtp_delivery() {
     };
     let done = execute(&env, &mut s, &op).await.unwrap();
     assert!(mailer.sent().is_empty(), "not sent again");
-    assert_eq!(done.sent_draft, Some(id));
+    assert_eq!(done.sent_draft, Some((id, Vec::new())));
     assert_eq!(done.sent_marker.as_deref(), Some(marker.as_path()));
     assert_eq!(h.server.uids("Gesendet"), vec![1]);
+}
+
+#[tokio::test]
+async fn a_stale_marker_for_a_reused_op_id_does_not_block_a_new_send() {
+    let h = Harness::new(ALL_CAPS);
+    let mut s = h.session().await;
+    h.sync_folder_list(&mut s).await;
+    let id = draft_with(&h, "Neuer Vorgang").await;
+    drain(&h, &mut s, &FakeMailer::default()).await;
+    let op_id = h.store.ops_enqueue_send(id, None).unwrap();
+    let op = h.store.ops_claim_next(h.account.id).unwrap().unwrap();
+    assert_eq!(op.id, op_id);
+    let cache = tempfile::tempdir().unwrap();
+    let stale = super::ops::sent_marker(cache.path(), op_id, op.created_at - 1);
+    std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    std::fs::write(stale, b"old send marker").unwrap();
+    let mailer = FakeMailer::default();
+    let password = Secret::new(PASSWORD);
+    let cx = h.cx();
+    let env = OpEnv {
+        cx: &cx,
+        mailer: &mailer,
+        account: &h.account,
+        password: &password,
+        cache_dir: cache.path(),
+    };
+    let done = execute(&env, &mut s, &op).await.unwrap();
+    assert_eq!(mailer.sent().len(), 1);
+    assert_eq!(done.sent_draft.as_ref().map(|(draft, _)| *draft), Some(id));
+}
+
+#[tokio::test]
+async fn a_legacy_sent_marker_for_the_same_message_is_filed_without_resending() {
+    let h = Harness::new(ALL_CAPS);
+    let mut s = h.session().await;
+    h.sync_folder_list(&mut s).await;
+    let id = draft_with(&h, "Legacy").await;
+    drain(&h, &mut s, &FakeMailer::default()).await;
+    let op_id = h.store.ops_enqueue_send(id, None).unwrap();
+    let op = h.store.ops_claim_next(h.account.id).unwrap().unwrap();
+    assert_eq!(op.id, op_id);
+    let cache = tempfile::tempdir().unwrap();
+    let rec = h.store.draft_record(id).unwrap();
+    let legacy = cache.path().join("outbox").join(format!("op-{op_id}.eml"));
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    std::fs::write(
+        &legacy,
+        format!(
+            "From: acc@example.org\r\nTo: juerg@example.org\r\nMessage-ID: <{}>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nGrüezi\r\n",
+            rec.message_id_header
+        ),
+    )
+    .unwrap();
+    let mailer = FakeMailer::default();
+    let password = Secret::new(PASSWORD);
+    let cx = h.cx();
+    let env = OpEnv {
+        cx: &cx,
+        mailer: &mailer,
+        account: &h.account,
+        password: &password,
+        cache_dir: cache.path(),
+    };
+    let done = execute(&env, &mut s, &op).await.unwrap();
+    assert!(
+        mailer.sent().is_empty(),
+        "the old accepted send is not repeated"
+    );
+    assert_eq!(done.sent_draft.as_ref().map(|(draft, _)| *draft), Some(id));
+    assert_eq!(done.sent_marker.as_deref(), Some(legacy.as_path()));
+}
+
+#[tokio::test]
+async fn a_lost_answer_after_the_handover_is_never_retried() {
+    let h = Harness::new(ALL_CAPS);
+    let mut s = h.session().await;
+    h.sync_folder_list(&mut s).await;
+    let id = draft_with(&h, "Vielleicht").await;
+    drain(&h, &mut s, &FakeMailer::default()).await;
+    h.store.ops_enqueue_send(id, None).unwrap();
+    let mailer = FakeMailer::default();
+    *mailer.lose_answer.lock().unwrap() = true;
+    let ran = drain(&h, &mut s, &mailer).await;
+    assert_eq!(ran.len(), 1, "one attempt, no retry: {ran:?}");
+    let err = ran[0].1.as_ref().unwrap_err();
+    assert!(err.contains("unklar"), "{err}");
+    assert_eq!(mailer.sent().len(), 1);
+    let op = h.store.ops_list(Some(h.account.id), None, 10).unwrap();
+    assert!(
+        op.iter()
+            .any(|o| o.kind() == OpKind::Send && o.status == stoke_core::OpStatus::Failed)
+    );
+    let failed = op.iter().find(|o| o.kind() == OpKind::Send).unwrap();
+    assert!(failed.error.as_deref().unwrap().contains("unklar"));
+    assert_eq!(
+        h.store.draft_get(id).unwrap().send_at,
+        None,
+        "back in Drafts"
+    );
+    assert!(h.server.uids("Gesendet").is_empty());
+    let ran_again = drain(&h, &mut s, &mailer).await;
+    assert!(ran_again.is_empty(), "the permanent failure is not retried");
+    assert_eq!(
+        mailer.sent().len(),
+        1,
+        "the uncertain handover is not duplicated"
+    );
+}
+
+#[tokio::test]
+async fn a_handover_cut_short_by_a_restart_is_not_sent_again() {
+    let h = Harness::new(ALL_CAPS);
+    let mut s = h.session().await;
+    h.sync_folder_list(&mut s).await;
+    let id = draft_with(&h, "Neustart").await;
+    drain(&h, &mut s, &FakeMailer::default()).await;
+    let op_id = h.store.ops_enqueue_send(id, None).unwrap();
+    let op = h.store.ops_claim_next(h.account.id).unwrap().unwrap();
+    assert_eq!(op.id, op_id);
+    let cache = tempfile::tempdir().unwrap();
+    let sending = cache
+        .path()
+        .join("outbox")
+        .join(format!("op-{op_id}.sending"));
+    std::fs::create_dir_all(sending.parent().unwrap()).unwrap();
+    std::fs::write(&sending, b"").unwrap();
+    let mailer = FakeMailer::default();
+    let password = Secret::new(PASSWORD);
+    let cx = h.cx();
+    let env = OpEnv {
+        cx: &cx,
+        mailer: &mailer,
+        account: &h.account,
+        password: &password,
+        cache_dir: cache.path(),
+    };
+    let err = execute(&env, &mut s, &op).await.unwrap_err();
+    assert!(matches!(err, Error::SendUnclear));
+    assert!(err.is_permanent());
+    assert!(mailer.sent().is_empty(), "not handed over a second time");
+}
+
+#[tokio::test]
+async fn a_failed_attempt_before_the_handover_leaves_no_marker() {
+    let h = Harness::new(ALL_CAPS);
+    let mut s = h.session().await;
+    h.sync_folder_list(&mut s).await;
+    let id = draft_with(&h, "Abgelehnt").await;
+    drain(&h, &mut s, &FakeMailer::default()).await;
+    let op_id = h.store.ops_enqueue_send(id, None).unwrap();
+    let op = h.store.ops_claim_next(h.account.id).unwrap().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mailer = FakeMailer::default();
+    *mailer.reject.lock().unwrap() = Some("550 Unbekannter Empfänger".into());
+    let password = Secret::new(PASSWORD);
+    let cx = h.cx();
+    let env = OpEnv {
+        cx: &cx,
+        mailer: &mailer,
+        account: &h.account,
+        password: &password,
+        cache_dir: cache.path(),
+    };
+    let err = execute(&env, &mut s, &op).await.unwrap_err();
+    assert!(
+        err.to_string().contains("550 Unbekannter Empfänger"),
+        "{err}"
+    );
+    assert!(!super::ops::sending_marker(cache.path(), op_id, op.created_at).exists());
 }
 
 #[tokio::test]

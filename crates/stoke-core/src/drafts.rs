@@ -5,6 +5,10 @@
 //! mirrored into the table on ingest (`dirty = 0`), so the drafts view lists the table alone
 //! and nothing appears twice. Each draft has a Message-ID (stored without angle brackets) that
 //! the sync engine must put in the MIME it appends; that is how server copies are matched.
+//!
+//! From `ops_enqueue_send` until the mail left or the send was taken back, a draft is frozen:
+//! every change to it is refused for every origin, in the same transaction that looks at the
+//! queue. What leaves is what the owner saw when pressing "Senden".
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -22,8 +26,7 @@ use crate::types::{
     Address, ComposeMode, Draft, DraftAttachment, DraftInput, DraftOrigin, Id, Origin,
 };
 use crate::util::{
-    email_domain, html_to_text, normalize_email, parse_message_id, strip_subject_prefixes,
-    text_to_html,
+    email_domain, normalize_email, parse_message_id, strip_subject_prefixes, text_to_html,
 };
 
 /// A file to attach. The app copies it somewhere stable first; the store keeps the path.
@@ -81,8 +84,32 @@ pub(crate) struct DraftSnapshot {
     pub attachments: Vec<NewDraftAttachment>,
 }
 
+/// SQL for "a send op for this draft is waiting or running"; `{draft}` is the id expression.
+fn sending_sql(draft: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM ops WHERE kind = 'send' AND status IN ('pending', 'running')
+           AND json_extract(payload, '$.draftId') = {draft})"
+    )
+}
+
+pub(crate) fn is_sending(conn: &Connection, draft_id: Id) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(&format!("SELECT {}", sending_sql("?1")))?
+        .query_row([draft_id], |r| r.get(0))?)
+}
+
+/// Refuses changes to a draft that is queued for sending.
+pub(crate) fn ensure_editable(conn: &Connection, draft_id: Id) -> Result<()> {
+    if is_sending(conn, draft_id)? {
+        return Err(Error::invalid(
+            "Dieser Entwurf wird gesendet und lässt sich nicht mehr ändern. Nimm das Senden zuerst zurück.",
+        ));
+    }
+    Ok(())
+}
+
 const DRAFT_COLS: &str = "id, account_id, mode, source_message_id, to_json, cc_json, bcc_json, \
-     subject, body_html, origin, updated_at, send_at";
+     subject, body_html, origin, updated_at, send_at, send_error";
 
 fn json_addrs(s: &str) -> Vec<Address> {
     serde_json::from_str(s).unwrap_or_default()
@@ -107,6 +134,7 @@ pub(crate) fn draft_get(conn: &Connection, id: Id) -> Result<Draft> {
                 attachments: Vec::new(),
                 updated_at: r.get(10)?,
                 send_at: r.get(11)?,
+                send_error: r.get(12)?,
             })
         })
         .or_not_found("Entwurf", id)?;
@@ -478,10 +506,13 @@ pub(crate) fn refresh_server_draft_body(
     message_id: Id,
     body: &BodyInput,
 ) -> Result<()> {
-    conn.prepare_cached(
-        "UPDATE drafts SET body_html = ?2 WHERE server_message_id = ?1 AND dirty = 0",
-    )?
-    .execute(params![message_id, body_as_html(body)])?;
+    let sql = format!(
+        "UPDATE drafts SET body_html = ?2 WHERE server_message_id = ?1 AND dirty = 0
+           AND NOT {}",
+        sending_sql("drafts.id")
+    );
+    conn.prepare_cached(&sql)?
+        .execute(params![message_id, body_as_html(body)])?;
     Ok(())
 }
 
@@ -489,8 +520,11 @@ pub(crate) fn refresh_server_draft_body(
 /// threads whose draft marker may change.
 pub(crate) fn on_server_copies_deleted(conn: &Connection, message_ids: &[Id]) -> Result<Vec<Id>> {
     let mut threads = Vec::new();
-    let mut find =
-        conn.prepare_cached("SELECT id FROM drafts WHERE server_message_id = ?1 AND dirty = 0")?;
+    let sql = format!(
+        "SELECT id FROM drafts WHERE server_message_id = ?1 AND dirty = 0 AND NOT {}",
+        sending_sql("drafts.id")
+    );
+    let mut find = conn.prepare_cached(&sql)?;
     for m in message_ids {
         let ids: Vec<Id> = find
             .query_map([m], |r| r.get(0))?
@@ -598,14 +632,6 @@ pub(crate) fn on_sent(conn: &Connection, draft_id: Id, origin: Origin, now: i64)
     Ok(())
 }
 
-fn quote(rec: &queries::MessageRecord) -> String {
-    match (&rec.text, &rec.html) {
-        (Some(t), _) if !t.trim().is_empty() => text_to_html(t),
-        (_, Some(h)) => text_to_html(&html_to_text(h)),
-        _ => String::new(),
-    }
-}
-
 fn display(a: &Address) -> String {
     match &a.name {
         Some(n) => format!("{n} <{}>", a.email),
@@ -637,6 +663,10 @@ pub struct DraftFields {
     pub body_html: Option<String>,
     /// Leaves out the prefilled quote or forwarded message.
     pub drop_quote: bool,
+    /// What a reader sees of the source message (`stoke_privacy::visible_text`), for the quote
+    /// of a reply and the body of a forward. Without it they stay empty: the store never
+    /// quotes stored mail itself, which may hold text hidden from the reader.
+    pub source_text: Option<String>,
 }
 
 impl DraftFields {
@@ -686,6 +716,11 @@ fn create(
     let mut body = String::new();
     let mut in_reply_to = None;
     let mut refs = Vec::new();
+    let quoted = fields
+        .and_then(|f| f.source_text.as_deref())
+        .filter(|t| !t.trim().is_empty())
+        .map(text_to_html)
+        .unwrap_or_default();
     if let Some(src) = &source {
         let base = strip_subject_prefixes(&src.subject).0.to_owned();
         let from_me = normalize_email(&src.from.email) == own;
@@ -705,10 +740,9 @@ fn create(
                 in_reply_to = src.message_id_header.clone();
                 refs = src.references.clone();
                 refs.extend(src.message_id_header.clone());
-                let q = quote(src);
-                if !q.is_empty() {
+                if !quoted.is_empty() {
                     body = format!(
-                        "<p><br></p><blockquote type=\"cite\"><p>{} schrieb:</p>{q}</blockquote>",
+                        "<p><br></p><blockquote type=\"cite\"><p>{} schrieb:</p>{quoted}</blockquote>",
                         crate::util::escape_html(
                             src.from.name.as_deref().unwrap_or(&src.from.email)
                         )
@@ -723,7 +757,7 @@ fn create(
                     crate::util::escape_html(&display(&src.from)),
                     crate::util::escape_html(&src.subject),
                     crate::util::escape_html(&recipients.join(", ")),
-                    quote(src)
+                    quoted
                 );
             }
             ComposeMode::New => {}
@@ -888,6 +922,7 @@ impl Store {
     pub fn draft_save(&self, input: &DraftInput, origin: Origin) -> Result<Draft> {
         let now = self.now();
         self.write(|tx| {
+            ensure_editable(tx, input.id)?;
             let before = snapshot(tx, input.id)?;
             if input.account_id != before.account_id {
                 crate::accounts::account_get(tx, input.account_id)?;
@@ -901,7 +936,7 @@ impl Store {
             }
             tx.execute(
                 "UPDATE drafts SET to_json = ?2, cc_json = ?3, bcc_json = ?4, subject = ?5,
-                   body_html = ?6, dirty = 1, updated_at = ?7 WHERE id = ?1",
+                   body_html = ?6, dirty = 1, updated_at = ?7, send_error = NULL WHERE id = ?1",
                 params![
                     input.id,
                     serde_json::to_string(&input.to)?,
@@ -932,6 +967,7 @@ impl Store {
     pub fn draft_delete(&self, id: Id, origin: Origin) -> Result<()> {
         let now = self.now();
         self.write(|tx| {
+            ensure_editable(tx, id)?;
             let before = snapshot(tx, id)?;
             delete_local(tx, id, now)?;
             if origin.is_logged() {
@@ -961,6 +997,7 @@ impl Store {
         let now = self.now();
         self.write(|tx| {
             let draft = draft_get(tx, id)?;
+            ensure_editable(tx, id)?;
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO draft_attachments (draft_id, filename, mime, size, path) VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
@@ -978,6 +1015,7 @@ impl Store {
         let now = self.now();
         self.write(|tx| {
             let draft = draft_get(tx, id)?;
+            ensure_editable(tx, id)?;
             let n = tx.execute(
                 "DELETE FROM draft_attachments WHERE id = ?1 AND draft_id = ?2",
                 params![attachment_id, id],
@@ -994,19 +1032,29 @@ impl Store {
         })
     }
 
-    /// Cancels a scheduled or queued send that has not started yet.
+    /// Takes back a send that has not started (undo window or scheduled) and unfreezes the
+    /// draft. Only the app can call it: MCP builds stoke-core without `send`.
+    #[cfg(feature = "send")]
     pub fn draft_cancel_send(&self, id: Id) -> Result<Draft> {
         self.write(|tx| {
-            draft_get(tx, id)?;
-            let pending: Vec<(Id, String)> = {
-                let mut stmt = tx.prepare_cached("SELECT id, payload FROM ops WHERE status = 'pending' AND kind = 'send'")?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if let Err(Error::NotFound { .. }) = draft_get(tx, id) {
+                // Sending removes the draft.
+                return Err(Error::invalid("Die Nachricht ist bereits gesendet."));
+            }
+            let ops: Vec<(Id, String)> = {
+                let sql = "SELECT id, status FROM ops WHERE kind = 'send'
+                   AND status IN ('pending', 'running') AND json_extract(payload, '$.draftId') = ?1";
+                let mut stmt = tx.prepare_cached(sql)?;
+                let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 rows.collect::<rusqlite::Result<_>>()?
             };
-            for (op, payload) in pending {
-                if matches!(serde_json::from_str(&payload), Ok(OpPayload::Send { draft_id }) if draft_id == id) {
-                    tx.execute("DELETE FROM ops WHERE id = ?1", [op])?;
-                }
+            if ops.iter().any(|(_, status)| status == "running") {
+                return Err(Error::invalid(
+                    "Die Nachricht ist bereits unterwegs und lässt sich nicht mehr zurücknehmen.",
+                ));
+            }
+            for (op, _) in ops {
+                tx.execute("DELETE FROM ops WHERE id = ?1", [op])?;
             }
             tx.execute("UPDATE drafts SET send_at = NULL WHERE id = ?1", [id])?;
             draft_get(tx, id)
@@ -1066,9 +1114,31 @@ mod tests {
         });
         let r = store.messages_upsert(acc.inbox, &[m]).unwrap();
         let src = r.inserted[0].id;
-        let d = store
+        let bare = store
             .draft_create(ComposeMode::ReplyAll, None, Some(src), Actor::User)
             .unwrap();
+        assert!(
+            !bare.body_html.contains("Kommst du?"),
+            "the store never quotes stored mail on its own"
+        );
+        store.draft_delete(bare.id, Actor::User).unwrap();
+        let visible = crate::DraftFields {
+            source_text: Some("Kommst du?".into()),
+            ..Default::default()
+        };
+        let d = store
+            .draft_create_with(
+                ComposeMode::ReplyAll,
+                None,
+                Some(src),
+                &visible,
+                Actor::User,
+            )
+            .unwrap();
+        assert!(
+            store.ops_list(Some(acc.id), None, 10).unwrap().is_empty(),
+            "the quote alone is no content to upload"
+        );
         assert_eq!(d.account_id, acc.id);
         assert_eq!(d.subject, "Re: Apéro");
         let to: Vec<&str> = d.to.iter().map(|a| a.email.as_str()).collect();
@@ -1300,6 +1370,127 @@ mod tests {
         assert!(store.message_get(r.inserted[0].id).unwrap().flags.answered);
     }
 
+    #[cfg(feature = "send")]
+    #[test]
+    fn a_queued_draft_is_frozen_for_every_origin_until_it_left_or_was_taken_back() {
+        let (store, acc) = store_with_account();
+        let d = store
+            .draft_create(ComposeMode::New, Some(acc.id), None, Actor::Mcp)
+            .unwrap();
+        let mut input = input_from(&d);
+        input.to = vec![Address::new(Some("Anna"), "anna@example.org")];
+        input.subject = "Offerte".into();
+        input.body_html = "<p>Version 1</p>".into();
+        store.draft_save(&input, Actor::Mcp).unwrap();
+        input.body_html = "<p>Version 2</p>".into();
+        store.draft_save(&input, Actor::Mcp).unwrap();
+        let entries = store.activity_list(10).unwrap();
+        assert_eq!(entries.len(), 3, "created, two edits");
+        let queued = store.draft_record(d.id).unwrap();
+
+        store.ops_enqueue_send(d.id, Some(9_000_000)).unwrap();
+        assert!(store.ops_enqueue_send(d.id, None).is_err(), "only once");
+        let mut changed = input.clone();
+        changed.body_html = "<p>Geändert</p>".into();
+        for origin in [Actor::User, Actor::Mcp, Actor::Rule] {
+            assert!(store.draft_save(&changed, origin).is_err(), "{origin:?}");
+            assert!(store.draft_delete(d.id, origin).is_err(), "{origin:?}");
+            assert!(store.draft_detach(d.id, 1, origin).is_err(), "{origin:?}");
+        }
+        let file = NewDraftAttachment {
+            path: "/tmp/x.pdf".into(),
+            filename: "x.pdf".into(),
+            mime: "application/pdf".into(),
+            size: 1,
+        };
+        assert!(store.draft_attach(d.id, &[file], Actor::User).is_err());
+        for e in &entries {
+            for origin in [Actor::Mcp, Actor::User] {
+                assert!(store.activity_undo(e.id, origin).is_err(), "{}", e.summary);
+            }
+        }
+        let still = store.draft_record(d.id).unwrap();
+        assert_eq!(still.draft.body_html, queued.draft.body_html);
+        assert_eq!(still.draft.to, queued.draft.to);
+        assert_eq!(still.draft.subject, queued.draft.subject);
+        assert_eq!(still.attachments, queued.attachments);
+        assert_eq!(still.message_id_header, queued.message_id_header);
+        assert_eq!(still.draft.send_at, Some(9_000_000));
+
+        let back = store.draft_cancel_send(d.id).unwrap();
+        assert_eq!(back.send_at, None);
+        store.draft_save(&changed, Actor::Mcp).unwrap();
+
+        store.ops_enqueue_send(d.id, None).unwrap();
+        let op = loop {
+            let op = store.ops_claim_next(acc.id).unwrap().unwrap();
+            if op.kind() == crate::OpKind::Send {
+                break op;
+            }
+            store.ops_mark_done(op.id, &OpResult::default()).unwrap();
+        };
+        assert_eq!(
+            store.draft_cancel_send(d.id).unwrap_err().to_string(),
+            "Die Nachricht ist bereits unterwegs und lässt sich nicht mehr zurücknehmen."
+        );
+        assert!(
+            store.draft_save(&changed, Actor::User).is_err(),
+            "running counts too"
+        );
+        store
+            .ops_mark_failed(op.id, "550 Empfänger\n unbekannt", true)
+            .unwrap();
+        let failed = store.draft_get(d.id).unwrap();
+        assert_eq!(failed.send_at, None, "back, unfrozen");
+        assert_eq!(
+            failed.send_error.as_deref(),
+            Some("550 Empfänger unbekannt")
+        );
+        store.ops_enqueue_send(d.id, None).unwrap();
+        assert_eq!(store.draft_get(d.id).unwrap().send_error, None);
+        store.draft_cancel_send(d.id).unwrap();
+        store.draft_save(&changed, Actor::User).unwrap();
+        assert_eq!(store.draft_get(d.id).unwrap().send_error, None);
+    }
+
+    #[cfg(feature = "send")]
+    #[test]
+    fn a_failed_send_reason_survives_reopening_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        let draft_id = {
+            let store = crate::Store::open(&path).unwrap();
+            let acc = add_account(&store, "acc@example.org");
+            let draft = store
+                .draft_create(ComposeMode::New, Some(acc.id), None, Actor::User)
+                .unwrap();
+            let mut input = input_from(&draft);
+            input.to = vec![Address::new(None, "anna@example.org")];
+            store.draft_save(&input, Actor::User).unwrap();
+            store.ops_enqueue_send(draft.id, None).unwrap();
+            let op = loop {
+                let op = store.ops_claim_next(acc.id).unwrap().unwrap();
+                if matches!(op.payload, OpPayload::Send { .. }) {
+                    break op;
+                }
+                store.ops_mark_done(op.id, &OpResult::default()).unwrap();
+            };
+            store
+                .ops_mark_failed(
+                    op.id,
+                    "Der Server hat abgelehnt: 550 Mailbox unavailable",
+                    true,
+                )
+                .unwrap();
+            draft.id
+        };
+        let reopened = crate::Store::open(&path).unwrap();
+        assert_eq!(
+            reopened.draft_get(draft_id).unwrap().send_error.as_deref(),
+            Some("Der Server hat abgelehnt: 550 Mailbox unavailable")
+        );
+    }
+
     #[test]
     fn create_with_content_is_one_change() {
         let (store, acc) = store_with_account();
@@ -1312,6 +1503,7 @@ mod tests {
         let fields = crate::DraftFields {
             body_html: Some("<p>Ja, gerne.</p>".into()),
             cc: Some(vec![Address::new(None, "beat@example.org")]),
+            source_text: Some("Kommst du?".into()),
             ..Default::default()
         };
         let (d, refs) = store

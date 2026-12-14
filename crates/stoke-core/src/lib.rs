@@ -99,7 +99,9 @@ pub use ops::{FailOutcome, ImapFlag, MAX_ATTEMPTS, Op, OpKind, OpPayload, OpResu
 pub use queries::{AttachmentRecord, MAX_PAGE, MessageRecord};
 pub use rules::{RuleHit, evaluate as evaluate_rules};
 pub use schema::SCHEMA_VERSION;
-pub use settings::{DEFAULT_AI_MODEL, DEFAULT_MCP_COMMAND, SettingsRuntime, default_settings};
+pub use settings::{
+    DEFAULT_AI_MODEL, DEFAULT_MCP_COMMAND, SettingsRuntime, UNDO_SEND_CHOICES, default_settings,
+};
 pub use store::Store;
 pub use triage::{
     Decider, TRIAGE_TEXT_CHARS, TriageCounts, TriageItem, TriageReport, TriageResult, TriageState,

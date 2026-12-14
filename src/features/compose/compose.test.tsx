@@ -27,15 +27,111 @@ describe("compose", () => {
 
   it("completes recipients from contacts and sends with ⌘↵", async () => {
     const { user, dialog, mock } = await openCompose();
+    await mock.settingsUpdate({ general: { undoSendSeconds: 0 } });
     await user.type(within(dialog).getByLabelText("An"), "jonas");
     await user.click(await within(dialog).findByRole("option", { name: /Jonas Brunner/ }));
     expect(within(dialog).getByTitle("jonas@brunner-holzbau.ch")).toBeInTheDocument();
     await user.type(within(dialog).getByLabelText("Betreff"), "Kurze Frage");
     await user.keyboard("{Meta>}{Enter}{/Meta}");
-    expect(await screen.findByRole("status", { name: "" })).toHaveTextContent("Gesendet");
+    expect(await screen.findByRole("status", { name: "" })).toHaveTextContent("Wird gesendet");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     const sent = [...mock.state.messages.values()].find((m) => m.subject === "Kurze Frage");
     expect(sent?.draft).toBe(false);
+  });
+
+  it("keeps the undo action for the configured window and reopens the draft", async () => {
+    const { user, dialog, mock } = await openCompose();
+    await user.type(within(dialog).getByLabelText("An"), "jonas");
+    await user.click(await within(dialog).findByRole("option", { name: /Jonas Brunner/ }));
+    await user.type(within(dialog).getByLabelText("Betreff"), "Rückfrage zur Offerte");
+    await user.click(within(dialog).getByRole("button", { name: /^Senden/ }));
+
+    const toast = await screen.findByRole("status");
+    expect(toast).toHaveTextContent("Wird gesendet");
+    await user.click(within(toast).getByRole("button", { name: "Rückgängig" }));
+
+    const reopened = await screen.findByRole("dialog");
+    expect(within(reopened).getByLabelText("Betreff")).toHaveValue("Rückfrage zur Offerte");
+    const draft = [...mock.state.drafts.values()].find((d) => d.subject === "Rückfrage zur Offerte");
+    expect(draft?.sendAt).toBeNull();
+  });
+
+  it("waits for an older autosave before saving and sending the newest snapshot", async () => {
+    const { user, dialog, mock } = await openCompose();
+    const draftId = [...mock.state.drafts.values()].find((draft) => draft.subject === "")!.id;
+    let releaseFirst!: () => void;
+    let markFirstStarted!: () => void;
+    const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const saveDraft = mock.draftSave.bind(mock);
+    let saveCount = 0;
+    mock.draftSave = async (input) => {
+      saveCount++;
+      if (saveCount === 1) {
+        markFirstStarted();
+        await firstGate;
+      }
+      return saveDraft(input);
+    };
+    await user.type(within(dialog).getByLabelText("An"), "jonas");
+    await user.click(await within(dialog).findByRole("option", { name: /Jonas Brunner/ }));
+    const subject = within(dialog).getByLabelText("Betreff");
+    await user.type(subject, " Dazwischen");
+    await firstStarted;
+    await user.clear(subject);
+    await user.type(subject, "Neuester Inhalt");
+    await user.click(within(dialog).getByRole("button", { name: /^Senden/ }));
+    releaseFirst();
+
+    await waitFor(() => expect(mock.state.drafts.get(draftId)).toMatchObject({ subject: "Neuester Inhalt", sendAt: expect.any(Number) }));
+    expect(saveCount).toBe(2);
+  });
+
+  it("keeps the composer open when the final save fails", async () => {
+    const { user, dialog, mock } = await openCompose();
+    const draftId = [...mock.state.drafts.values()].find((draft) => draft.subject === "")!.id;
+    await user.type(within(dialog).getByLabelText("An"), "jonas");
+    await user.click(await within(dialog).findByRole("option", { name: /Jonas Brunner/ }));
+    await user.type(within(dialog).getByLabelText("Betreff"), "Nicht verloren");
+    mock.draftSave = async () => { throw new Error("Entwurf konnte nicht gespeichert werden."); };
+
+    await user.click(within(dialog).getByRole("button", { name: /^Senden/ }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    expect(mock.state.messages.get(draftId)?.draft).toBe(true);
+    expect(mock.state.drafts.get(draftId)?.sendAt).toBeNull();
+    expect(await screen.findByRole("status")).toHaveTextContent("Entwurf konnte nicht gespeichert werden.");
+  });
+
+  it("lets a scheduled draft be taken back from its preview", async () => {
+    const user = userEvent.setup();
+    const { mock } = renderApp();
+    await screen.findAllByText("Jonas Brunner");
+    const draft = [...mock.state.drafts.values()].find((item) => item.subject === "Angebot Fotografie Frühling")!;
+    await mock.draftSend(draft.id, Date.now() + 60_000);
+
+    await user.click(screen.getAllByRole("button", { name: /Entwürfe/ })[0]);
+    const list = await screen.findByRole("listbox", { name: "Unterhaltungen" });
+    await user.click(await within(list).findByText("Angebot Fotografie Frühling"));
+    expect(await screen.findByText(/Wird .* gesendet/)).toBeInTheDocument();
+    await user.click(screen.getAllByRole("button", { name: "Senden zurücknehmen" }).at(-1)!);
+    await waitFor(() => expect(mock.state.drafts.get(draft.id)?.sendAt).toBeNull());
+    expect(await screen.findAllByRole("button", { name: "Weiter bearbeiten" })).not.toHaveLength(0);
+  });
+
+  it("shows a permanent send failure and its server reason", async () => {
+    const user = userEvent.setup();
+    const { mock } = renderApp();
+    await screen.findAllByText("Jonas Brunner");
+    const draft = [...mock.state.drafts.values()].find((item) => item.subject === "Angebot Fotografie Frühling")!;
+    mock.failNextSend("550 Empfänger unbekannt.");
+    await mock.draftSend(draft.id, Date.now() + 50);
+    await waitFor(() => expect(mock.state.drafts.get(draft.id)?.sendError).toBe("550 Empfänger unbekannt."));
+    expect(await screen.findByRole("status")).toHaveTextContent("550 Empfänger unbekannt.");
+
+    await user.click(screen.getAllByRole("button", { name: /Entwürfe/ })[0]);
+    const list = await screen.findByRole("listbox", { name: "Unterhaltungen" });
+    await user.click(await within(list).findByText("Angebot Fotografie Frühling"));
+    expect(await screen.findAllByText(/Senden fehlgeschlagen: 550 Empfänger unbekannt\./)).not.toHaveLength(0);
   });
 
   it("deletes an untouched new draft on close", async () => {

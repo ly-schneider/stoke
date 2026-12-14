@@ -4,6 +4,17 @@ import { describe, expect, it } from "vitest";
 import { renderApp } from "../../test/render";
 
 describe("settings and contacts", () => {
+  it("updates the send undo window in general settings", async () => {
+    const user = userEvent.setup();
+    const { mock } = renderApp();
+    await screen.findAllByText("Jonas Brunner");
+    await user.click(screen.getAllByRole("button", { name: "Einstellungen" })[0]);
+    await user.click(await screen.findByRole("button", { name: /Allgemein/ }));
+    const duration = await screen.findByRole("combobox", { name: "Senden rückgängig machen" });
+    await user.selectOptions(duration, "20");
+    await waitFor(() => expect(mock.state.settings.general.undoSendSeconds).toBe(20));
+  });
+
   it("shows the masked key with its hint, the validity and the model's verified pills", async () => {
     const user = userEvent.setup();
     renderApp();

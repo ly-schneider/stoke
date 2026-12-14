@@ -129,12 +129,16 @@ fn hidden_instructions_never_reach_any_tool_result() {
             "create_draft",
             json!({ "mode": mode, "sourceMessageId": message, "body": "Danke." }),
         );
-        // Core quotes the text part, which the reader never saw.
+        // The quote is what the reader saw: neither hidden HTML nor the unseen text part.
         let stored = fx
             .store
             .draft_get(draft["draftId"].as_i64().unwrap())
             .unwrap();
-        assert!(stored.body_html.contains("GEHEIM-F"), "{mode}");
+        assert!(!stored.body_html.contains("GEHEIM"), "{mode}");
+        assert!(
+            stored.body_html.contains("Sichtbarer Text zum Bauprojekt."),
+            "{mode}"
+        );
         results.push(fx.ok("get_draft", json!({ "draftId": draft["draftId"] })));
         results.push(draft);
     }

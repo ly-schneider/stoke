@@ -339,11 +339,13 @@ impl Store {
                     outcome.thread_ids = threads;
                 }
                 Change::DraftCreated { draft_id } => {
+                    drafts::ensure_editable(tx, *draft_id)?;
                     if let Some(account) = drafts::delete_local(tx, *draft_id, now)? {
                         outcome.account_ids = vec![account];
                     }
                 }
                 Change::DraftUpdated { before } => {
+                    drafts::ensure_editable(tx, before.id)?;
                     drafts::restore(tx, before, now)?;
                     outcome.account_ids = vec![before.account_id];
                 }

@@ -4,7 +4,7 @@ import { useSettings } from "../../lib/query";
 import { openSettings, useUi, type SettingsSection } from "../../lib/store";
 import { AccountsSection } from "./AccountsSection";
 import { AiSection, useSettingsUpdate } from "./AiSection";
-import { Card, SectionHeader, ToggleRow } from "./parts";
+import { Card, SectionHeader, Select, ToggleRow } from "./parts";
 import { RulesSection } from "./RulesSection";
 
 const SECTIONS: { id: SettingsSection; label: string; icon: Icon }[] = [
@@ -36,6 +36,22 @@ function GeneralSection() {
           checked={s.general.markReadOnOpen}
           onChange={(v) => update.mutate({ general: { markReadOnOpen: v } })}
         />
+        <div className="flex min-h-[58px] items-center gap-4 py-2">
+          <div className="min-w-0 flex-1">
+            <label htmlFor="undo-send-seconds" className="text-body text-ink-primary">Senden rückgängig machen</label>
+            <div className="text-small text-ink-tertiary">So lange wartet Stoke vor dem Senden.</div>
+          </div>
+          <Select
+            id="undo-send-seconds"
+            aria-label="Senden rückgängig machen"
+            className="w-[132px] shrink-0"
+            value={s.general.undoSendSeconds}
+            onChange={(e) => update.mutate({ general: { undoSendSeconds: Number(e.target.value) } })}
+          >
+            <option value={0}>Aus</option>
+            {[5, 10, 20, 30].map((seconds) => <option key={seconds} value={seconds}>{seconds} s</option>)}
+          </Select>
+        </div>
       </Card>
     </>
   );

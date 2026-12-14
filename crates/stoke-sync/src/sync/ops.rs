@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use mail_parser::MessageParser;
 use stoke_core::types::{Account, FolderRole, Id};
 use stoke_core::{DraftRecord, ImapFlag, Op, OpPayload, OpResult};
 
@@ -28,7 +29,7 @@ pub(crate) struct Executed {
     pub result: OpResult,
     /// Folders to sync soon (a move whose new UIDs are unknown).
     pub sync_folders: Vec<Id>,
-    pub sent_draft: Option<Id>,
+    pub sent_draft: Option<(Id, Vec<PathBuf>)>,
     /// Marker of a finished SMTP send; delete it once the op is marked done.
     pub sent_marker: Option<PathBuf>,
 }
@@ -232,47 +233,164 @@ pub(crate) async fn execute<S: ImapSession, M: Mailer>(
                 Err(e) if not_found(&e) => return Ok(done),
                 Err(e) => return Err(e),
             };
-            let marker = env
-                .cache_dir
-                .join("outbox")
-                .join(format!("op-{}.eml", op.id));
-            // A marker means SMTP already accepted this op's mail (the app stopped before the
-            // op was marked done): never send twice.
+            let marker = sent_marker(env.cache_dir, op.id, op.created_at);
+            let sending = sending_marker(env.cache_dir, op.id, op.created_at);
+            let mut marker_to_remove = marker.clone();
+            // `.eml`: SMTP accepted this op's mail (the app stopped before the op was marked
+            // done), so file it, never send again. `.sending`: an earlier attempt handed the
+            // mail over and then lost its answer or the app died; it may have arrived.
             let sent_copy = match tokio::fs::read(&marker).await {
                 Ok(copy) => copy,
-                Err(_) => {
-                    let to = envelope(&rec)?;
-                    let attachments = load_attachments(&rec, true).await?;
-                    let date = SystemTime::now();
-                    let smtp = build(&rec, &attachments, date, Purpose::Send)?;
-                    let copy = build(&rec, &attachments, date, Purpose::SentCopy)?;
-                    env.mailer
-                        .send(&env.account.smtp, env.password, &to, &smtp)
-                        .await
-                        .map_err(|e| {
-                            // An SMTP outage must not tear down the IMAP session.
-                            if e.is_connection() {
-                                Error::Unavailable(e.to_string())
-                            } else {
-                                e
-                            }
-                        })?;
-                    if let Some(dir) = marker.parent()
-                        && tokio::fs::create_dir_all(dir).await.is_ok()
-                    {
-                        let _ = tokio::fs::write(&marker, &copy).await;
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if marker_is_current(&sending, op.created_at).await? {
+                        return Err(Error::SendUnclear);
                     }
-                    copy
+                    let legacy_sent = legacy_sent_marker(env.cache_dir, op.id);
+                    let legacy_copy = if marker_is_current(&legacy_sent, op.created_at).await? {
+                        match tokio::fs::read(&legacy_sent).await {
+                            Ok(copy) if complete_sent_copy(&copy, &rec.message_id_header) => {
+                                Some(copy)
+                            }
+                            Ok(copy) if MessageParser::new().parse(&copy).is_none() => {
+                                return Err(Error::SendUnclear);
+                            }
+                            Ok(_) => None,
+                            Err(_) => return Err(Error::SendUnclear),
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(copy) = legacy_copy {
+                        marker_to_remove = legacy_sent;
+                        copy
+                    } else {
+                        let legacy_sending = legacy_sending_marker(env.cache_dir, op.id);
+                        if marker_is_current(&legacy_sending, op.created_at).await? {
+                            return Err(Error::SendUnclear);
+                        }
+                        send_smtp(env, &rec, &marker, &sending).await?
+                    }
                 }
+                Err(_) => return Err(Error::SendUnclear),
             };
             if let Err(e) = file_sent_copy(env, session, &rec, &sent_copy).await {
                 tracing::warn!(draft = rec.draft.id, error = %e, "could not file sent copy");
             }
-            done.sent_draft = Some(rec.draft.id);
-            done.sent_marker = Some(marker);
+            done.sent_draft = Some((
+                rec.draft.id,
+                rec.attachments
+                    .iter()
+                    .map(|a| PathBuf::from(&a.path))
+                    .collect(),
+            ));
+            done.sent_marker = Some(marker_to_remove);
         }
     }
     Ok(done)
+}
+
+/// The copy of a mail SMTP accepted, kept until its op is marked done.
+pub(crate) fn sent_marker(cache_dir: &Path, op_id: Id, created_at: i64) -> PathBuf {
+    cache_dir
+        .join("outbox")
+        .join(format!("op-{op_id}-{created_at}.eml"))
+}
+
+/// Exists while a mail is being handed over to SMTP.
+pub(crate) fn sending_marker(cache_dir: &Path, op_id: Id, created_at: i64) -> PathBuf {
+    cache_dir
+        .join("outbox")
+        .join(format!("op-{op_id}-{created_at}.sending"))
+}
+
+pub(crate) fn sent_marker_temp(cache_dir: &Path, op_id: Id, created_at: i64) -> PathBuf {
+    temporary_marker(&sent_marker(cache_dir, op_id, created_at))
+}
+
+fn legacy_sent_marker(cache_dir: &Path, op_id: Id) -> PathBuf {
+    cache_dir.join("outbox").join(format!("op-{op_id}.eml"))
+}
+
+fn legacy_sending_marker(cache_dir: &Path, op_id: Id) -> PathBuf {
+    cache_dir.join("outbox").join(format!("op-{op_id}.sending"))
+}
+
+async fn marker_is_current(path: &Path, created_at: i64) -> Result<bool> {
+    let metadata = match tokio::fs::metadata(path).await {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(Error::SendUnclear),
+    };
+    let modified = metadata.modified().map_err(|_| Error::SendUnclear)?;
+    let modified = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|_| Error::SendUnclear)?
+        .as_millis();
+    Ok(modified >= u128::try_from(created_at).unwrap_or(0))
+}
+
+fn complete_sent_copy(copy: &[u8], message_id: &str) -> bool {
+    copy.ends_with(b"\r\n")
+        && MessageParser::new()
+            .parse(copy)
+            .is_some_and(|mail| mail.root().message_id() == Some(message_id))
+}
+
+async fn send_smtp<M: Mailer>(
+    env: &OpEnv<'_, M>,
+    rec: &DraftRecord,
+    marker: &Path,
+    sending: &Path,
+) -> Result<Vec<u8>> {
+    let to = envelope(rec)?;
+    let attachments = load_attachments(rec, true).await?;
+    let date = SystemTime::now();
+    let smtp = build(rec, &attachments, date, Purpose::Send)?;
+    let copy = build(rec, &attachments, date, Purpose::SentCopy)?;
+    if let Some(dir) = sending.parent() {
+        tokio::fs::create_dir_all(dir)
+            .await
+            .map_err(|e| Error::from_io(&e))?;
+    }
+    tokio::fs::write(sending, b"")
+        .await
+        .map_err(|e| Error::from_io(&e))?;
+    let sent = env
+        .mailer
+        .send(&env.account.smtp, env.password, &to, &smtp)
+        .await;
+    match sent {
+        Ok(()) => {
+            persist_sent_marker(marker, &copy).await?;
+            let _ = tokio::fs::remove_file(sending).await;
+        }
+        Err(Error::SendUnclear) => return Err(Error::SendUnclear),
+        Err(e) => {
+            let _ = tokio::fs::remove_file(sending).await;
+            return Err(if e.is_connection() {
+                Error::Unavailable(e.to_string())
+            } else {
+                e
+            });
+        }
+    }
+    Ok(copy)
+}
+
+fn temporary_marker(marker: &Path) -> PathBuf {
+    let mut path = marker.as_os_str().to_owned();
+    path.push(".tmp");
+    PathBuf::from(path)
+}
+
+async fn persist_sent_marker(marker: &Path, copy: &[u8]) -> Result<()> {
+    let temporary = temporary_marker(marker);
+    tokio::fs::write(&temporary, copy)
+        .await
+        .map_err(|_| Error::SendUnclear)?;
+    tokio::fs::rename(&temporary, marker)
+        .await
+        .map_err(|_| Error::SendUnclear)
 }
 
 /// Puts the sent message into the Sent folder unless the server already did.

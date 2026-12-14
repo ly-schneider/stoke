@@ -229,8 +229,17 @@ pub async fn draft_detach(core: Shared<'_>, id: Id, attachment_id: Id) -> Result
 }
 
 #[tauri::command]
-pub async fn draft_send(core: Shared<'_>, id: Id, send_at: Option<UnixMs>) -> Result<(), String> {
+pub async fn draft_send(
+    core: Shared<'_>,
+    id: Id,
+    send_at: Option<UnixMs>,
+) -> Result<UnixMs, String> {
     run(&core, move |c| c.draft_send(id, send_at)).await
+}
+
+#[tauri::command]
+pub async fn draft_cancel_send(core: Shared<'_>, id: Id) -> Result<Draft, String> {
+    run(&core, move |c| c.draft_cancel_send(id)).await
 }
 
 // ---------- AI ----------

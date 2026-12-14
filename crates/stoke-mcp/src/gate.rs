@@ -398,9 +398,12 @@ impl<'a> Gate<'a> {
                 "A reply, reply-all or forward needs sourceMessageId (from get_thread).",
             ));
         }
+        let mut fields = fields.clone();
         let account_id = match source_message {
             Some(message_id) => {
                 let source = self.visible_message(message_id)?;
+                // The quote is what a reader sees, never text hidden in the HTML.
+                fields.source_text = Some(crate::text::message_text(&source));
                 if account.is_some_and(|a| a != source.account_id) {
                     return Err(ToolError::invalid(
                         "A reply or forward is written from the account that received the message; leave accountId out.",
@@ -434,7 +437,7 @@ impl<'a> Gate<'a> {
                 mode,
                 Some(account_id),
                 source_message,
-                fields,
+                &fields,
                 Origin::Mcp,
             )
         })

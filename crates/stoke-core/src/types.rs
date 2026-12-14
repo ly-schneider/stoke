@@ -548,6 +548,7 @@ pub struct Draft {
     pub attachments: Vec<DraftAttachment>,
     pub updated_at: UnixMs,
     pub send_at: Option<UnixMs>,
+    pub send_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -754,6 +755,8 @@ pub struct PrivacySettings {
 pub struct GeneralSettings {
     pub notifications: bool,
     pub mark_read_on_open: bool,
+    /// How long "Senden" can be taken back: one of [`crate::UNDO_SEND_CHOICES`], 0 is off.
+    pub undo_send_seconds: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -815,6 +818,8 @@ pub struct GeneralSettingsPatch {
     pub notifications: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mark_read_on_open: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_send_seconds: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -201,6 +201,7 @@ mod tests {
                 attachments: vec![],
                 updated_at: 0,
                 send_at: None,
+                send_error: None,
             },
             from: Address::new(Some("Anna Beispiel"), "anna@example.net"),
             message_id_header: "stoke.1.2@example.net".into(),

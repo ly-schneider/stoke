@@ -2,6 +2,18 @@ import { api, errorMessage, type Address, type ComposeMode, type Draft, type Fol
 import { keys, queryClient } from "../../lib/query";
 import { toast, ui } from "../../lib/store";
 
+const pendingTakeBack = new Set<Id>();
+
+export async function cancelDraftSend(id: Id): Promise<Draft | null> {
+  if (pendingTakeBack.has(id)) return null;
+  pendingTakeBack.add(id);
+  try {
+    return await api.draftCancelSend(id);
+  } finally {
+    pendingTakeBack.delete(id);
+  }
+}
+
 function currentAccountId(): Id | null {
   const { view, screen } = ui.get();
   if (screen !== "mail" || view.kind !== "folder") return null;

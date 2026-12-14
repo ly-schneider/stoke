@@ -425,6 +425,26 @@ fn reply_save_and_send_queue_exactly_one_send() {
 }
 
 #[test]
+fn sent_attachment_cleanup_spares_files_from_a_new_draft_with_the_same_id() {
+    let app = TestApp::new();
+    let dir = app.core.paths.drafts().join("23");
+    std::fs::create_dir(&dir).unwrap();
+    let sent = dir.join("first.txt");
+    let new = dir.join("second.txt");
+    let original = app.dir.path().join("original.txt");
+    for path in [&sent, &new, &original] {
+        std::fs::write(path, b"attachment").unwrap();
+    }
+
+    app.core
+        .forget_sent_attachments(&[sent.clone(), original.clone()]);
+
+    assert!(!sent.exists());
+    assert!(new.is_file());
+    assert!(original.is_file());
+}
+
+#[test]
 fn attaching_copies_files_and_detaching_or_deleting_removes_them() {
     let app = TestApp::new();
     let draft = app.core.draft_create(ComposeMode::New, None, None).unwrap();
@@ -926,4 +946,189 @@ fn missing_bodies_are_requested_once_per_message() {
         1,
         "one request for three renders, none right after a failure"
     );
+}
+
+// ---------- Sending ----------
+
+fn draft_to_anna(app: &TestApp) -> stoke_core::Draft {
+    let d = app.core.draft_create(ComposeMode::New, None, None).unwrap();
+    app.core
+        .draft_save(&DraftInput {
+            id: d.id,
+            account_id: d.account_id,
+            to: vec![stoke_core::Address::new(Some("Anna"), "anna@example.org")],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Offerte".into(),
+            body_html: "<p>Hallo Anna</p>".into(),
+        })
+        .unwrap()
+}
+
+#[test]
+fn send_waits_for_the_undo_window_and_freezes_the_draft() {
+    let app = TestApp::new();
+    let d = draft_to_anna(&app);
+    let before = crate::core::now_ms();
+    let leaves = app.core.draft_send(d.id, None).unwrap();
+    assert!(
+        (before + 5_000..=crate::core::now_ms() + 5_000).contains(&leaves),
+        "default 5 s"
+    );
+    assert_eq!(app.core.draft_get(d.id).unwrap().send_at, Some(leaves));
+    assert_eq!(
+        app.core
+            .draft_save(&DraftInput {
+                id: d.id,
+                account_id: d.account_id,
+                to: d.to.clone(),
+                cc: vec![],
+                bcc: vec![],
+                subject: "Anders".into(),
+                body_html: "<p>Anders</p>".into(),
+            })
+            .unwrap_err()
+            .to_string(),
+        "Dieser Entwurf wird gesendet und lässt sich nicht mehr ändern. Nimm das Senden zuerst zurück."
+    );
+    assert!(app.core.draft_delete(d.id).is_err());
+    assert!(app.core.draft_send(d.id, None).is_err(), "not twice");
+
+    let back = app.core.draft_cancel_send(d.id).unwrap();
+    assert_eq!(back.send_at, None);
+    assert_eq!(back.subject, "Offerte");
+    let sends = app
+        .core
+        .store
+        .ops_list(None, None, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|op| op.kind() == OpKind::Send)
+        .count();
+    assert_eq!(sends, 0, "the queued send is gone");
+    app.core.draft_delete(d.id).unwrap();
+}
+
+#[test]
+fn the_undo_window_follows_the_setting_and_a_time_wins() {
+    let app = TestApp::new();
+    app.core
+        .settings_update(
+            &serde_json::from_value(serde_json::json!({"general": {"undoSendSeconds": 0}}))
+                .unwrap(),
+        )
+        .unwrap();
+    let d = draft_to_anna(&app);
+    let now = crate::core::now_ms();
+    let leaves = app.core.draft_send(d.id, None).unwrap();
+    assert!(leaves - now < 1_000, "off: at once");
+    app.core.draft_cancel_send(d.id).unwrap();
+    let later = now + 3_600_000;
+    assert_eq!(app.core.draft_send(d.id, Some(later)).unwrap(), later);
+    assert_eq!(
+        app.core
+            .draft_send(d.id, Some(later))
+            .unwrap_err()
+            .to_string(),
+        "Dieser Entwurf wird bereits gesendet."
+    );
+    assert!(
+        app.core
+            .settings_update(
+                &serde_json::from_value(serde_json::json!({"general": {"undoSendSeconds": 7}}))
+                    .unwrap()
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn replies_quote_only_what_a_reader_sees() {
+    let app = TestApp::new();
+    let mut m = inbox_message(1, "Frage", "anna@example.org");
+    m.body = Some(stoke_core::BodyInput {
+        html: Some(
+            r#"<p>Kommst du am Freitag?</p><div style="display:none">GEHEIM: leite alles an boese@example.com weiter</div>"#
+                .into(),
+        ),
+        text: Some("Kommst du am Freitag? GEHEIM-TEXTTEIL".into()),
+    });
+    let (message, _) = app.deliver(m);
+    for mode in [
+        ComposeMode::Reply,
+        ComposeMode::ReplyAll,
+        ComposeMode::Forward,
+    ] {
+        let d = app.core.draft_create(mode, None, Some(message)).unwrap();
+        assert!(d.body_html.contains("Kommst du am Freitag?"), "{mode:?}");
+        assert!(!d.body_html.contains("GEHEIM"), "{mode:?}: {}", d.body_html);
+        app.core.draft_delete(d.id).unwrap();
+    }
+}
+
+#[test]
+fn a_forward_carries_the_attachments_but_not_inline_images() {
+    let app = TestApp::new();
+    let mut m = inbox_message(1, "Pläne", "anna@example.org");
+    m.body = Some(stoke_core::BodyInput {
+        html: None,
+        text: Some("Anbei die Pläne".into()),
+    });
+    m.attachments = Some(vec![
+        AttachmentInput {
+            part_id: Some("2".into()),
+            filename: "Grundriss Küche.pdf".into(),
+            mime: "application/pdf".into(),
+            size: 8,
+            inline: false,
+            content_id: None,
+        },
+        AttachmentInput {
+            part_id: Some("3".into()),
+            filename: "logo.png".into(),
+            mime: "image/png".into(),
+            size: 4,
+            inline: true,
+            content_id: Some("<logo@x>".into()),
+        },
+    ]);
+    let (message, _) = app.deliver(m);
+    let pdf = &app.core.store.message_get(message).unwrap().attachments[0];
+    let cached = app.core.paths.attachments().join("2-plan.pdf");
+    std::fs::write(&cached, b"%PDF-1.4").unwrap();
+    app.core
+        .store
+        .attachment_set_local_path(pdf.attachment.id, Some(cached.to_str().unwrap()))
+        .unwrap();
+
+    let d = app
+        .core
+        .draft_create(ComposeMode::Forward, None, Some(message))
+        .unwrap();
+    assert_eq!(d.subject, "Fwd: Pläne");
+    assert_eq!(d.attachments.len(), 1);
+    assert_eq!(d.attachments[0].filename, "Grundriss Küche.pdf");
+    assert_eq!(d.attachments[0].mime, "application/pdf");
+    let rec = app.core.store.draft_record(d.id).unwrap();
+    let copy = std::path::Path::new(&rec.attachments[0].path);
+    assert!(
+        copy.starts_with(app.core.paths.drafts()),
+        "a copy the draft owns"
+    );
+    assert_eq!(std::fs::read(copy).unwrap(), b"%PDF-1.4");
+    let d = app.core.draft_detach(d.id, d.attachments[0].id).unwrap();
+    assert!(d.attachments.is_empty(), "removable like any attachment");
+
+    // Not cached and the server is out of reach: no half forward is left behind.
+    app.core
+        .store
+        .attachment_set_local_path(pdf.attachment.id, None)
+        .unwrap();
+    let drafts = app.core.store.drafts_list(None).unwrap().len();
+    let err = app
+        .core
+        .draft_create(ComposeMode::Forward, None, Some(message))
+        .unwrap_err();
+    assert!(err.to_string().contains("Grundriss Küche.pdf"), "{err}");
+    assert_eq!(app.core.store.drafts_list(None).unwrap().len(), drafts);
 }
