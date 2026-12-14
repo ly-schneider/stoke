@@ -298,6 +298,58 @@ fn old_mail_and_mail_beyond_the_daily_cap_are_settled_by_heuristics() {
 }
 
 #[test]
+fn failed_dispatch_uses_a_persisted_slot_even_after_the_gate_is_recreated() {
+    let (app, server) = with_ai(|_| Resp::new(503, "{}"));
+    store_key(&app);
+    inbox_synced(&app);
+    app.deliver(with_text(
+        mail(100, "Frage eins", "lea@example.org"),
+        "Text eins",
+    ));
+    app.deliver(with_text(
+        mail(101, "Frage zwei", "tim@example.org"),
+        "Text zwei",
+    ));
+    let core = Arc::clone(&app.core);
+    core.triage_pending().unwrap();
+    let mut first_gate = AiGate {
+        daily_cap: 1,
+        ..AiGate::default()
+    };
+    assert!(matches!(
+        ai_pass(&core, &mut first_gate),
+        AiPass::Progress(1)
+    ));
+    assert_eq!(
+        server.count("/chat/completions"),
+        2,
+        "the client retry is one logical classification attempt"
+    );
+    assert_eq!(core.store.ai_attempts_today().unwrap(), 1);
+    assert_eq!(app.core.settings_get().unwrap().ai.classified_this_month, 0);
+    assert_eq!(
+        counts(&app),
+        (0, 1),
+        "the failed mail stays eligible for later"
+    );
+
+    let mut restarted_gate = AiGate {
+        daily_cap: 1,
+        ..AiGate::default()
+    };
+    assert!(matches!(
+        ai_pass(&core, &mut restarted_gate),
+        AiPass::Progress(1)
+    ));
+    assert_eq!(
+        server.count("/chat/completions"),
+        2,
+        "no further logical request is dispatched today"
+    );
+    assert_eq!(counts(&app), (0, 0), "the mail falls back to heuristics");
+}
+
+#[test]
 fn hidden_text_and_private_data_never_reach_the_model() {
     let (app, server) = with_ai(|_| classification("newsletter", false));
     store_key(&app);
@@ -727,6 +779,7 @@ fn rewrite_needs_writing_help_and_returns_plain_text() {
     );
     store_key(&app);
     assert_eq!(app.core.ai_rewrite(&request).unwrap(), "Kürzer gesagt.");
+    assert_eq!(app.core.store.ai_attempts_today().unwrap(), 0);
     app.core
         .settings_update(
             &serde_json::from_value::<SettingsPatch>(

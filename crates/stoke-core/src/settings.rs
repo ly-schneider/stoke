@@ -3,7 +3,7 @@
 //! fills them in with [`Settings::with_runtime`], which also derives `ai.enabled`.
 //! `mcp.enabled` is derived from the permissions.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
@@ -90,6 +90,7 @@ pub fn default_settings() -> Settings {
 
 const API_KEY_VALID: &str = "ai.apiKeyValid";
 const EU_AVAILABLE: &str = "ai.euAvailable";
+const UTC_DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// Keys that are derived, runtime-only or read separately; stored values are ignored.
 const NOT_OVERLAID: &[&str] = &[
@@ -254,12 +255,56 @@ impl Store {
             Ok(())
         })
     }
+
+    /// Number of automatic classification attempts reserved today (UTC).
+    pub fn ai_attempts_today(&self) -> Result<u32> {
+        let day = self.now().div_euclid(UTC_DAY_MS);
+        self.read(|conn| {
+            let attempts: Option<i64> = conn
+                .query_row(
+                    "SELECT attempts FROM ai_daily_attempts WHERE day = ?1",
+                    [day],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(attempts.unwrap_or_default().clamp(0, i64::from(u32::MAX)) as u32)
+        })
+    }
+
+    /// Atomically reserves daily automatic classification attempts before any request starts.
+    /// The returned count may be smaller than requested when concurrent workers use the cap.
+    pub fn ai_attempts_reserve(&self, requested: u32, cap: u32) -> Result<u32> {
+        if requested == 0 || cap == 0 {
+            return Ok(0);
+        }
+        let day = self.now().div_euclid(UTC_DAY_MS);
+        self.write(|tx| {
+            let used: Option<i64> = tx
+                .query_row(
+                    "SELECT attempts FROM ai_daily_attempts WHERE day = ?1",
+                    [day],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let available = i64::from(cap) - used.unwrap_or_default();
+            let reserved = i64::from(requested).min(available.max(0)) as u32;
+            if reserved > 0 {
+                tx.execute(
+                    "INSERT INTO ai_daily_attempts (day, attempts) VALUES (?1, ?2)
+                     ON CONFLICT (day) DO UPDATE SET attempts = attempts + excluded.attempts",
+                    params![day, reserved],
+                )?;
+            }
+            Ok(reserved)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::*;
+    use std::sync::{Arc, Barrier};
 
     #[test]
     fn defaults_patch_and_usage() {
@@ -305,6 +350,56 @@ mod tests {
             ..Default::default()
         };
         assert!(store.settings_update(&bad).is_err());
+    }
+
+    #[test]
+    fn daily_ai_attempts_persist_across_reopen_and_reset_at_utc_midnight() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        let day = 1_733_875_200_000i64;
+        {
+            let store = Store::open(&path).unwrap();
+            store.set_clock(Some(day));
+            assert_eq!(store.ai_attempts_today().unwrap(), 0);
+            assert_eq!(store.ai_attempts_reserve(2, 3).unwrap(), 2);
+            assert_eq!(store.ai_attempts_reserve(2, 3).unwrap(), 1);
+            assert_eq!(store.ai_attempts_today().unwrap(), 3);
+        }
+        let reopened = Store::open(&path).unwrap();
+        reopened.set_clock(Some(day));
+        assert_eq!(reopened.ai_attempts_today().unwrap(), 3);
+        assert_eq!(reopened.ai_attempts_reserve(1, 3).unwrap(), 0);
+        reopened.set_clock(Some(day + UTC_DAY_MS));
+        assert_eq!(reopened.ai_attempts_today().unwrap(), 0);
+        assert_eq!(reopened.ai_attempts_reserve(2, 3).unwrap(), 2);
+    }
+
+    #[test]
+    fn concurrent_daily_ai_reservations_never_exceed_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        let first = Arc::new(Store::open(&path).unwrap());
+        let second = Arc::new(Store::open(&path).unwrap());
+        first.set_clock(Some(1_733_875_200_000));
+        second.set_clock(Some(1_733_875_200_000));
+        let workers = 32;
+        let barrier = Arc::new(Barrier::new(workers));
+        let reserved: u32 = std::thread::scope(|scope| {
+            let joins: Vec<_> = (0..workers)
+                .map(|index| {
+                    let store = Arc::clone(if index % 2 == 0 { &first } else { &second });
+                    let barrier = Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        store.ai_attempts_reserve(1, 11).unwrap()
+                    })
+                })
+                .collect();
+            joins.into_iter().map(|join| join.join().unwrap()).sum()
+        });
+        assert_eq!(reserved, 11);
+        assert_eq!(first.ai_attempts_today().unwrap(), 11);
+        assert_eq!(second.ai_attempts_today().unwrap(), 11);
     }
 
     #[test]

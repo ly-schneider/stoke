@@ -404,8 +404,6 @@ pub struct AiGate {
     body_requested: HashMap<Id, Instant>,
     /// When the worker first saw each mail waiting for the AI.
     first_seen: HashMap<Id, Instant>,
-    /// (UTC day, requests that day).
-    day: (i64, u32),
     pub body_wait: Duration,
     pub max_wait: Duration,
     pub daily_cap: u32,
@@ -420,7 +418,6 @@ impl Default for AiGate {
             backoff: BACKOFF_START,
             body_requested: HashMap::new(),
             first_seen: HashMap::new(),
-            day: (0, 0),
             body_wait: BODY_WAIT,
             max_wait: AI_MAX_WAIT,
             daily_cap: AI_DAILY_CAP,
@@ -511,10 +508,6 @@ impl AiGate {
     }
 }
 
-fn utc_day(now_ms: i64) -> i64 {
-    now_ms.div_euclid(24 * 3600 * 1000)
-}
-
 /// One pass over messages waiting for the AI.
 pub async fn triage_ai(core: &Arc<Core>, gate: &mut AiGate) -> AppResult<AiPass> {
     let Some(read) = blocking(core, |c| -> AppResult<(Vec<TriageItem>, Settings)> {
@@ -543,6 +536,23 @@ pub async fn triage_ai(core: &Arc<Core>, gate: &mut AiGate) -> AppResult<AiPass>
             .unwrap_or(Ok(0))?;
         return Ok(AiPass::Progress(n));
     }
+    let attempts_today = match blocking(core, |c| c.store.ai_attempts_today()).await {
+        Some(Ok(attempts)) => attempts,
+        result => {
+            if let Some(Err(error)) = result {
+                tracing::warn!(error = %error, "read daily AI attempt count");
+            } else {
+                tracing::warn!("worker failed to read daily AI attempt count");
+            }
+            for item in &items {
+                gate.forget(item.message_id);
+            }
+            let n = blocking(core, move |c| c.settle(&items))
+                .await
+                .unwrap_or(Ok(0))?;
+            return Ok(AiPass::Progress(n));
+        }
+    };
     // Forget what nobody will look at again (the message was settled or removed).
     let hour = Duration::from_secs(3600);
     gate.body_requested.retain(|_, at| at.elapsed() < hour);
@@ -572,14 +582,12 @@ pub async fn triage_ai(core: &Arc<Core>, gate: &mut AiGate) -> AppResult<AiPass>
         }
         gate.paused_until = None;
     }
-    let today = utc_day(now);
-    if gate.day.0 != today {
-        gate.day = (today, 0);
-    }
     let mut ask = Vec::new();
     let mut fetch = Vec::new();
     for item in items {
-        if !ai_eligible(&item, now) || gate.day.1 as usize + ask.len() >= gate.daily_cap as usize {
+        if !ai_eligible(&item, now)
+            || attempts_today as usize + ask.len() >= gate.daily_cap as usize
+        {
             settle.push(item);
         } else if item.body_fetched {
             ask.push(item);
@@ -622,7 +630,8 @@ pub async fn triage_ai(core: &Arc<Core>, gate: &mut AiGate) -> AppResult<AiPass>
     // What the model sees: visible sender, subject and body, nothing else.
     let prepared = blocking(core, move |c| {
         ask.into_iter()
-            .map(|item| {
+            .enumerate()
+            .map(|(index, item)| {
                 let text = if item.body_fetched {
                     c.store
                         .message_get(item.message_id)
@@ -632,17 +641,49 @@ pub async fn triage_ai(core: &Arc<Core>, gate: &mut AiGate) -> AppResult<AiPass>
                     String::new()
                 };
                 let mail = mail_for_ai(&item.from, &item.subject, text);
-                (item, mail)
+                (index, item, mail)
             })
             .collect::<Vec<_>>()
     })
     .await
     .unwrap_or_default();
-    gate.day.1 += prepared.len() as u32;
+
+    let requested = u32::try_from(prepared.len()).unwrap_or(u32::MAX);
+    let daily_cap = gate.daily_cap;
+    let reservation = blocking(core, move |c| {
+        c.store.ai_attempts_reserve(requested, daily_cap)
+    })
+    .await;
+    let reserved = match reservation {
+        Some(Ok(reserved)) => reserved as usize,
+        result => {
+            if let Some(Err(error)) = result {
+                tracing::warn!(error = %error, "reserve daily AI attempts");
+            } else {
+                tracing::warn!("worker failed to reserve daily AI attempts");
+            }
+            settle.extend(prepared.into_iter().map(|(_, item, _)| item));
+            for item in &settle {
+                gate.forget(item.message_id);
+            }
+            let n = blocking(core, move |c| c.settle(&settle))
+                .await
+                .unwrap_or(Ok(0))?;
+            return Ok(AiPass::Progress(n));
+        }
+    };
+    let mut dispatch = Vec::with_capacity(reserved);
+    for (index, item, mail) in prepared {
+        if index < reserved {
+            dispatch.push((index, (item, mail)));
+        } else {
+            settle.push(item);
+        }
+    }
 
     let slots = Arc::new(Semaphore::new(AI_CONCURRENCY));
     let mut tasks = tokio::task::JoinSet::new();
-    for (index, (item, mail)) in prepared.into_iter().enumerate() {
+    for (index, (item, mail)) in dispatch {
         let client = Arc::clone(&client);
         let slots = Arc::clone(&slots);
         tasks.spawn(async move {

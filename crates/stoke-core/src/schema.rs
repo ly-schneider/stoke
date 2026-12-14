@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -405,6 +405,13 @@ const V4: &str = r#"
 ALTER TABLE drafts ADD COLUMN send_error TEXT;
 "#;
 
+const V5: &str = r#"
+CREATE TABLE ai_daily_attempts (
+  day      INTEGER PRIMARY KEY,
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0)
+) WITHOUT ROWID;
+"#;
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
@@ -568,5 +575,24 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(store.schema_version().unwrap(), super::SCHEMA_VERSION);
         assert_eq!(store.draft_get(1).unwrap().send_error, None);
+    }
+
+    #[test]
+    fn v5_adds_persistent_daily_ai_attempt_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(super::V1).unwrap();
+            conn.execute_batch(super::V2).unwrap();
+            conn.execute_batch(super::V3).unwrap();
+            conn.execute_batch(super::V4).unwrap();
+            conn.pragma_update(None, "user_version", 4).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), super::SCHEMA_VERSION);
+        store.set_clock(Some(1_733_875_200_000));
+        assert_eq!(store.ai_attempts_today().unwrap(), 0);
+        assert_eq!(store.ai_attempts_reserve(1, 1).unwrap(), 1);
     }
 }
