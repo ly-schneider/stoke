@@ -2,7 +2,7 @@
 //! connection per account, and an on-demand connection for bodies and attachments.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -336,6 +336,7 @@ impl<C: Connector, M: Mailer> Engine<C, M> {
         if let Some(p) = &rec.local_path
             && tokio::fs::try_exists(p).await.unwrap_or(false)
         {
+            crate::quarantine_attachment(Path::new(p)).map_err(Error::internal)?;
             return Ok(PathBuf::from(p));
         }
         let mid = rec.message_id;

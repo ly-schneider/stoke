@@ -22,6 +22,9 @@ pub async fn serve(core: &Core, id: &str) -> Response<Vec<u8>> {
     else {
         return status(StatusCode::NOT_FOUND);
     };
+    if stoke_sync::quarantine_attachment(&path).is_err() {
+        return status(StatusCode::NOT_FOUND);
+    }
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return status(StatusCode::NOT_FOUND);
     };

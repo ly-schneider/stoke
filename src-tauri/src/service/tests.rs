@@ -11,6 +11,15 @@ use stoke_sync::secrets::OPENROUTER_KEY;
 
 use crate::testutil::{ACCOUNT_EMAIL, GOOD_PASSWORD, TestApp, account_input, inbox_message};
 
+#[cfg(target_os = "macos")]
+fn has_quarantine_attribute(path: &std::path::Path) -> bool {
+    std::process::Command::new("xattr")
+        .args(["-p", "com.apple.quarantine"])
+        .arg(path)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 const NEWSLETTER: &str = r#"<p>Neue Angebote</p>
 <img src="https://cdn.example.com/hero.png" width="600" height="200" alt="Hero">
 <a href="https://shop.example.com/angebot?utm_source=newsletter&amp;id=7">Ansehen</a>
@@ -308,7 +317,7 @@ fn attachments_open_from_the_cache_but_never_programs() {
     let app = TestApp::new();
     let mut m = inbox_message(1, "Unterlagen", "anna@example.org");
     m.attachments = Some(
-        ["offerte.pdf", "installer.command"]
+        ["offerte.pdf", "installer.command", "sicherung.zip"]
             .iter()
             .enumerate()
             .map(|(i, name)| AttachmentInput {
@@ -335,11 +344,23 @@ fn attachments_open_from_the_cache_but_never_programs() {
     assert_eq!(app.desktop.opened_paths.lock().unwrap().len(), 1);
     let err = app.core.attachment_open(atts[1].attachment.id).unwrap_err();
     assert!(err.to_string().contains("Sichere"));
+    let err = app.core.attachment_open(atts[2].attachment.id).unwrap_err();
+    assert!(err.to_string().contains("Sichere"));
+    assert_eq!(app.desktop.opened_paths.lock().unwrap().len(), 1);
 
     let target = app.dir.path().join("gesichert.pdf");
     *app.desktop.save_to.lock().unwrap() = Some(target.clone());
     app.core.attachment_save(atts[0].attachment.id).unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), b"data");
+    #[cfg(target_os = "macos")]
+    assert!(has_quarantine_attribute(&target));
+
+    let archive_target = app.dir.path().join("sicherung.zip");
+    *app.desktop.save_to.lock().unwrap() = Some(archive_target.clone());
+    app.core.attachment_save(atts[2].attachment.id).unwrap();
+    assert_eq!(std::fs::read(&archive_target).unwrap(), b"data");
+    #[cfg(target_os = "macos")]
+    assert!(has_quarantine_attribute(&archive_target));
 
     // Not cached: the engine has to fetch it, and the fake one is not connected.
     app.core

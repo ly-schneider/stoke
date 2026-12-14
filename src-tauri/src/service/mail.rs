@@ -1,7 +1,9 @@
 //! Reading and acting on mail: lists, threads, actions, remote images, unsubscribe,
 //! attachments.
 
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,7 +23,8 @@ use crate::render::{message_detail, unsubscribe_of};
 /// A body download that failed (offline, server error) is not retried on every render.
 const BODY_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// Extensions that run code when opened. Such attachments can only be saved.
+/// Extensions that can execute, install, extract, or launch content when opened.
+/// Such attachments can only be saved.
 const NEVER_OPEN: &[&str] = &[
     "app",
     "command",
@@ -72,6 +75,24 @@ const NEVER_OPEN: &[&str] = &[
     "scr",
     "xpi",
     "crx",
+    "zip",
+    "rar",
+    "7z",
+    "tar",
+    "gz",
+    "tgz",
+    "bz2",
+    "tbz",
+    "tbz2",
+    "xz",
+    "txz",
+    "lz",
+    "lzma",
+    "z",
+    "zst",
+    "tzst",
+    "cab",
+    "arj",
 ];
 
 impl Core {
@@ -313,9 +334,15 @@ impl Core {
         let (filename, path) = self.attachment_file(attachment_id)?;
         if is_executable_name(&filename) || is_executable_name(&path.to_string_lossy()) {
             return Err(AppError::invalid(
-                "Dieser Anhang kann Programme enthalten. Sichere ihn und öffne ihn bewusst.",
+                "Dieser Anhang kann Programme enthalten oder beim Öffnen Dateien entpacken. Sichere ihn und öffne ihn bewusst.",
             ));
         }
+        stoke_sync::quarantine_attachment(&path).map_err(|error| {
+            tracing::warn!(error = %error, "quarantine attachment before opening");
+            AppError::invalid(
+                "Der Anhang konnte nicht sicher markiert werden und wurde nicht geöffnet.",
+            )
+        })?;
         self.desktop.open_path(&path).map_err(AppError::Invalid)
     }
 
@@ -324,9 +351,53 @@ impl Core {
         let Some(target) = self.desktop.save_file(&safe_file_name(&filename)) else {
             return Ok(());
         };
-        std::fs::copy(&path, &target)?;
+        let temporary = copy_to_temporary(&path, &target)?;
+        if let Err(error) = stoke_sync::quarantine_attachment(&temporary) {
+            let _ = std::fs::remove_file(&temporary);
+            tracing::warn!(error = %error, "quarantine saved attachment");
+            return Err(AppError::invalid(
+                "Der Anhang wurde nicht gespeichert, weil macOS die Quarantäne nicht setzen konnte. Ein vorhandenes Ziel blieb unverändert.",
+            ));
+        }
+        if let Err(error) = std::fs::rename(&temporary, &target) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
+        }
         Ok(())
     }
+}
+
+fn copy_to_temporary(source: &Path, target: &Path) -> io::Result<PathBuf> {
+    let directory = target
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    for _ in 0..8 {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let temporary = directory.join(format!(".stoke-{suffix}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => {
+                drop(file);
+                if let Err(error) = std::fs::copy(source, &temporary) {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(error);
+                }
+                return Ok(temporary);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique attachment temporary file",
+    ))
 }
 
 pub(crate) fn is_executable_name(name: &str) -> bool {

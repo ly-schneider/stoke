@@ -139,6 +139,7 @@ pub(crate) async fn fetch_attachment<S: ImapSession>(
     if let Some(p) = &rec.local_path
         && tokio::fs::try_exists(p).await.unwrap_or(false)
     {
+        crate::quarantine_attachment(Path::new(p)).map_err(Error::internal)?;
         return Ok(PathBuf::from(p));
     }
     let part = rec
@@ -175,6 +176,12 @@ pub(crate) async fn fetch_attachment<S: ImapSession>(
     tokio::fs::write(&path, &bytes)
         .await
         .map_err(Error::internal)?;
+    if let Err(error) = crate::quarantine_attachment(&path) {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(Error::Invalid(format!(
+            "Der Anhang konnte nicht sicher gespeichert werden: {error}"
+        )));
+    }
     let att = rec.attachment.id;
     let stored = path.to_string_lossy().into_owned();
     db(cx.store, move |s| {

@@ -1068,6 +1068,8 @@ async fn attachments_become_files() {
         .await
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"%PDF-1.4 Rechnung");
+    #[cfg(target_os = "macos")]
+    assert!(xattr::get(&path, "com.apple.quarantine").unwrap().is_some());
     assert!(path.starts_with(cache.path()));
     assert_eq!(
         h.store
