@@ -30,7 +30,7 @@ describe("compose", () => {
     await mock.settingsUpdate({ general: { undoSendSeconds: 0 } });
     await user.type(within(dialog).getByLabelText("An"), "jonas");
     await user.click(await within(dialog).findByRole("option", { name: /Jonas Brunner/ }));
-    expect(within(dialog).getByTitle("jonas@brunner-holzbau.ch")).toBeInTheDocument();
+    expect(within(dialog).getByTitle("jonas@brunner-holzbau.example")).toBeInTheDocument();
     await user.type(within(dialog).getByLabelText("Betreff"), "Kurze Frage");
     await user.keyboard("{Meta>}{Enter}{/Meta}");
     expect(await screen.findByRole("status", { name: "" })).toHaveTextContent("Wird gesendet");
@@ -159,9 +159,9 @@ describe("compose", () => {
 
 describe("compose helpers", () => {
   it("parses pasted address lists", () => {
-    expect(parseAddresses("Nora Aebi <nora@ruderclub-see.ch>, timo@wanderlog.app")).toEqual([
-      { name: "Nora Aebi", email: "nora@ruderclub-see.ch" },
-      { name: null, email: "timo@wanderlog.app" },
+    expect(parseAddresses("Nora Aebi <nora@ruderclub-see.example>, timo@wanderlog.example")).toEqual([
+      { name: "Nora Aebi", email: "nora@ruderclub-see.example" },
+      { name: null, email: "timo@wanderlog.example" },
     ]);
   });
 

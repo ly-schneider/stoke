@@ -1,10 +1,24 @@
 import { describe, expect, it, vi } from "vitest";
+import { logoUrl } from "../logos";
 import type { StokeEvent } from "../types";
 import { createMockApi } from "./index";
 
 const inbox = { kind: "unified", role: "inbox" } as const;
 
 describe("mock adapter", () => {
+  it("uses reserved example addresses and local artwork for fictional brand aliases", () => {
+    const api = createMockApi({ latency: 0 });
+    const addresses = [
+      ...api.state.accounts.map((account) => account.email),
+      ...api.state.hiddenAccounts.map((account) => account.email),
+      ...api.state.contacts.map((contact) => contact.email),
+      ...[...api.state.messages.values()].flatMap((message) => [message.from, ...message.to, ...message.cc, ...message.bcc].map((address) => address.email)),
+    ];
+    expect(addresses.filter((address) => !address.endsWith(".example"))).toEqual([]);
+    for (const domain of ["sbb", "stripe", "github", "galaxus", "infomaniak", "figma", "twint"])
+      expect(logoUrl(`${domain}.example`)).toBe(logoUrl(`${domain}.com`) ?? logoUrl(`${domain}.ch`));
+  });
+
   it("lists the unified inbox newest first with the designed counts", async () => {
     const api = createMockApi({ latency: 0 });
     const page = await api.threadsList({ view: inbox, filter: "all", limit: 5, cursor: null });
@@ -103,7 +117,7 @@ describe("mock adapter", () => {
     const saved = await api.draftSave({
       id: draft.id,
       accountId: 1,
-      to: [{ name: "Jonas Brunner", email: "jonas@brunner-holzbau.ch" }],
+      to: [{ name: "Jonas Brunner", email: "jonas@brunner-holzbau.example" }],
       cc: [],
       bcc: [],
       subject: "Termin",
@@ -124,7 +138,7 @@ describe("mock adapter", () => {
     await api.draftSave({
       id: draft.id,
       accountId: 1,
-      to: [{ name: "Nora Aebi", email: "nora@ruderclub-see.ch" }],
+      to: [{ name: "Nora Aebi", email: "nora@ruderclub-see.example" }],
       cc: [],
       bcc: [],
       subject: "Besprechung",
@@ -148,7 +162,7 @@ describe("mock adapter", () => {
       await api.draftSave({
         id: draft.id,
         accountId: 1,
-        to: [{ name: "Nora Aebi", email: "nora@ruderclub-see.ch" }],
+        to: [{ name: "Nora Aebi", email: "nora@ruderclub-see.example" }],
         cc: [],
         bcc: [],
         subject: "Besprechung",
@@ -172,7 +186,7 @@ describe("mock adapter", () => {
     const jonas = (await api.threadsList({ view: inbox, filter: "all", limit: 1, cursor: null })).threads[0];
     const [message] = await api.threadGet(jonas.id);
     const reply = await api.draftCreate("reply", null, message.id);
-    expect(reply.to).toEqual([{ name: "Jonas Brunner", email: "jonas@brunner-holzbau.ch" }]);
+    expect(reply.to).toEqual([{ name: "Jonas Brunner", email: "jonas@brunner-holzbau.example" }]);
     expect(reply.subject).toBe("Re: Offerte Website-Relaunch: zwei Rückfragen");
     expect(reply.bodyHtml).toMatch(/<p>Am [^<]+ schrieb Jonas Brunner [^<]+:<\/p><blockquote type="cite">/);
     expect(reply.accountId).toBe(1);
@@ -242,10 +256,10 @@ describe("mock adapter", () => {
 
   it("creates contacts and refuses duplicates", async () => {
     const api = createMockApi({ latency: 0 });
-    const c = await api.contactCreate({ name: "Lara Imhof", email: "lara@imhof-design.ch", company: null, phone: null });
+    const c = await api.contactCreate({ name: "Lara Imhof", email: "lara@imhof-design.example", company: null, phone: null });
     expect(c).toMatchObject({ name: "Lara Imhof", kind: "person", messageCount: 0 });
     expect((await api.contactsList("all", "imhof")).map((x) => x.id)).toEqual([c.id]);
-    await expect(api.contactCreate({ name: "x", email: "lara@imhof-design.ch", company: null, phone: null })).rejects.toThrow(/schon/);
+    await expect(api.contactCreate({ name: "x", email: "lara@imhof-design.example", company: null, phone: null })).rejects.toThrow(/schon/);
     await expect(api.contactCreate({ name: "x", email: "kein-mail", company: null, phone: null })).rejects.toThrow(/ungültig/);
   });
 
@@ -253,7 +267,7 @@ describe("mock adapter", () => {
     const api = createMockApi({ latency: 0 });
     const [account] = await api.accountsList();
     await expect(api.accountTest(account, null)).resolves.toBeUndefined();
-    await expect(api.accountTest({ ...account, email: "neu@beispiel.ch" }, null)).rejects.toThrow(/kein Passwort/);
+    await expect(api.accountTest({ ...account, email: "neu@beispiel.example" }, null)).rejects.toThrow(/kein Passwort/);
   });
 
   it("derives enabled and reports the key hint and validity", async () => {

@@ -1,12 +1,13 @@
 import { IconContext } from "@phosphor-icons/react";
 import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { Toasts } from "./components/Overlay";
-import { FirstRun } from "./features/onboarding/FirstRun";
 import { Shell } from "./features/shell/Shell";
 import type { Account } from "./lib/api";
 import { keys, onOpFailed, queryClient as defaultClient, useAccounts, useBackendEvents } from "./lib/query";
 import { dismissUndoToasts, toast } from "./lib/store";
+
+const FirstRun = lazy(() => import("./features/onboarding/FirstRun").then((module) => ({ default: module.FirstRun })));
 
 // The change was rolled back locally: an undo offered for it no longer applies.
 onOpFailed((message, accountId) => {
@@ -37,7 +38,9 @@ function Root() {
   if (onboarding || accounts.data.length === 0) {
     return (
       <>
-        <FirstRun onDone={() => setOnboarding(false)} />
+        <Suspense fallback={<div data-tauri-drag-region className="h-full bg-window" />}>
+          <FirstRun onDone={() => setOnboarding(false)} />
+        </Suspense>
         <Toasts />
       </>
     );

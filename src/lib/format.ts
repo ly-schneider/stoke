@@ -107,7 +107,7 @@ export function firstName(a: Address): string {
   return displayName(a).split(/\s+/)[0];
 }
 
-/** Two-letter monogram: "Jonas Brunner" -> "JB", "nora@x.ch" -> "NO". */
+/** Two-letter monogram: "Jonas Brunner" -> "JB", "nora@x.example" -> "NO". */
 export function initials(nameOrEmail: string): string {
   const clean = nameOrEmail.replace(/[<>"']/g, "").trim();
   const base = clean.includes("@") && !clean.includes(" ") ? clean.split("@")[0] : clean;

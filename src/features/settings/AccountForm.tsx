@@ -153,7 +153,7 @@ export function AccountForm({
             value={input.email}
             onChange={setEmail}
             type="email"
-            placeholder="du@beispiel.ch"
+            placeholder="du@beispiel.example"
             autoFocus={!account}
           />
           <Field

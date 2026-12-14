@@ -14,15 +14,22 @@ for (const [path, url] of Object.entries(sampleLogos)) {
 
 const mockAliases: Record<string, string> = {
   "sbb.ch": "sbb",
+  "sbb.example": "sbb",
   "stripe.com": "stripe",
+  "stripe.example": "stripe",
   "github.com": "github",
+  "github.example": "github",
   "galaxus.ch": "galaxus",
+  "galaxus.example": "galaxus",
   "infomaniak.com": "infomaniak",
+  "infomaniak.example": "infomaniak",
   "figma.com": "figma",
+  "figma.example": "figma",
   "notion.so": "notion",
   "linear.app": "linear",
   "cloudflare.com": "cloudflare",
   "twint.ch": "twint",
+  "twint.example": "twint",
 };
 
 /** URL of the sender logo for a domain, or null when only initials should show. */

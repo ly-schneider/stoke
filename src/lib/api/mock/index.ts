@@ -1128,7 +1128,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       if (!acc) return;
       const threadId = s.nextId++;
       const id = s.nextId++;
-      const from: Address = { name: "Lea Zbinden", email: "lea.zbinden@tramhaus.ch" };
+      const from: Address = { name: "Lea Zbinden", email: "lea.zbinden@tramhaus.example" };
       s.threads.set(threadId, {
         id: threadId,
         accountId: acc.id,

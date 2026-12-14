@@ -102,36 +102,36 @@ const p = (name: string, email: string): Address => ({ name, email });
 export const ACC = { atelier: 1, wanderlog: 2, privat: 3, tramhaus: 4, ruderclub: 5 } as const;
 
 const me: Record<number, Address> = {
-  1: p("Mara Keller", "mara@ateliernord.ch"),
-  2: p("Mara Keller", "team@wanderlog.app"),
-  3: p("Mara Keller", "mara@kellerpost.ch"),
-  4: p("Mara Keller", "hallo@tramhaus.ch"),
-  5: p("Mara Keller", "vorstand@ruderclub-see.ch"),
+  1: p("Mara Keller", "mara@atelier-nord.example"),
+  2: p("Mara Keller", "team@wanderlog.example"),
+  3: p("Mara Keller", "mara@kellerpost.example"),
+  4: p("Mara Keller", "hallo@tramhaus.example"),
+  5: p("Mara Keller", "vorstand@ruderclub-see.example"),
 };
 
-const jonas = p("Jonas Brunner", "jonas@brunner-holzbau.ch");
-const selina = p("Selina Marti", "selina@studio-marti.ch");
-const nora = p("Nora Aebi", "nora.aebi@ruderclub-see.ch");
-const timo = p("Timo Frei", "timo@wanderlog.app");
-const sandra = p("Sandra Steiner", "sandra@steiner-gastro.ch");
-const urs = p("Urs Thalmann", "urs@thalmann-druck.ch");
-const nadia = p("Nadia Schürch", "nadia@schuerch-events.ch");
-const tanja = p("Tanja Weber", "tanja@weber-ventures.ch");
-const reto = p("Reto Vogel", "reto@vogelnest.ch");
-const lea = p("Lea Zbinden", "lea.zbinden@tramhaus.ch");
-const marco = p("Marco Wyss", "kasse@ruderclub-see.ch");
-const anna = p("Anna Schmid", "anna@schmid-treuhand.ch");
-const sbb = p("SBB", "newsletter@sbb.ch");
-const stripe = p("Stripe", "notifications@stripe.com");
-const github = p("GitHub", "notifications@github.com");
-const infomaniak = p("Infomaniak", "billing@infomaniak.com");
-const galaxus = p("Galaxus", "info@galaxus.ch");
-const figma = p("Figma", "notifications@figma.com");
-const twint = p("TWINT", "noreply@twint.ch");
-const swisscom = p("Swisscom", "rechnung@swisscom.ch");
-const theater = p("Theater am Gleis", "programm@theater-am-gleis.ch");
-const velostation = p("Velostation", "info@velostation-luzern.ch");
-const zytglogge = p("Zytglogge Kulturagenda", "agenda@zytglogge-kultur.ch");
+const jonas = p("Jonas Brunner", "jonas@brunner-holzbau.example");
+const selina = p("Selina Marti", "selina@studio-marti.example");
+const nora = p("Nora Aebi", "nora.aebi@ruderclub-see.example");
+const timo = p("Timo Frei", "timo@wanderlog.example");
+const sandra = p("Sandra Steiner", "sandra@steiner-gastro.example");
+const urs = p("Urs Thalmann", "urs@thalmann-druck.example");
+const nadia = p("Nadia Schürch", "nadia@schuerch-events.example");
+const tanja = p("Tanja Weber", "tanja@weber-ventures.example");
+const reto = p("Reto Vogel", "reto@vogelnest.example");
+const lea = p("Lea Zbinden", "lea.zbinden@tramhaus.example");
+const marco = p("Marco Wyss", "kasse@ruderclub-see.example");
+const anna = p("Anna Schmid", "anna@schmid-treuhand.example");
+const sbb = p("SBB", "newsletter@sbb.example");
+const stripe = p("Stripe", "notifications@stripe.example");
+const github = p("GitHub", "notifications@github.example");
+const infomaniak = p("Infomaniak", "billing@infomaniak.example");
+const galaxus = p("Galaxus", "info@galaxus.example");
+const figma = p("Figma", "notifications@figma.example");
+const twint = p("TWINT", "noreply@twint.example");
+const swisscom = p("Swisscom", "rechnung@swisscom.example");
+const theater = p("Theater am Gleis", "programm@theater-am-gleis.example");
+const velostation = p("Velostation", "info@velostation-luzern.example");
+const zytglogge = p("Zytglogge Kulturagenda", "agenda@zytglogge-kultur.example");
 
 // ---------- Builder ----------
 
@@ -527,11 +527,11 @@ export function createFixtures(now = Date.now()): MockState {
   const b = new Builder();
   const A = ACC;
 
-  b.account(A.atelier, "Atelier Nord", "mara@ateliernord.ch", "triage", ["Aufträge", "Rechnungen"]);
-  b.account(A.wanderlog, "Wanderlog", "team@wanderlog.app", "triage", ["Investoren"]);
-  b.account(A.privat, "Privat", "mara@kellerpost.ch", "triage", ["Reisen"]);
-  b.account(A.tramhaus, "Tramhaus", "hallo@tramhaus.ch", "read", ["Programm"]);
-  b.account(A.ruderclub, "Ruderclub", "vorstand@ruderclub-see.ch", "read", []);
+  b.account(A.atelier, "Atelier Nord", "mara@atelier-nord.example", "triage", ["Aufträge", "Rechnungen"]);
+  b.account(A.wanderlog, "Wanderlog", "team@wanderlog.example", "triage", ["Investoren"]);
+  b.account(A.privat, "Privat", "mara@kellerpost.example", "triage", ["Reisen"]);
+  b.account(A.tramhaus, "Tramhaus", "hallo@tramhaus.example", "read", ["Programm"]);
+  b.account(A.ruderclub, "Ruderclub", "vorstand@ruderclub-see.example", "read", []);
 
   // --- Today ---
   const jonasThread = b.thread({
@@ -554,7 +554,7 @@ export function createFixtures(now = Date.now()): MockState {
   b.thread({
     account: A.wanderlog,
     category: "notification",
-    logo: "stripe.com",
+    logo: "stripe.example",
     subject: "Auszahlung von CHF 2’480.00 ist unterwegs",
     messages: [
       {
@@ -571,7 +571,7 @@ export function createFixtures(now = Date.now()): MockState {
   b.thread({
     account: A.privat,
     category: "newsletter",
-    logo: "sbb.ch",
+    logo: "sbb.example",
     subject: "Fahrplanwechsel am 13. Dezember: Das ändert sich",
     messages: [
       {
@@ -618,7 +618,7 @@ export function createFixtures(now = Date.now()): MockState {
   b.thread({
     account: A.wanderlog,
     category: "notification",
-    logo: "github.com",
+    logo: "github.example",
     subject: "[wanderlog/app] Offline-Sync für gespeicherte Routen (#482)",
     messages: [
       {
@@ -636,7 +636,7 @@ export function createFixtures(now = Date.now()): MockState {
   b.thread({
     account: A.atelier,
     category: "receipt",
-    logo: "infomaniak.com",
+    logo: "infomaniak.example",
     subject: "Deine Rechnung für Dezember ist verfügbar",
     messages: [
       {
@@ -667,7 +667,7 @@ export function createFixtures(now = Date.now()): MockState {
   b.thread({
     account: A.privat,
     category: "notification",
-    logo: "galaxus.ch",
+    logo: "galaxus.example",
     subject: "Deine Bestellung ist unterwegs",
     messages: [
       {
@@ -683,7 +683,7 @@ export function createFixtures(now = Date.now()): MockState {
   b.thread({
     account: A.atelier,
     category: "notification",
-    logo: "figma.com",
+    logo: "figma.example",
     subject: "Timo Frei hat dich in «Wanderlog Onboarding» erwähnt",
     messages: [{ from: figma, date: at(-1, "09:15", now), html: figmaHtml }],
   });
@@ -786,7 +786,7 @@ export function createFixtures(now = Date.now()): MockState {
   b.thread({
     account: A.privat,
     category: "receipt",
-    logo: "twint.ch",
+    logo: "twint.example",
     subject: "Zahlung an Bäckerei Frey bestätigt",
     messages: [{ from: twint, date: at(-4, "07:53", now), html: twintHtml, seen: false }],
   });
@@ -1014,15 +1014,15 @@ export function createFixtures(now = Date.now()): MockState {
     firstSeen: new Date(2024, 2, 18, 10, 0).getTime(),
     lastSeen: at(0, "09:42", now),
   });
-  add({ ...figma, name: "Figma", kind: "company", logoDomain: "figma.com", messageCount: 112 });
+  add({ ...figma, name: "Figma", kind: "company", logoDomain: "figma.example", messageCount: 112 });
   add({ ...timo, name: timo.name!, messageCount: 214, accountIds: [A.wanderlog] });
-  add({ ...galaxus, name: "Galaxus", kind: "company", logoDomain: "galaxus.ch", messageCount: 26, accountIds: [A.privat] });
-  add({ ...github, name: "GitHub", kind: "company", logoDomain: "github.com", messageCount: 391, accountIds: [A.wanderlog] });
-  add({ ...infomaniak, name: "Infomaniak", kind: "company", logoDomain: "infomaniak.com", messageCount: 24, trustImages: true });
+  add({ ...galaxus, name: "Galaxus", kind: "company", logoDomain: "galaxus.example", messageCount: 26, accountIds: [A.privat] });
+  add({ ...github, name: "GitHub", kind: "company", logoDomain: "github.example", messageCount: 391, accountIds: [A.wanderlog] });
+  add({ ...infomaniak, name: "Infomaniak", kind: "company", logoDomain: "infomaniak.example", messageCount: 24, trustImages: true });
   add({ ...selina, name: selina.name!, important: true, messageCount: 63 });
-  add({ ...sbb, name: "SBB", kind: "company", logoDomain: "sbb.ch", messageCount: 52, accountIds: [A.privat] });
-  add({ ...stripe, name: "Stripe", kind: "company", logoDomain: "stripe.com", messageCount: 88, accountIds: [A.wanderlog] });
-  add({ ...twint, name: "TWINT", kind: "company", logoDomain: "twint.ch", messageCount: 140, accountIds: [A.privat] });
+  add({ ...sbb, name: "SBB", kind: "company", logoDomain: "sbb.example", messageCount: 52, accountIds: [A.privat] });
+  add({ ...stripe, name: "Stripe", kind: "company", logoDomain: "stripe.example", messageCount: 88, accountIds: [A.wanderlog] });
+  add({ ...twint, name: "TWINT", kind: "company", logoDomain: "twint.example", messageCount: 140, accountIds: [A.privat] });
   add({ ...swisscom, name: "Swisscom", kind: "company", messageCount: 36, accountIds: [A.privat] });
   add({ ...theater, name: theater.name!, kind: "company", messageCount: 18, accountIds: [A.privat] });
   add({ ...velostation, name: velostation.name!, kind: "company", messageCount: 7, accountIds: [A.privat] });

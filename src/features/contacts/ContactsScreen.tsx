@@ -24,6 +24,7 @@ import { keys, queryClient, useAccounts, useContact, useContacts, useFolders, us
 import { openSettings, openView, toast, ui, useUi } from "../../lib/store";
 import { openNewCompose } from "../compose/openCompose";
 import { describeRule } from "../settings/rules";
+import { setVisibleContacts } from "./hotkeys";
 
 function sortKey(c: Contact) {
   if (c.kind === "company") return c.name;
@@ -44,29 +45,7 @@ function subline(c: Contact) {
 
 type Item = { kind: "letter"; letter: string; first: boolean } | { kind: "contact"; contact: Contact };
 
-let visibleContacts: number[] = [];
-
-/** Keyboard handling while the contacts screen is in front. */
-export function handleContactsKey(e: KeyboardEvent): boolean {
-  if (e.metaKey || e.ctrlKey || e.altKey) return false;
-  const { contactId } = ui.get();
-  const idx = contactId === null ? -1 : visibleContacts.indexOf(contactId);
-  if (e.key === "j" || e.key === "ArrowDown") {
-    const next = visibleContacts[Math.min(visibleContacts.length - 1, idx + 1)];
-    if (next !== undefined) ui.set({ contactId: next });
-    return true;
-  }
-  if (e.key === "k" || e.key === "ArrowUp") {
-    const next = visibleContacts[Math.max(0, idx - 1)];
-    if (next !== undefined) ui.set({ contactId: next });
-    return true;
-  }
-  if (e.key === "/") {
-    document.getElementById("contact-search")?.focus();
-    return true;
-  }
-  return false;
-}
+export { handleContactsKey } from "./hotkeys";
 
 function ContactList() {
   const filter = useUi((s) => s.contactFilter);
@@ -93,7 +72,7 @@ function ContactList() {
   }, [contacts]);
 
   useEffect(() => {
-    visibleContacts = (contacts ?? []).map((c) => c.id);
+    setVisibleContacts((contacts ?? []).map((c) => c.id));
     if (selected === null && contacts?.length) ui.set({ contactId: contacts[0].id });
   }, [contacts, selected]);
 
@@ -293,7 +272,7 @@ function CreateContact({ onClose }: { onClose: () => void }) {
           Neuer Kontakt
         </h2>
         {field("Name", name, setName, { autoFocus: true, placeholder: "Vorname Nachname" })}
-        {field("E-Mail", email, setEmail, { type: "email", placeholder: "name@beispiel.ch" })}
+        {field("E-Mail", email, setEmail, { type: "email", placeholder: "name@beispiel.example" })}
         <div className="grid grid-cols-2 gap-3">
           {field("Firma", company, setCompany)}
           {field("Telefon", phone, setPhone)}

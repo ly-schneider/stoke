@@ -36,10 +36,10 @@ describe("settings and contacts", () => {
     await user.click(await screen.findByRole("button", { name: "Kontakt hinzufügen" }));
     const dialog = await screen.findByRole("dialog");
     await user.type(within(dialog).getByLabelText("Name"), "Lara Imhof");
-    await user.type(within(dialog).getByLabelText("E-Mail"), "lara@imhof-design.ch");
+    await user.type(within(dialog).getByLabelText("E-Mail"), "lara@imhof-design.example");
     await user.click(within(dialog).getByRole("button", { name: "Hinzufügen" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    expect(mock.state.contacts.some((c) => c.email === "lara@imhof-design.ch")).toBe(true);
+    expect(mock.state.contacts.some((c) => c.email === "lara@imhof-design.example")).toBe(true);
     expect(await screen.findByRole("heading", { level: 1, name: "Lara Imhof" })).toBeInTheDocument();
   });
 });

@@ -499,20 +499,20 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
     s.cache_file(offer, "skizze.png", &sketch)?;
     store.message_set_summary(offer, Some("Jonas schickt die überarbeitete Offerte über CHF 18'650 und könnte im Februar starten."))?;
 
-    let (_, figma_thread) = s.put(atelier.inbox, Mail::new(("Figma", "notifications@figma.com"), &atelier, "Selina Marti hat dich in «Website Relaunch» erwähnt", s.ago(3 * HOUR))
+    let (_, figma_thread) = s.put(atelier.inbox, Mail::new(("Figma", "notifications@figma.example"), &atelier, "Selina Marti hat dich in «Website Relaunch» erwähnt", s.ago(3 * HOUR))
         .html("<p><strong>Selina Marti</strong> hat dich in einem Kommentar erwähnt:</p><blockquote>Kannst du die Farben im Header noch einmal prüfen?</blockquote>")
-        .verified("figma.com"))?;
-    let (stripe, _) = s.put(atelier.inbox, Mail::new(("Stripe", "notifications@stripe.com"), &atelier, "Auszahlung über CHF 4'280.00 ist unterwegs", s.ago(DAY + 2 * HOUR))
+        .verified("figma.example"))?;
+    let (stripe, _) = s.put(atelier.inbox, Mail::new(("Stripe", "notifications@stripe.example"), &atelier, "Auszahlung über CHF 4'280.00 ist unterwegs", s.ago(DAY + 2 * HOUR))
         .html("<p>Eine Auszahlung über <strong>CHF 4'280.00</strong> ist unterwegs auf dein Konto bei der Bank. Sie sollte in zwei Arbeitstagen ankommen.</p>")
-        .verified("stripe.com")
+        .verified("stripe.example")
         .seen())?;
     s.put(atelier.inbox, Mail::new(selina, &atelier, "Moodboard für Tramhaus", s.ago(5 * HOUR))
         .html("<p>Hoi Mara</p><p>Ich habe das Moodboard für das Tramhaus-Plakat ergänzt: mehr Holz, weniger Grau. Sag mir, was du davon hältst.</p><p>Selina</p>"))?;
 
     // Wanderlog
-    let (_, github_thread) = s.put(wanderlog.inbox, Mail::new(("GitHub", "notifications@github.com"), &wanderlog, "[wanderlog/app] Offline-Karten für Touren (PR #482)", s.ago(25 * MINUTE))
+    let (_, github_thread) = s.put(wanderlog.inbox, Mail::new(("GitHub", "notifications@github.example"), &wanderlog, "[wanderlog/app] Offline-Karten für Touren (PR #482)", s.ago(25 * MINUTE))
         .text("timo-frei requested your review on this pull request.\n\nOffline-Karten werden jetzt pro Tour vorgeladen.\n\n3 files changed")
-        .verified("github.com"))?;
+        .verified("github.example"))?;
     s.put(wanderlog.inbox, Mail::new(timo, &wanderlog, "Investoren-Update Dezember", s.ago(DAY + 4 * HOUR))
         .html("<p>Hallo zusammen</p><p>Kurz zum Dezember:</p><ul><li>12'400 aktive Wandernde (+18 %)</li><li>Offline-Karten gehen nächste Woche live</li><li>Runway bis Oktober 2027</li></ul><p>Timo</p>")
         .starred()
@@ -532,13 +532,13 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
     s.put(
         privat.inbox,
         Mail::new(
-            ("Galaxus", "info@galaxus.ch"),
+            ("Galaxus", "info@galaxus.example"),
             &privat,
             "Deine Bestellung 31415926 ist unterwegs",
             s.ago(4 * HOUR),
         )
         .html(RECEIPT_HTML)
-        .verified("galaxus.ch")
+        .verified("galaxus.example")
         .seen(),
     )?;
     s.put(privat.inbox, Mail::new(reto, &privat, "Velotour am Sonntag", s.ago(DAY))
@@ -549,9 +549,9 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
     // Tramhaus
     s.put(tramhaus.inbox, Mail::new(lea, &tramhaus, "Programm Januar: letzte Korrekturen", s.ago(90 * MINUTE))
         .html("<p>Hallo Mara</p><p>Im Programm Januar fehlt noch die Lesung vom 17. Kannst du die Seite bis morgen ergänzen? Der Druck ist am Freitag.</p><p>Danke und Gruss<br>Lea</p>"))?;
-    s.put(tramhaus.inbox, Mail::new(("Infomaniak", "billing@infomaniak.com"), &tramhaus, "Ihre Rechnung 2026-12", s.ago(2 * DAY + HOUR))
+    s.put(tramhaus.inbox, Mail::new(("Infomaniak", "billing@infomaniak.example"), &tramhaus, "Ihre Rechnung 2026-12", s.ago(2 * DAY + HOUR))
         .html("<p>Guten Tag</p><p>Ihre Rechnung für Dezember über <strong>CHF 19.80</strong> ist bereit. Der Betrag wird am 20. Dezember belastet.</p>")
-        .verified("infomaniak.com")
+        .verified("infomaniak.example")
         .seen())?;
 
     // Ruderclub: one body is not downloaded yet.
@@ -610,7 +610,7 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
         },
     )?;
     patch(
-        "info@galaxus.ch",
+        "info@galaxus.example",
         ContactPatch {
             trust_images: Some(true),
             ..Default::default()
@@ -679,7 +679,7 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
             conditions: vec![RuleCondition {
                 field: RuleField::From,
                 op: RuleOp::EndsWith,
-                value: "@stripe.com".into(),
+                value: "@stripe.example".into(),
             }],
             actions: vec![RuleAction::Move {
                 folder_id: rechnungen,
@@ -705,7 +705,7 @@ pub fn seed(store: &Store, attachments: &Path) -> stoke_core::Result<bool> {
             conditions: vec![RuleCondition {
                 field: RuleField::From,
                 op: RuleOp::EndsWith,
-                value: "@github.com".into(),
+                value: "@github.example".into(),
             }],
             actions: vec![RuleAction::SetCategory {
                 category: Category::Notification,
@@ -957,15 +957,50 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
         assert!(seed(&store, dir.path()).unwrap());
-        assert_eq!(store.accounts_list().unwrap().len(), 5);
-        assert!(store.folders_list().unwrap().len() >= 30);
+        let accounts = store.accounts_list().unwrap();
+        assert_eq!(accounts.len(), 5);
         assert!(
-            store
-                .contacts_list(stoke_core::ContactFilter::All, None)
-                .unwrap()
-                .len()
-                >= 10
+            accounts
+                .iter()
+                .all(|account| account.email.ends_with(".example"))
         );
+        assert!(store.folders_list().unwrap().len() >= 30);
+        let contacts = store
+            .contacts_list(stoke_core::ContactFilter::All, None)
+            .unwrap();
+        assert!(contacts.len() >= 10);
+        assert!(
+            contacts
+                .iter()
+                .all(|contact| contact.email.ends_with(".example"))
+        );
+
+        let mut message_addresses_are_fictional = true;
+        for role in [
+            stoke_core::UnifiedRole::Inbox,
+            stoke_core::UnifiedRole::Sent,
+        ] {
+            let page = store
+                .threads_list(&stoke_core::ThreadQuery {
+                    view: stoke_core::MailboxView::Unified { role },
+                    filter: stoke_core::ThreadFilter::All,
+                    limit: 500,
+                    cursor: None,
+                })
+                .unwrap();
+            for thread in page.threads {
+                for message in store.thread_get(thread.id).unwrap() {
+                    message_addresses_are_fictional &= message.from.email.ends_with(".example");
+                    message_addresses_are_fictional &= message
+                        .to
+                        .iter()
+                        .chain(&message.cc)
+                        .chain(&message.bcc)
+                        .all(|address| address.email.ends_with(".example"));
+                }
+            }
+        }
+        assert!(message_addresses_are_fictional);
         assert_eq!(store.drafts_list(None).unwrap().len(), 2);
         assert!(
             store

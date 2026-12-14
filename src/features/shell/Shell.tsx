@@ -1,16 +1,18 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { Toasts } from "../../components/Overlay";
 import { ui, useUi } from "../../lib/store";
-import { CommandPalette } from "../palette/CommandPalette";
-import { Compose } from "../compose/Compose";
 import { openNewCompose } from "../compose/openCompose";
-import { ContactsScreen, handleContactsKey } from "../contacts/ContactsScreen";
+import { Compose } from "../compose/Compose";
+import { handleContactsKey } from "../contacts/hotkeys";
+import { CommandPalette } from "../palette/CommandPalette";
 import { handleMailKey } from "../mail/hotkeys";
 import { ThreadList } from "../mail/ThreadList";
 import { Reader } from "../mail/Reader";
-import { SettingsScreen } from "../settings/SettingsScreen";
 import { PasswordPrompt } from "./PasswordPrompt";
 import { Sidebar } from "./Sidebar";
+
+const ContactsScreen = lazy(() => import("../contacts/ContactsScreen").then((module) => ({ default: module.ContactsScreen })));
+const SettingsScreen = lazy(() => import("../settings/SettingsScreen").then((module) => ({ default: module.SettingsScreen })));
 
 export function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -85,8 +87,10 @@ export function Shell() {
           <Reader />
         </>
       )}
-      {screen === "contacts" && <ContactsScreen />}
-      {screen === "settings" && <SettingsScreen />}
+      <Suspense fallback={null}>
+        {screen === "contacts" && <ContactsScreen />}
+        {screen === "settings" && <SettingsScreen />}
+      </Suspense>
       {compose && <Compose key={compose.draftId} draftId={compose.draftId} />}
       {paletteOpen && <CommandPalette />}
       <PasswordPrompt />

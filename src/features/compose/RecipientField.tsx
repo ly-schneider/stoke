@@ -7,7 +7,7 @@ import { displayName, initials } from "../../lib/format";
 
 const EMAIL = /^[^\s@<>,;]+@[^\s@<>,;]+\.[^\s@<>,;]+$/;
 
-/** Parses "Name <a@b.ch>, c@d.ch" into addresses. */
+/** Parses "Name <a@b.example>, c@d.example" into addresses. */
 export function parseAddresses(raw: string): Address[] {
   return raw
     .split(/[,;\n]+/)
