@@ -1,6 +1,7 @@
 node_modules
 dist
 target
+/src-tauri/binaries/
 src-tauri/gen/schemas
 .DS_Store
 *.local

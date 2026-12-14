@@ -89,3 +89,7 @@ Tools: list accounts, folders and threads; search; read a thread; list and read 
 - Times are Unix milliseconds. Ids are integers.
 
 The frontend talks to the backend only through `src/lib/api`. It ships two adapters: `tauri` (real) and `mock` (fixtures, used by `pnpm dev` in a browser and by tests).
+
+## Local macOS package
+
+Run `pnpm build:app` from the repository root. The build compiles `stoke-mcp` separately, then bundles the CLI next to the app executable in `Stoke.app/Contents/MacOS`. The script prints the bundle path, checks that the bundled CLI runs, and verifies the local ad-hoc signature.
