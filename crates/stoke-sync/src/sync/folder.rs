@@ -53,7 +53,7 @@ pub(crate) async fn sync_folder<S: ImapSession>(
         .is_some_and(|(before, now)| now < before);
     if state.uidvalidity.is_some_and(|v| v != status.uidvalidity) || uidnext_went_back {
         tracing::info!(folder = %folder.path, "UIDs were reassigned, refetching");
-        db(cx.store, move |s| s.folder_reset(folder_id)).await?;
+        db(cx.store, move |s| s.folder_uid_recovery_begin(folder_id)).await?;
         cx.mail_changed(Vec::new());
         state = FolderSyncState::default();
         queued.clear();
@@ -61,9 +61,10 @@ pub(crate) async fn sync_folder<S: ImapSession>(
     }
     let first = state.uidvalidity.is_none();
     out.first_sync = first;
-    // Arrived since the last sync means a UID at or above the UIDNEXT seen then, however
-    // the message was found.
-    let prev_next = if first { None } else { state.uidnext };
+    let recovery = db(cx.store, move |s| {
+        s.folder_uid_recovery_started_at(folder_id)
+    })
+    .await?;
     tracing::debug!(
         folder = %folder.path,
         exists = status.exists,
@@ -147,7 +148,7 @@ pub(crate) async fn sync_folder<S: ImapSession>(
         let mut inserted = report.inserted;
         inserted.sort_unstable_by_key(|m| std::cmp::Reverse(m.uid));
         for m in inserted {
-            if m.first_copy && prev_next.is_some_and(|p| m.uid >= p) {
+            if m.first_copy && m.arrived_new {
                 out.arrived.push(m.id);
             }
             out.inserted.push(m.id);
@@ -193,7 +194,7 @@ pub(crate) async fn sync_folder<S: ImapSession>(
         uidvalidity: Some(status.uidvalidity),
         // Kept back while the server's answers do not add up, so that the next sync still
         // reports what arrives in between as new.
-        uidnext: if first || consistent {
+        uidnext: if consistent {
             status.uidnext.or_else(|| max_uid.map(|m| m + 1))
         } else {
             state.uidnext
@@ -205,6 +206,12 @@ pub(crate) async fn sync_folder<S: ImapSession>(
         s.folder_set_sync_state(folder_id, &new_state)
     })
     .await?;
+    if recovery.is_some() && out.backfill.is_empty() && consistent {
+        let threads = db(cx.store, move |s| s.folder_uid_recovery_finish(folder_id)).await?;
+        if !threads.is_empty() {
+            cx.mail_changed(threads);
+        }
+    }
     Ok(out)
 }
 

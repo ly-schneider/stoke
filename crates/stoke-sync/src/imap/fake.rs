@@ -547,7 +547,9 @@ impl ImapSession for FakeSession {
         let mut st = self.live()?;
         st.log.push(format!("UID EXPUNGE {path} {uids:?}"));
         let folder = st.folders.get_mut(&path).ok_or(Error::ConnectionLost)?;
-        folder.messages.retain(|u, m| !(m.deleted && uids.contains(u)));
+        folder
+            .messages
+            .retain(|u, m| !(m.deleted && uids.contains(u)));
         Ok(())
     }
 

@@ -2,9 +2,10 @@
 //! follow its heartbeat.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use stoke_core::{Id, MailboxView, StokeEvent, ThreadFilter, ThreadQuery, UnifiedRole};
+use stoke_privacy::{PREVIEW_CHARS, visible_preview};
 
 use crate::core::{Core, now_ms};
 use crate::error::AppResult;
@@ -12,6 +13,10 @@ use crate::error::AppResult;
 const SNOOZE_EVERY: Duration = Duration::from_secs(30);
 const WATCH_EVERY: Duration = Duration::from_millis(1500);
 const KEEP_FINISHED_OPS_MS: i64 = 7 * 24 * 3600 * 1000;
+const SNIPPET_REPAIR_IDLE: Duration = Duration::from_secs(30);
+const SNIPPET_REPAIR_PAUSE: Duration = Duration::from_millis(200);
+const SNIPPET_REPAIR_NOTIFY: Duration = Duration::from_secs(1);
+const SNIPPET_REPAIR_BATCH: u32 = 16;
 
 /// What the watcher saw last.
 #[derive(Debug, Default, Clone, Copy)]
@@ -122,6 +127,48 @@ async fn blocking<T: Send + 'static>(
 }
 
 pub fn start(core: Arc<Core>) {
+    let snippets = Arc::clone(&core);
+    tauri::async_runtime::spawn(async move {
+        let mut last_notification = Instant::now();
+        loop {
+            let repaired = blocking(&snippets, |c| {
+                let pending = match c.store.message_html_snippets_pending(SNIPPET_REPAIR_BATCH) {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        tracing::warn!(%error, "load pending HTML snippets");
+                        return (false, false);
+                    }
+                };
+                let has_pending = !pending.is_empty();
+                let mut changed = false;
+                for item in pending {
+                    let preview = visible_preview(&item.html, PREVIEW_CHARS);
+                    match c.store.message_set_html_snippet(&item, &preview) {
+                        Ok(updated) => changed |= updated,
+                        Err(error) => tracing::warn!(%error, message_id = item.message_id, "repair HTML snippet"),
+                    }
+                }
+                (has_pending, changed)
+            })
+            .await;
+            let (has_pending, changed) = repaired.unwrap_or((false, false));
+            let mut notified = false;
+            if changed && last_notification.elapsed() >= SNIPPET_REPAIR_NOTIFY {
+                snippets.mail_changed(Vec::new());
+                last_notification = Instant::now();
+                notified = true;
+            }
+            if !has_pending {
+                if changed && !notified {
+                    snippets.mail_changed(Vec::new());
+                    last_notification = Instant::now();
+                }
+                tokio::time::sleep(SNIPPET_REPAIR_IDLE).await;
+            } else {
+                tokio::time::sleep(SNIPPET_REPAIR_PAUSE).await;
+            }
+        }
+    });
     let snooze = Arc::clone(&core);
     tauri::async_runtime::spawn(async move {
         let mut tick = tokio::time::interval(SNOOZE_EVERY);

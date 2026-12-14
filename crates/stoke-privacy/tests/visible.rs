@@ -2,13 +2,25 @@
 
 use stoke_privacy::{
     Body, MessageInput, Policy, html_to_text, preview, render_message, sanitize, strip_invisible,
-    visible_text,
+    visible_preview, visible_text,
 };
 
 const NEWSLETTER: &str = include_str!("fixtures/newsletter.html");
 const RECEIPT: &str = include_str!("fixtures/receipt.html");
 const REPLY: &str = include_str!("fixtures/reply.html");
 const PHISHING: &str = include_str!("fixtures/phishing.html");
+
+#[test]
+fn inbox_preview_uses_only_visible_html_text() {
+    let html = "<div style=\"display:none\">Fictional private preheader</div><p>Fictional readable message</p>";
+    let snippet = visible_preview(html, 200);
+
+    assert_eq!(snippet, "Fictional readable message");
+    assert_eq!(
+        preview(Body::Html(html), 200),
+        "Fictional private preheader Fictional readable message"
+    );
+}
 
 /// Wraps a snippet that hides `SECRET` between two visible words.
 fn hidden(snippet: &str) -> String {

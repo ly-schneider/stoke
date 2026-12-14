@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, OrNotFound, Result};
+use crate::ops::{OpPayload, OpStatus};
 use crate::store::Store;
 use crate::threading;
 use crate::types::{
@@ -466,6 +467,91 @@ impl Store {
                 [folder_id],
             )?;
             Ok(())
+        })
+    }
+
+    /// Keeps local message rows while detaching their old UIDs for a persistent rebuild.
+    pub fn folder_uid_recovery_begin(&self, folder_id: Id) -> Result<()> {
+        const STALE_UID_ERROR: &str =
+            "UIDs wurden neu vergeben; der alte Löschauftrag wurde verworfen.";
+        self.write(|tx| {
+            let folder = folder_get(tx, folder_id)?;
+            let prior_sync: Option<i64> = tx
+                .prepare_cached("SELECT synced_at FROM folders WHERE id = ?1")?
+                .query_row([folder_id], |r| r.get(0))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO folder_uid_recovery (folder_id, synced_at) VALUES (?1, ?2)",
+                params![folder_id, prior_sync],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO folder_uid_recovery_messages (folder_id, message_id)
+                 SELECT ?1, id FROM messages WHERE remote_folder_id = ?1 AND uid IS NOT NULL",
+                [folder_id],
+            )?;
+            tx.execute(
+                "UPDATE messages SET uid = NULL, modseq = NULL WHERE remote_folder_id = ?1",
+                [folder_id],
+            )?;
+            tx.execute(
+                "UPDATE folders SET uidvalidity = NULL, uidnext = NULL, highestmodseq = NULL,
+                   synced_at = NULL WHERE id = ?1",
+                [folder_id],
+            )?;
+
+            let queued: Vec<(Id, String)> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id, payload FROM ops WHERE account_id = ?1
+                     AND status IN ('pending', 'running') AND kind IN ('delete', 'deleteDraft')",
+                )?;
+                let rows = stmt.query_map([folder.account_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (op_id, raw) in queued {
+                let payload: OpPayload = serde_json::from_str(&raw)?;
+                let uses_folder = match payload {
+                    OpPayload::Delete { folder_id: id, .. }
+                    | OpPayload::DeleteDraft { folder_id: id, .. } => id == folder_id,
+                    _ => false,
+                };
+                if uses_folder {
+                    tx.execute(
+                        "UPDATE ops SET status = ?2, error = ?3, updated_at = ?4 WHERE id = ?1",
+                        params![op_id, OpStatus::Failed, STALE_UID_ERROR, self.now()],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn folder_uid_recovery_started_at(&self, folder_id: Id) -> Result<Option<Option<UnixMs>>> {
+        self.read(|conn| {
+            Ok(conn
+                .prepare_cached("SELECT synced_at FROM folder_uid_recovery WHERE folder_id = ?1")?
+                .query_row([folder_id], |r| r.get(0))
+                .optional()?)
+        })
+    }
+
+    /// Removes only rows detached by this recovery once the replacement UID set is complete.
+    pub fn folder_uid_recovery_finish(&self, folder_id: Id) -> Result<Vec<Id>> {
+        self.write(|tx| {
+            folder_get(tx, folder_id)?;
+            let ids: Vec<Id> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT r.message_id FROM folder_uid_recovery_messages r
+                     JOIN messages m ON m.id = r.message_id
+                     WHERE r.folder_id = ?1 AND m.uid IS NULL",
+                )?;
+                let rows = stmt.query_map([folder_id], |r| r.get(0))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let threads = crate::ingest::delete_messages(tx, &ids)?;
+            tx.execute(
+                "DELETE FROM folder_uid_recovery WHERE folder_id = ?1",
+                [folder_id],
+            )?;
+            Ok(threads)
         })
     }
 }

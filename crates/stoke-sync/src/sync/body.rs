@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use stoke_core::types::Id;
 use stoke_core::{AttachmentRecord, BodyInput, MessageLocation};
+use stoke_privacy::{PREVIEW_CHARS, visible_preview};
 
 use super::{Ctx, db, fetch_and_store};
 use crate::error::{Error, Result};
@@ -17,12 +18,21 @@ async fn select_checked<S: ImapSession>(
     folder_id: Id,
     path: &str,
 ) -> Result<()> {
-    if session.selected() == Some(path) {
-        return Ok(());
+    let recovering = db(cx.store, move |s| {
+        s.folder_uid_recovery_started_at(folder_id)
+    })
+    .await?
+    .is_some();
+    if recovering {
+        return Err(Error::MessageGone);
     }
     let status = session.select(path).await?;
     let state = db(cx.store, move |s| s.folder_sync_state(folder_id)).await?;
-    if state.uidvalidity.is_some_and(|v| v != status.uidvalidity) {
+    let uidnext_went_back = state
+        .uidnext
+        .zip(status.uidnext)
+        .is_some_and(|(before, now)| now < before);
+    if state.uidvalidity != Some(status.uidvalidity) || uidnext_went_back {
         return Err(Error::MessageGone);
     }
     Ok(())
@@ -44,10 +54,11 @@ pub(crate) async fn resolve_uid<S: ImapSession>(
         return Ok(None);
     };
     select_checked(cx, session, loc.folder_id, &loc.folder_path).await?;
-    let Some(&uid) = session.search(&Search::MessageId(mid)).await?.last() else {
+    let matches = session.search(&Search::MessageId(mid)).await?;
+    let [uid] = matches.as_slice() else {
         return Ok(None);
     };
-    fetch_and_store(cx, session, loc.folder_id, &[uid]).await?;
+    fetch_and_store(cx, session, loc.folder_id, &[*uid]).await?;
     let now = db(cx.store, move |s| s.message_locations(&[id])).await?;
     Ok(now.first().and_then(|l| l.uid))
 }
@@ -93,7 +104,16 @@ pub(crate) async fn fetch_body<S: ImapSession>(
         body
     };
     let id = loc.message_id;
-    db(cx.store, move |s| s.message_store_body(id, &body)).await
+    let preview = body
+        .html
+        .as_deref()
+        .filter(|html| !html.trim().is_empty())
+        .map(|html| visible_preview(html, PREVIEW_CHARS));
+    db(cx.store, move |s| match preview {
+        Some(preview) => s.message_store_body_with_preview(id, &body, &preview),
+        None => s.message_store_body(id, &body),
+    })
+    .await
 }
 
 fn safe_filename(name: &str) -> String {

@@ -66,6 +66,13 @@ pub struct BodyInput {
     pub text: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingHtmlSnippet {
+    pub message_id: Id,
+    pub fetched_at: UnixMs,
+    pub html: String,
+}
+
 /// One message as fetched from a folder. `None` in an optional field means "not fetched":
 /// on update the stored value is kept.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -103,6 +110,7 @@ pub struct InsertedMessage {
     /// First copy of this Message-ID in the account (not a second folder copy). Run the
     /// ingest pipeline (rules, AI, notifications) only for these.
     pub first_copy: bool,
+    pub arrived_new: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -194,6 +202,8 @@ struct FolderCtx {
     first_sync: bool,
     /// UIDNEXT at the end of the last completed sync.
     uidnext: Option<u32>,
+    recovery_active: bool,
+    recovery_synced_at: Option<i64>,
 }
 
 struct TriageHeaders {
@@ -221,9 +231,19 @@ impl Store {
         let now = self.now();
         self.write(|tx| {
             let folder = folder_get(tx, folder_id)?;
-            let (first_sync, uidnext): (bool, Option<u32>) = tx
-                .prepare_cached("SELECT synced_at IS NULL, uidnext FROM folders WHERE id = ?1")?
-                .query_row([folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let (first_sync, uidnext, recovery_active, recovery_synced_at): (
+                bool,
+                Option<u32>,
+                bool,
+                Option<i64>,
+            ) = tx
+                .prepare_cached(
+                    "SELECT f.synced_at IS NULL, f.uidnext, r.folder_id IS NOT NULL, r.synced_at FROM folders f
+                     LEFT JOIN folder_uid_recovery r ON r.folder_id = f.id WHERE f.id = ?1",
+                )?
+                .query_row([folder_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?;
             let ctx = FolderCtx {
                 folder_id,
                 account_id: folder.account_id,
@@ -231,6 +251,8 @@ impl Store {
                 account_email: normalize_email(&account_email(tx, folder.account_id)?),
                 first_sync,
                 uidnext,
+                recovery_active,
+                recovery_synced_at,
             };
             let mut report = IngestReport {
                 account_id: ctx.account_id,
@@ -359,7 +381,72 @@ impl Store {
     /// if it was empty.
     pub fn message_store_body(&self, message_id: Id, body: &BodyInput) -> Result<()> {
         let now = self.now();
-        self.write(|tx| store_body(tx, message_id, body, now))
+        self.write(|tx| store_body(tx, message_id, body, now, None))
+    }
+
+    /// Stores a body with a preview already extracted from what the HTML renderer shows.
+    pub fn message_store_body_with_preview(
+        &self,
+        message_id: Id,
+        body: &BodyInput,
+        preview: &str,
+    ) -> Result<()> {
+        let now = self.now();
+        self.write(|tx| store_body(tx, message_id, body, now, Some(preview)))
+    }
+
+    /// Cached HTML bodies whose snippet still needs the privacy extractor.
+    pub fn message_html_snippets_pending(&self, limit: u32) -> Result<Vec<PendingHtmlSnippet>> {
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(
+                "SELECT m.id, b.fetched_at, b.html FROM messages m
+                 JOIN message_bodies b ON b.message_id = m.id
+                 WHERE m.snippet_pending = 1 AND b.html IS NOT NULL
+                 ORDER BY m.id LIMIT ?1",
+            )?;
+            let rows = stmt.query_map([limit], |row| {
+                Ok(PendingHtmlSnippet {
+                    message_id: row.get(0)?,
+                    fetched_at: row.get(1)?,
+                    html: row.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Saves a repaired preview only if the cached body is still the one inspected.
+    pub fn message_set_html_snippet(
+        &self,
+        pending: &PendingHtmlSnippet,
+        preview: &str,
+    ) -> Result<bool> {
+        self.write(|tx| {
+            let thread_id: Option<Id> = tx
+                .prepare_cached(
+                    "UPDATE messages SET snippet = ?4, snippet_pending = 0
+                     WHERE id = ?1 AND snippet_pending = 1
+                       AND EXISTS (SELECT 1 FROM message_bodies b WHERE b.message_id = ?1
+                                   AND b.fetched_at = ?2 AND b.html = ?3)
+                     RETURNING thread_id",
+                )?
+                .query_row(
+                    params![
+                        pending.message_id,
+                        pending.fetched_at,
+                        pending.html,
+                        make_snippet(preview, SNIPPET_CHARS)
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(thread_id) = thread_id {
+                threading::recompute_thread(tx, thread_id)?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
     }
 
     /// UIDs in this folder (server side) that the store knows, ascending.
@@ -529,21 +616,61 @@ fn adopt_orphan(
     let Some(mid) = msg.headers.message_id.as_deref().and_then(parse_message_id) else {
         return Ok(None);
     };
-    let found: Option<(Id, Id)> = conn
-        .prepare_cached(
-            "SELECT id, thread_id FROM messages
-             WHERE account_id = ?1 AND message_id = ?2 AND remote_folder_id = ?3 AND uid IS NULL
-             LIMIT 1",
-        )?
-        .query_row(params![ctx.account_id, mid, ctx.folder_id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?;
+    let found = if ctx.recovery_active {
+        let recovery: Vec<(Id, Id)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT m.id, m.thread_id FROM folder_uid_recovery_messages r
+                 JOIN messages m ON m.id = r.message_id
+                 WHERE r.folder_id = ?1 AND m.message_id = ?2 AND m.uid IS NULL LIMIT 2",
+            )?;
+            let rows =
+                stmt.query_map(params![ctx.folder_id, mid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        match recovery.as_slice() {
+            [one] => Some(*one),
+            [] => unique_orphan(conn, ctx, &mid, true)?,
+            _ => None,
+        }
+    } else {
+        unique_orphan(conn, ctx, &mid, false)?
+    };
     if let Some((id, _)) = found {
         conn.prepare_cached("UPDATE messages SET uid = ?2 WHERE id = ?1")?
             .execute(params![id, msg.uid])?;
+        conn.prepare_cached(
+            "DELETE FROM folder_uid_recovery_messages WHERE folder_id = ?1 AND message_id = ?2",
+        )?
+        .execute(params![ctx.folder_id, id])?;
     }
     Ok(found)
+}
+
+fn unique_orphan(
+    conn: &Connection,
+    ctx: &FolderCtx,
+    mid: &str,
+    recovery_active: bool,
+) -> Result<Option<(Id, Id)>> {
+    let sql = if recovery_active {
+        "SELECT id, thread_id FROM messages
+         WHERE account_id = ?1 AND message_id = ?2 AND remote_folder_id = ?3 AND uid IS NULL
+           AND NOT EXISTS (SELECT 1 FROM folder_uid_recovery_messages r WHERE r.message_id = messages.id)
+         LIMIT 2"
+    } else {
+        "SELECT id, thread_id FROM messages
+         WHERE account_id = ?1 AND message_id = ?2 AND remote_folder_id = ?3 AND uid IS NULL
+         LIMIT 2"
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map(params![ctx.account_id, mid, ctx.folder_id], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    let matches = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(match matches.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    })
 }
 
 fn update_message(
@@ -624,7 +751,7 @@ fn update_message(
             .execute(params![id, has_real_attachments(list)])?;
     }
     if let Some(body) = &msg.body {
-        store_body(conn, id, body, now)?;
+        store_body(conn, id, body, now, None)?;
     }
     Ok(())
 }
@@ -681,13 +808,26 @@ fn insert_message(
     };
     let has_attachments = msg.attachments.as_deref().is_some_and(has_real_attachments);
     let extra = triage_headers(msg);
-    let arrived_new = !ctx.first_sync && ctx.uidnext.is_some_and(|next| msg.uid >= next);
-    let triage =
-        if !first_copy || outgoing || matches!(ctx.role, FolderRole::Sent | FolderRole::Drafts) {
-            TriageState::Skipped
-        } else {
-            TriageState::Pending
-        };
+    let received_at = msg.internal_date.unwrap_or(msg.date);
+    let recovery_historical = ctx.recovery_active
+        && ctx
+            .recovery_synced_at
+            .is_some_and(|synced_at| received_at <= synced_at);
+    let arrived_new = if ctx.recovery_active {
+        ctx.recovery_synced_at
+            .is_some_and(|synced_at| received_at > synced_at)
+    } else {
+        !ctx.first_sync && ctx.uidnext.is_some_and(|next| msg.uid >= next)
+    };
+    let triage = if !first_copy
+        || outgoing
+        || recovery_historical
+        || matches!(ctx.role, FolderRole::Sent | FolderRole::Drafts)
+    {
+        TriageState::Skipped
+    } else {
+        TriageState::Pending
+    };
     conn.prepare_cached(
         "INSERT INTO messages (account_id, folder_id, remote_folder_id, uid, thread_id, message_id,
            in_reply_to, refs, subject, from_name, from_email, to_json, cc_json, bcc_json,
@@ -750,12 +890,18 @@ fn insert_message(
         replace_attachments(conn, id, list)?;
     }
     if let Some(body) = &msg.body {
-        store_body(conn, id, body, now)?;
+        store_body(conn, id, body, now, None)?;
     }
-    if first_copy {
-        let list_mail = msg.headers.list_id.is_some() || msg.headers.list_unsubscribe.is_some();
-        contacts::record_message(conn, ctx.account_id, msg, outgoing, list_mail)?;
-    }
+    let list_mail = msg.headers.list_id.is_some() || msg.headers.list_unsubscribe.is_some();
+    contacts::record_message(
+        conn,
+        ctx.account_id,
+        id,
+        message_id.as_deref(),
+        msg,
+        outgoing,
+        list_mail,
+    )?;
     if ctx.role == FolderRole::Drafts {
         drafts::link_server_draft(conn, ctx.account_id, id, msg, message_id.as_deref(), now)?;
     }
@@ -764,15 +910,23 @@ fn insert_message(
         uid: msg.uid,
         thread_id,
         first_copy,
+        arrived_new,
     })
 }
 
 fn snippet_from_body(body: &BodyInput) -> String {
-    match (&body.text, &body.html) {
-        (Some(t), _) if !t.trim().is_empty() => make_snippet(t, SNIPPET_CHARS),
-        (_, Some(h)) => make_snippet(&html_to_text(h), SNIPPET_CHARS),
-        _ => String::new(),
+    if body
+        .html
+        .as_deref()
+        .is_some_and(|html| !html.trim().is_empty())
+    {
+        return String::new();
     }
+    body.text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| make_snippet(text, SNIPPET_CHARS))
+        .unwrap_or_default()
 }
 
 fn replace_attachments(conn: &Connection, message_id: Id, list: &[AttachmentInput]) -> Result<()> {
@@ -829,6 +983,7 @@ pub(crate) fn store_body(
     message_id: Id,
     body: &BodyInput,
     now: i64,
+    safe_preview: Option<&str>,
 ) -> Result<()> {
     let (snippet, thread_id): (String, Id) = conn
         .prepare_cached("SELECT snippet, thread_id FROM messages WHERE id = ?1")?
@@ -851,13 +1006,36 @@ pub(crate) fn store_body(
         _ => String::new(),
     };
     index_message(conn, message_id, Some(&text))?;
-    if snippet.is_empty() {
-        let new_snippet = make_snippet(&text, SNIPPET_CHARS);
-        if !new_snippet.is_empty() {
-            conn.prepare_cached("UPDATE messages SET snippet = ?2 WHERE id = ?1")?
-                .execute(params![message_id, new_snippet])?;
-            threading::recompute_thread(conn, thread_id)?;
+    let (new_snippet, pending) = if body
+        .html
+        .as_deref()
+        .is_some_and(|html| !html.trim().is_empty())
+    {
+        match safe_preview {
+            Some(preview) => (make_snippet(preview, SNIPPET_CHARS), false),
+            None => (String::new(), true),
         }
+    } else if body
+        .text
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty())
+    {
+        (
+            make_snippet(body.text.as_deref().unwrap_or_default(), SNIPPET_CHARS),
+            false,
+        )
+    } else {
+        (String::new(), false)
+    };
+    if snippet != new_snippet || pending {
+        conn.prepare_cached(
+            "UPDATE messages SET snippet = ?2, snippet_pending = ?3 WHERE id = ?1",
+        )?
+        .execute(params![message_id, new_snippet, pending])?;
+        threading::recompute_thread(conn, thread_id)?;
+    } else if snippet.is_empty() {
+        conn.prepare_cached("UPDATE messages SET snippet_pending = 0 WHERE id = ?1")?
+            .execute([message_id])?;
     }
     drafts::refresh_server_draft_body(conn, message_id, body)?;
     Ok(())
@@ -977,12 +1155,13 @@ mod tests {
         );
         assert!(store.search("Zwetschgenkuchen", 10).unwrap().is_empty());
         store
-            .message_store_body(
+            .message_store_body_with_preview(
                 id,
                 &BodyInput {
                     html: Some("<p>Bringst du den <b>Zwetschgenkuchen</b> mit?</p>".into()),
                     text: None,
                 },
+                "Bringst du den Zwetschgenkuchen mit?",
             )
             .unwrap();
         let hits = store.search("zwetschgen", 10).unwrap();
@@ -990,6 +1169,77 @@ mod tests {
         assert_eq!(hits[0].snippet, "Bringst du den Zwetschgenkuchen mit?");
         let rec = store.message_get(id).unwrap();
         assert!(rec.html.as_deref().unwrap().contains("<b>"));
+    }
+
+    #[test]
+    fn html_snippets_stay_blank_until_current_body_is_repaired() {
+        let (store, acc) = store_with_account();
+        let r = store
+            .messages_upsert(acc.inbox, &[msg(1, "Fictional", "a@example.org", 1_000)])
+            .unwrap();
+        let id = r.inserted[0].id;
+        let thread = r.inserted[0].thread_id;
+        let stale = BodyInput {
+            html: Some("<div style=\"display:none\">Fictional hidden phrase</div><p>Fictional old text</p>".into()),
+            text: None,
+        };
+        store.message_store_body(id, &stale).unwrap();
+
+        assert_eq!(store.thread_summary(thread).unwrap().snippet, "");
+        assert_eq!(store.search("hidden", 10).unwrap()[0].snippet, "");
+        let pending = store.message_html_snippets_pending(8).unwrap().remove(0);
+
+        let current = BodyInput {
+            html: Some("<div style=\"display:none\">Fictional newer hidden phrase</div><p>Fictional current text</p>".into()),
+            text: None,
+        };
+        store.message_store_body(id, &current).unwrap();
+        assert!(
+            !store
+                .message_set_html_snippet(&pending, "Fictional old text")
+                .unwrap()
+        );
+
+        let pending = store.message_html_snippets_pending(8).unwrap().remove(0);
+        assert!(
+            store
+                .message_set_html_snippet(&pending, "Fictional current text")
+                .unwrap()
+        );
+        assert_eq!(
+            store.thread_summary(thread).unwrap().snippet,
+            "Fictional current text"
+        );
+        assert_eq!(
+            store.search("hidden", 10).unwrap()[0].snippet,
+            "Fictional current text"
+        );
+        assert!(store.search("newer", 10).unwrap().len() == 1);
+    }
+
+    #[test]
+    fn whitespace_html_keeps_plain_text_preview() {
+        let (store, acc) = store_with_account();
+        let r = store
+            .messages_upsert(acc.inbox, &[msg(1, "Fictional", "a@example.org", 1_000)])
+            .unwrap();
+        store
+            .message_store_body(
+                r.inserted[0].id,
+                &BodyInput {
+                    html: Some(" \n  ".into()),
+                    text: Some("Fictional plain text".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .thread_summary(r.inserted[0].thread_id)
+                .unwrap()
+                .snippet,
+            "Fictional plain text"
+        );
+        assert!(store.message_html_snippets_pending(8).unwrap().is_empty());
     }
 
     #[test]

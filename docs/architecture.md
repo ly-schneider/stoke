@@ -38,9 +38,11 @@ When an op fails for good, the store rolls the local change back and the app emi
 
 Permanent IMAP deletion uses `UID EXPUNGE`. On servers without it, Stoke marks only the selected messages as deleted and reports the server limitation for an explicit permanent delete. Move and draft replacement use the same selected-message marking when needed.
 
+When a server reassigns folder UIDs, the store detaches the old UIDs and keeps the local message rows until it reconciles the folder. An unambiguous match keeps its existing triage state. Pending work that carries only UIDs from the old generation expires.
+
 ## Activity log and undo
 
-Each change with origin `mcp` or `rule` writes an activity entry: actor, human-readable summary, affected items and the state before the change. Undo replays the inverse as new ops. Sent mail cannot be undone.
+Each change with origin `mcp` or `rule` writes an activity entry: actor, human-readable summary, affected items and the state before the change. Undo cancels a move the sync worker has yet to claim and can queue inverse ops for changes already attempted. A newer pending move keeps its folder choice. Sent mail cannot be undone.
 
 ## Sending
 
@@ -54,7 +56,7 @@ The user's own thread actions are recorded the same way so the UI can offer undo
 
 - `stoke-privacy::sanitize` returns safe HTML plus a report (trackers blocked, images blocked, links cleaned). It removes scripts, forms, iframes, event handlers and external stylesheets.
 - Remote images are replaced by a placeholder unless the message or the sender is trusted. When trusted, each `src` is rewritten to `stoke-remote://localhost/<token>`; the protocol handler in `stoke-app` fetches it in Rust, refuses blocklisted hosts and 1x1 pixels, and sends no cookies or referrer.
-- Inline `cid:` images and attachments are served by `stoke-att://`.
+- Inline `cid:` images and attachments are served by `stoke-att://`. The remote image, logo and attachment protocols limit raster previews to 16,384 pixels per side and 32 million pixels total.
 - Sender logos are served by `stoke-logo://localhost/<domain>`: fetched once in Rust, cached on disk.
 - The UI shows mail HTML in an iframe with `sandbox` and no `allow-scripts`. Links open in the default browser after cleaning.
 - Unsubscribe uses RFC 8058 one-click POST when the sender supports it, then `mailto:`, then the cleaned link.
@@ -65,7 +67,7 @@ The user's own thread actions are recorded the same way so the UI can offer undo
 - Quoted mail in a reply or forward is a `<blockquote type="cite">`.
 - The frontend wraps mail HTML for the iframe with its own CSP (`default-src 'none'; img-src stoke-remote: stoke-att: data:; style-src 'unsafe-inline'; font-src 'self'`) and a `no-referrer` meta as a second line of defence, and catches link clicks itself. `font-src 'self'` only lets the frame use the Figtree files bundled with the app; it reaches nothing outside the app's own origin.
 - Draft bodies are untrusted too: MCP and other mail apps can write them. The app sanitises `Draft.bodyHtml` before the compose view loads it.
-- A message whose body is not downloaded yet is returned at once with `body.pending` set; the read path never waits for the network.
+- A message whose body is not downloaded yet is returned at once with `body.pending` set. HTML inbox snippets come from the visible-text extractor and are stored once. The app rebuilds older cached snippets in the background. The read path never waits for the network.
 
 ## AI
 

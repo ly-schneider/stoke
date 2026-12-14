@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use mail_parser::MessageParser;
 use stoke_core::types::{Account, FolderRole, Id};
-use stoke_core::{DraftRecord, ImapFlag, Op, OpPayload, OpResult};
+use stoke_core::{DraftRecord, FolderSyncState, ImapFlag, Op, OpPayload, OpResult, OpStatus};
 
 use super::body::resolve_uid;
 use super::{Ctx, db, ensure_selected, fetch_and_store};
@@ -94,6 +94,83 @@ async fn delete_forever<S: ImapSession>(session: &mut S, path: &str, uids: &[u32
     session.expunge(uids).await
 }
 
+async fn select_uid_generation<S: ImapSession>(
+    cx: &Ctx<'_>,
+    session: &mut S,
+    folder_id: Id,
+    path: &str,
+) -> Result<()> {
+    if !uid_generation_matches(cx, session, folder_id, path).await? {
+        return Err(Error::MessageGone);
+    }
+    Ok(())
+}
+
+async fn uid_generation_matches<S: ImapSession>(
+    cx: &Ctx<'_>,
+    session: &mut S,
+    folder_id: Id,
+    path: &str,
+) -> Result<bool> {
+    let status = session.select(path).await?;
+    let state = db(cx.store, move |s| s.folder_sync_state(folder_id)).await?;
+    let recovering = db(cx.store, move |s| {
+        s.folder_uid_recovery_started_at(folder_id)
+    })
+    .await?
+    .is_some();
+    let uidnext_went_back = state
+        .uidnext
+        .zip(status.uidnext)
+        .is_some_and(|(before, now)| now < before);
+    Ok(!recovering && state.uidvalidity == Some(status.uidvalidity) && !uidnext_went_back)
+}
+
+async fn remember_initial_uid_generation<S: ImapSession>(
+    cx: &Ctx<'_>,
+    session: &mut S,
+    folder_id: Id,
+    path: &str,
+) -> Result<()> {
+    let id = folder_id;
+    let state = db(cx.store, move |s| s.folder_sync_state(id)).await?;
+    let recovering = db(cx.store, move |s| {
+        s.folder_uid_recovery_started_at(folder_id)
+    })
+    .await?
+    .is_some();
+    if recovering {
+        return Err(Error::Unavailable(
+            "Der Ordner wird wegen neu vergebener UIDs erneut synchronisiert.".into(),
+        ));
+    }
+    if state.uidvalidity.is_some() {
+        if !uid_generation_matches(cx, session, folder_id, path).await? {
+            return Err(Error::Unavailable(
+                "Der Ordner wird wegen neu vergebener UIDs erneut synchronisiert.".into(),
+            ));
+        }
+        return Ok(());
+    }
+    if state.synced_at.is_some() {
+        return Err(Error::Unavailable(
+            "Die UID-Generation des Ordners ist noch nicht bekannt.".into(),
+        ));
+    }
+    let status = session.select(path).await?;
+    let new_state = FolderSyncState {
+        uidvalidity: Some(status.uidvalidity),
+        uidnext: status.uidnext,
+        highestmodseq: status.highestmodseq.and_then(|m| i64::try_from(m).ok()),
+        synced_at: None,
+    };
+    db(cx.store, move |s| {
+        s.folder_set_sync_state(folder_id, &new_state)
+    })
+    .await?;
+    Ok(())
+}
+
 async fn load_attachments(rec: &DraftRecord, strict: bool) -> Result<Vec<LoadedAttachment>> {
     let mut out = Vec::with_capacity(rec.attachments.len());
     for a in &rec.attachments {
@@ -139,6 +216,18 @@ pub(crate) async fn execute<S: ImapSession, M: Mailer>(
     op: &Op,
 ) -> Result<Executed> {
     let cx = env.cx;
+    if matches!(
+        &op.payload,
+        OpPayload::Delete { .. } | OpPayload::DeleteDraft { .. }
+    ) {
+        let op_id = op.id;
+        let status = db(cx.store, move |s| s.op_get(op_id)).await?.status;
+        if status != OpStatus::Running {
+            return Err(Error::Invalid(
+                "Dieser Auftrag wurde wegen einer UID-Neuvergabe verworfen.".into(),
+            ));
+        }
+    }
     let mut done = Executed::default();
     match &op.payload {
         OpPayload::SetFlags {
@@ -146,7 +235,12 @@ pub(crate) async fn execute<S: ImapSession, M: Mailer>(
             add,
             remove,
         } => {
-            for ((_, path), items) in locate(cx, session, message_ids).await? {
+            for ((folder_id, path), items) in locate(cx, session, message_ids).await? {
+                if !uid_generation_matches(cx, session, folder_id, &path).await? {
+                    return Err(Error::Unavailable(
+                        "Der Ordner wird wegen neu vergebener UIDs erneut synchronisiert.".into(),
+                    ));
+                }
                 if !select_or_skip(session, &path).await? {
                     continue;
                 }
@@ -175,10 +269,25 @@ pub(crate) async fn execute<S: ImapSession, M: Mailer>(
                     moved.extend(items);
                     continue;
                 }
+                if !uid_generation_matches(cx, session, folder_id, &path).await? {
+                    return Err(Error::Unavailable(
+                        "Der Ordner wird wegen neu vergebener UIDs erneut synchronisiert.".into(),
+                    ));
+                }
                 if !select_or_skip(session, &path).await? {
                     continue;
                 }
                 let uids: Vec<u32> = items.iter().map(|(_, u)| *u).collect();
+                if !select_or_skip(session, &target.path).await? {
+                    return Err(Error::Rejected(format!(
+                        "TRYCREATE: Der Zielordner «{}» existiert nicht mehr.",
+                        target.path
+                    )));
+                }
+                remember_initial_uid_generation(cx, session, target.id, &target.path).await?;
+                if !select_or_skip(session, &path).await? {
+                    continue;
+                }
                 let pairs = if session.capabilities().move_command() {
                     session.move_messages(&uids, &target.path).await?
                 } else {
@@ -205,7 +314,10 @@ pub(crate) async fn execute<S: ImapSession, M: Mailer>(
         OpPayload::Delete { folder_id, uids } => {
             let id = *folder_id;
             match db(cx.store, move |s| s.folder_get(id)).await {
-                Ok(f) => delete_forever(session, &f.path, uids).await?,
+                Ok(f) => {
+                    select_uid_generation(cx, session, id, &f.path).await?;
+                    delete_forever(session, &f.path, uids).await?;
+                }
                 Err(e) if not_found(&e) => {}
                 Err(e) => return Err(e),
             }
@@ -213,7 +325,10 @@ pub(crate) async fn execute<S: ImapSession, M: Mailer>(
         OpPayload::DeleteDraft { folder_id, uid } => {
             let id = *folder_id;
             match db(cx.store, move |s| s.folder_get(id)).await {
-                Ok(f) => delete_uids(session, &f.path, &[*uid]).await?,
+                Ok(f) => {
+                    select_uid_generation(cx, session, id, &f.path).await?;
+                    delete_uids(session, &f.path, &[*uid]).await?;
+                }
                 Err(e) if not_found(&e) => {}
                 Err(e) => return Err(e),
             }
@@ -233,6 +348,7 @@ pub(crate) async fn execute<S: ImapSession, M: Mailer>(
             else {
                 return Ok(done);
             };
+            remember_initial_uid_generation(cx, session, drafts.id, &drafts.path).await?;
             let attachments = load_attachments(&rec, false).await?;
             let raw = build(&rec, &attachments, SystemTime::now(), Purpose::Draft)?;
             let from_server = session

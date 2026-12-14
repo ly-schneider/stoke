@@ -540,12 +540,18 @@ async fn delete_forever_on_legacy_server_marks_only_the_selected_message() {
     let Err(error) = &ran[0].1 else {
         panic!("legacy server reported permanent delete as successful: {ran:?}");
     };
-    assert!(error.contains("kein gezieltes endgültiges Löschen"), "{error}");
+    assert!(
+        error.contains("kein gezieltes endgültiges Löschen"),
+        "{error}"
+    );
     assert_eq!(h.server.uids("Papierkorb"), uids);
     assert!(h.server.message("Papierkorb", uids[0]).unwrap().deleted);
     assert!(h.server.message("Papierkorb", uids[1]).unwrap().deleted);
     assert!(
-        !h.server.log().iter().any(|line| line.starts_with("EXPUNGE")),
+        !h.server
+            .log()
+            .iter()
+            .any(|line| line.starts_with("EXPUNGE")),
         "{:?}",
         h.server.log()
     );

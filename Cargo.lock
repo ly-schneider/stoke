@@ -4247,6 +4247,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stoke-core",
+ "stoke-privacy",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -412,6 +412,140 @@ CREATE TABLE ai_daily_attempts (
 ) WITHOUT ROWID;
 "#;
 
+const V6: &str = r#"
+ALTER TABLE contacts ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;
+UPDATE contacts SET manual = 1
+WHERE received_count = 0 AND sent_count = 0
+  AND NOT EXISTS (SELECT 1 FROM contact_accounts ca WHERE ca.contact_id = contacts.id);
+
+CREATE TABLE contact_observations (
+  id          INTEGER PRIMARY KEY,
+  account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  logical_key TEXT NOT NULL,
+  contact_id  INTEGER NOT NULL REFERENCES contacts(id) ON DELETE CASCADE,
+  direction   TEXT NOT NULL CHECK (direction IN ('received', 'sent')),
+  observed_at INTEGER NOT NULL,
+  UNIQUE (account_id, logical_key, contact_id, direction)
+);
+CREATE INDEX contact_observations_contact ON contact_observations(contact_id, direction, observed_at);
+CREATE INDEX contact_observations_contact_account ON contact_observations(contact_id, account_id);
+CREATE INDEX contact_observations_dates ON contact_observations(contact_id, observed_at);
+CREATE INDEX contact_observations_account ON contact_observations(account_id, contact_id);
+
+CREATE TABLE message_contact_observations (
+  message_id     INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  observation_id INTEGER NOT NULL REFERENCES contact_observations(id) ON DELETE CASCADE,
+  PRIMARY KEY (message_id, observation_id)
+) WITHOUT ROWID;
+CREATE INDEX message_contact_observations_observation
+  ON message_contact_observations(observation_id);
+
+CREATE TRIGGER contact_observations_ai AFTER INSERT ON contact_observations BEGIN
+  UPDATE contacts SET
+    received_count = received_count + (NEW.direction = 'received'),
+    sent_count = sent_count + (NEW.direction = 'sent'),
+    first_seen = CASE WHEN first_seen IS NULL THEN NEW.observed_at ELSE min(first_seen, NEW.observed_at) END,
+    last_seen = CASE WHEN last_seen IS NULL THEN NEW.observed_at ELSE max(last_seen, NEW.observed_at) END
+  WHERE id = NEW.contact_id;
+END;
+
+CREATE TRIGGER contact_observations_ad AFTER DELETE ON contact_observations BEGIN
+  UPDATE contacts SET
+    received_count = max(0, received_count - (OLD.direction = 'received')),
+    sent_count = max(0, sent_count - (OLD.direction = 'sent')),
+    first_seen = CASE WHEN first_seen = OLD.observed_at
+                      THEN (SELECT min(observed_at) FROM contact_observations WHERE contact_id = OLD.contact_id)
+                      ELSE first_seen END,
+    last_seen = CASE WHEN last_seen = OLD.observed_at
+                     THEN (SELECT max(observed_at) FROM contact_observations WHERE contact_id = OLD.contact_id)
+                     ELSE last_seen END
+  WHERE id = OLD.contact_id;
+END;
+
+CREATE TRIGGER message_contact_observations_ad AFTER DELETE ON message_contact_observations BEGIN
+  DELETE FROM contact_observations WHERE id = OLD.observation_id
+    AND NOT EXISTS (SELECT 1 FROM message_contact_observations WHERE observation_id = OLD.observation_id);
+END;
+
+WITH candidates(account_id, logical_key, contact_id, direction, observed_at) AS (
+  SELECT m.account_id, coalesce('mid:' || m.message_id, 'row:' || m.id), c.id, 'received', m.date
+  FROM messages m JOIN contacts c ON c.email = lower(trim(m.from_email))
+  WHERE m.outgoing = 0 AND m.from_email <> ''
+  UNION ALL
+  SELECT m.account_id, coalesce('mid:' || m.message_id, 'row:' || m.id), c.id, 'sent', m.date
+  FROM messages m
+  JOIN json_each(m.to_json || '') recipient
+  JOIN contacts c ON c.email = lower(trim(json_extract(recipient.value, '$.email')))
+  WHERE m.outgoing = 1
+  UNION ALL
+  SELECT m.account_id, coalesce('mid:' || m.message_id, 'row:' || m.id), c.id, 'sent', m.date
+  FROM messages m
+  JOIN json_each(m.cc_json || '') recipient
+  JOIN contacts c ON c.email = lower(trim(json_extract(recipient.value, '$.email')))
+  WHERE m.outgoing = 1
+  UNION ALL
+  SELECT m.account_id, coalesce('mid:' || m.message_id, 'row:' || m.id), c.id, 'sent', m.date
+  FROM messages m
+  JOIN json_each(m.bcc_json || '') recipient
+  JOIN contacts c ON c.email = lower(trim(json_extract(recipient.value, '$.email')))
+  WHERE m.outgoing = 1
+), observations AS (
+  SELECT account_id, logical_key, contact_id, direction, min(observed_at) AS observed_at
+  FROM candidates GROUP BY account_id, logical_key, contact_id, direction
+)
+INSERT INTO contact_observations (account_id, logical_key, contact_id, direction, observed_at)
+SELECT account_id, logical_key, contact_id, direction, observed_at FROM observations;
+
+INSERT OR IGNORE INTO contact_accounts (contact_id, account_id)
+SELECT contact_id, account_id FROM contact_observations;
+
+INSERT OR IGNORE INTO message_contact_observations (message_id, observation_id)
+SELECT m.id, o.id
+FROM messages m JOIN contact_observations o
+  ON o.account_id = m.account_id
+ AND o.logical_key = coalesce('mid:' || m.message_id, 'row:' || m.id)
+JOIN contacts c ON c.id = o.contact_id
+WHERE (m.outgoing = 0 AND o.direction = 'received' AND c.email = lower(trim(m.from_email)))
+   OR (m.outgoing = 1 AND o.direction = 'sent' AND (
+     EXISTS (SELECT 1 FROM json_each(m.to_json) r WHERE lower(trim(json_extract(r.value, '$.email'))) = c.email)
+     OR EXISTS (SELECT 1 FROM json_each(m.cc_json) r WHERE lower(trim(json_extract(r.value, '$.email'))) = c.email)
+     OR EXISTS (SELECT 1 FROM json_each(m.bcc_json) r WHERE lower(trim(json_extract(r.value, '$.email'))) = c.email)
+   ));
+
+DELETE FROM contact_accounts
+WHERE NOT EXISTS (SELECT 1 FROM contact_observations o
+                  WHERE o.contact_id = contact_accounts.contact_id
+                    AND o.account_id = contact_accounts.account_id);
+
+UPDATE contacts SET
+  received_count = (SELECT count(*) FROM contact_observations o WHERE o.contact_id = contacts.id AND o.direction = 'received'),
+  sent_count = (SELECT count(*) FROM contact_observations o WHERE o.contact_id = contacts.id AND o.direction = 'sent'),
+  first_seen = (SELECT min(observed_at) FROM contact_observations o WHERE o.contact_id = contacts.id),
+  last_seen = (SELECT max(observed_at) FROM contact_observations o WHERE o.contact_id = contacts.id);
+"#;
+
+const V7: &str = r#"
+CREATE TABLE folder_uid_recovery (
+  folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+  synced_at INTEGER
+);
+
+CREATE TABLE folder_uid_recovery_messages (
+  folder_id  INTEGER NOT NULL REFERENCES folder_uid_recovery(folder_id) ON DELETE CASCADE,
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  PRIMARY KEY (folder_id, message_id)
+) WITHOUT ROWID;
+"#;
+
+const V8: &str = r#"
+ALTER TABLE messages ADD COLUMN snippet_pending INTEGER NOT NULL DEFAULT 0;
+UPDATE messages SET snippet = '', snippet_pending = 1
+WHERE id IN (SELECT message_id FROM message_bodies WHERE html IS NOT NULL AND trim(html) <> '');
+CREATE INDEX messages_snippet_pending ON messages(id) WHERE snippet_pending = 1;
+UPDATE threads SET snippet = ''
+WHERE EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id AND m.snippet_pending = 1);
+"#;
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
@@ -594,5 +728,119 @@ mod tests {
         store.set_clock(Some(1_733_875_200_000));
         assert_eq!(store.ai_attempts_today().unwrap(), 0);
         assert_eq!(store.ai_attempts_reserve(1, 1).unwrap(), 1);
+    }
+
+    #[test]
+    fn v6_backfills_distinct_contact_observations_and_preserves_manual_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for migration in [super::V1, super::V2, super::V3, super::V4, super::V5] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 5).unwrap();
+            conn.execute_batch(
+                "INSERT INTO accounts (id, name, email, display_name, imap_host, imap_port,
+                   imap_security, imap_username, smtp_host, smtp_port, smtp_security,
+                   smtp_username, created_at)
+                 VALUES (1, 'a', 'a@example.org', 'A', 'h', 993, 'tls', 'u', 'h', 465, 'tls', 'u', 0);
+                 INSERT INTO folders (id, account_id, name, path, role)
+                 VALUES (1, 1, 'INBOX', 'INBOX', 'inbox'), (2, 1, 'Archive', 'Archive', 'archive');
+                 INSERT INTO threads (id, account_id) VALUES (1, 1);
+                 INSERT INTO contacts (id, email, name, blocked, trust_images, received_count, first_seen, last_seen)
+                 VALUES (1, 'anna@example.org', 'Anna', 1, 1, 9, 1000, 9000),
+                        (2, 'manual@example.org', 'Manual', 0, 0, 0, NULL, NULL),
+                        (3, 'stale@example.org', 'Stale', 0, 0, 1, 1000, 1000),
+                        (4, 'beat@example.org', 'Beat', 0, 0, 8, 1000, 9000);
+                 INSERT INTO contact_accounts (contact_id, account_id) VALUES (1, 1), (3, 1), (4, 1);
+                 INSERT INTO messages (id, account_id, folder_id, remote_folder_id, uid, thread_id,
+                   message_id, from_email, to_json, date, outgoing, created_at)
+                 VALUES (1, 1, 1, 1, 1, 1, 'shared@example.org', 'anna@example.org', '[]', 2000, 0, 0),
+                        (2, 1, 2, 2, 1, 1, 'shared@example.org', 'anna@example.org', '[]', 1500, 0, 0),
+                        (3, 1, 1, 1, 2, 1, 'sent@example.org', 'acc@example.org',
+                         '[{\"email\":\"beat@example.org\",\"name\":null}]', 3000, 1, 0);",
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let anna = store.contact_by_email("anna@example.org").unwrap().unwrap();
+        assert_eq!(anna.message_count, 1);
+        assert_eq!(anna.first_seen, Some(1500));
+        assert_eq!(anna.last_seen, Some(1500));
+        assert!(anna.blocked);
+        assert!(anna.trust_images);
+        assert_eq!(
+            store
+                .contacts_list_scoped(crate::ContactFilter::Blocked, None, &[1])
+                .unwrap()
+                .iter()
+                .map(|contact| contact.email.as_str())
+                .collect::<Vec<_>>(),
+            vec!["anna@example.org"]
+        );
+        assert_eq!(
+            store
+                .contacts_list_scoped(crate::ContactFilter::All, None, &[1])
+                .unwrap()
+                .iter()
+                .map(|contact| contact.email.as_str())
+                .collect::<Vec<_>>(),
+            vec!["beat@example.org", "manual@example.org"]
+        );
+        assert!(store.contact_written_to("beat@example.org").unwrap());
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .contact_by_email("anna@example.org")
+                .unwrap()
+                .unwrap()
+                .message_count,
+            1
+        );
+    }
+
+    #[test]
+    fn v8_blanks_cached_html_previews_and_queues_the_body_for_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for migration in [
+                super::V1,
+                super::V2,
+                super::V3,
+                super::V4,
+                super::V5,
+                super::V6,
+                super::V7,
+            ] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO accounts (id, name, email, display_name, imap_host, imap_port,
+                   imap_security, imap_username, smtp_host, smtp_port, smtp_security,
+                   smtp_username, created_at)
+                 VALUES (1, 'a', 'a@example.org', 'A', 'h', 993, 'tls', 'u', 'h', 465, 'tls', 'u', 0);
+                 INSERT INTO folders (id, account_id, name, path, role) VALUES (1, 1, 'INBOX', 'INBOX', 'inbox');
+                 INSERT INTO threads (id, account_id, snippet) VALUES (1, 1, 'Fictional hidden text');
+                 INSERT INTO messages (id, account_id, folder_id, remote_folder_id, uid, thread_id,
+                   date, created_at, snippet)
+                 VALUES (1, 1, 1, 1, 1, 1, 0, 0, 'Fictional hidden text');
+                 INSERT INTO message_bodies (message_id, html, fetched_at)
+                 VALUES (1, '<div style=\"display:none\">Fictional hidden text</div>', 1);",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 7).unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), super::SCHEMA_VERSION);
+        assert_eq!(store.thread_summary(1).unwrap().snippet, "");
+        assert_eq!(store.message_get(1).unwrap().snippet, "");
+        assert_eq!(store.message_html_snippets_pending(8).unwrap().len(), 1);
     }
 }

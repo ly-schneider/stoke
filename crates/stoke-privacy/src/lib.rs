@@ -63,6 +63,13 @@ pub use visible::visible_text;
 /// Length of [`RenderedMessage::preview`].
 pub const PREVIEW_CHARS: usize = 200;
 
+/// A one-line preview made only from text visible when the HTML is displayed in Stoke.
+///
+/// Unlike [`preview`], this omits hidden preheaders and other text the reader cannot see.
+pub fn visible_preview(html: &str, max_chars: usize) -> String {
+    text::preview_line(&visible_text(html), max_chars)
+}
+
 /// Sanitises mail HTML for a sandboxed iframe.
 ///
 /// Removes scripts, forms, frames, objects, event handlers, dangerous URL schemes, meta refresh,

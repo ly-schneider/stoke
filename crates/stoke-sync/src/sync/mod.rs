@@ -6,6 +6,8 @@ pub(crate) mod ops;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod uid_recovery_tests;
 
 use std::sync::Arc;
 

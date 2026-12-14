@@ -45,12 +45,11 @@ pub(crate) fn contact_get(conn: &Connection, id: Id) -> Result<Contact> {
         .or_not_found("Kontakt", id)
 }
 
-/// "Visible with the accounts in the JSON array `?{param}`": seen in one of them, or in none.
+/// Whether a contact is manual or observed in an account in the JSON array `?{param}`.
 fn contact_in_scope(param: u8) -> String {
     format!(
-        "(NOT EXISTS (SELECT 1 FROM contact_accounts ca WHERE ca.contact_id = contacts.id)
-          OR EXISTS (SELECT 1 FROM contact_accounts ca WHERE ca.contact_id = contacts.id
-                       AND ca.account_id IN (SELECT value FROM json_each(?{param}))))"
+        "(contacts.manual = 1 OR EXISTS (SELECT 1 FROM contact_observations co WHERE co.contact_id = contacts.id
+                                           AND co.account_id IN (SELECT value FROM json_each(?{param}))))"
     )
 }
 
@@ -58,13 +57,17 @@ fn contact_detail(c: &Connection, id: Id, accounts: Option<&[Id]>) -> Result<Con
     let contact = contact_get(c, id)?;
     let mut account_ids: Vec<Id> = {
         let mut stmt = c.prepare_cached(
-            "SELECT account_id FROM contact_accounts WHERE contact_id = ?1 ORDER BY account_id",
+            "SELECT DISTINCT account_id FROM contact_observations WHERE contact_id = ?1 ORDER BY account_id",
         )?;
         let rows = stmt.query_map([id], |r| r.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
     };
     if let Some(visible) = accounts {
-        if !account_ids.is_empty() && !account_ids.iter().any(|a| visible.contains(a)) {
+        let manual: bool = c
+            .prepare_cached("SELECT manual FROM contacts WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))?;
+        let in_scope = account_ids.iter().any(|a| visible.contains(a));
+        if !manual && !in_scope {
             return Err(Error::not_found("Kontakt", id));
         }
         account_ids.retain(|a| visible.contains(a));
@@ -118,72 +121,116 @@ pub(crate) fn contact_by_email(conn: &Connection, email: &str) -> Result<Option<
         .optional()?)
 }
 
-fn upsert(
-    conn: &Connection,
-    account_id: Id,
-    addr: &Address,
-    kind: ContactKind,
-    received: i64,
-    sent: i64,
-    at: i64,
-) -> Result<()> {
+fn upsert(conn: &Connection, addr: &Address, kind: ContactKind, at: i64) -> Result<Option<Id>> {
     let email = normalize_email(&addr.email);
     if email.is_empty() || !email.contains('@') {
-        return Ok(());
+        return Ok(None);
     }
     let name = addr.name.as_deref().map(str::trim).unwrap_or("");
     let id: Id = conn
         .prepare_cached(
-            "INSERT INTO contacts (email, name, kind, logo_domain, received_count, sent_count,
-               first_seen, last_seen)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+            "INSERT INTO contacts (email, name, kind, logo_domain, received_count, sent_count)
+             VALUES (?1, ?2, ?3, ?4, 0, 0)
              ON CONFLICT (email) DO UPDATE SET
                name = CASE
                  WHEN contacts.name_locked = 0 AND excluded.name <> ''
-                      AND (contacts.name = '' OR excluded.last_seen >= coalesce(contacts.last_seen, 0))
+                      AND (contacts.name = '' OR ?5 >= coalesce(contacts.last_seen, 0))
                  THEN excluded.name ELSE contacts.name END,
-               kind = CASE WHEN excluded.kind = 'company' THEN 'company' ELSE contacts.kind END,
-               received_count = contacts.received_count + excluded.received_count,
-               sent_count = contacts.sent_count + excluded.sent_count,
-               first_seen = min(coalesce(contacts.first_seen, excluded.first_seen), excluded.first_seen),
-               last_seen = max(coalesce(contacts.last_seen, excluded.last_seen), excluded.last_seen)
+               kind = CASE WHEN excluded.kind = 'company' THEN 'company' ELSE contacts.kind END
+             RETURNING id",
+        )?
+        .query_row(params![email, name, kind, logo_domain(&email), at], |r| {
+            r.get(0)
+        })?;
+    Ok(Some(id))
+}
+
+struct ObservationContext {
+    account_id: Id,
+    local_message_id: Id,
+    logical_key: String,
+    at: i64,
+}
+
+fn observe_address(
+    conn: &Connection,
+    context: &ObservationContext,
+    addr: &Address,
+    direction: &str,
+    kind: ContactKind,
+) -> Result<()> {
+    let Some(contact_id) = upsert(conn, addr, kind, context.at)? else {
+        return Ok(());
+    };
+    let inserted_id: Option<Id> = conn
+        .prepare_cached(
+            "INSERT INTO contact_observations (account_id, logical_key, contact_id, direction, observed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (account_id, logical_key, contact_id, direction) DO NOTHING
              RETURNING id",
         )?
         .query_row(
-            params![email, name, kind, logo_domain(&email), received, sent, at],
+            params![context.account_id, context.logical_key, contact_id, direction, context.at],
             |r| r.get(0),
-        )?;
+        )
+        .optional()?;
+    let observation_id = match inserted_id {
+        Some(id) => id,
+        None => conn
+            .prepare_cached(
+                "SELECT id FROM contact_observations
+                 WHERE account_id = ?1 AND logical_key = ?2 AND contact_id = ?3 AND direction = ?4",
+            )?
+            .query_row(
+                params![
+                    context.account_id,
+                    context.logical_key,
+                    contact_id,
+                    direction
+                ],
+                |r| r.get(0),
+            )?,
+    };
     conn.prepare_cached(
-        "INSERT OR IGNORE INTO contact_accounts (contact_id, account_id) VALUES (?1, ?2)",
+        "INSERT OR IGNORE INTO message_contact_observations (message_id, observation_id)
+         VALUES (?1, ?2)",
     )?
-    .execute(params![id, account_id])?;
+    .execute(params![context.local_message_id, observation_id])?;
     Ok(())
 }
 
-/// Called once per new Message-ID: incoming mail records the sender, outgoing mail the
-/// recipients (people you have written to).
+/// Associates each remote copy with one logical message observation for this account.
 pub(crate) fn record_message(
     conn: &Connection,
     account_id: Id,
+    local_message_id: Id,
+    message_id: Option<&str>,
     msg: &IncomingMessage,
     outgoing: bool,
     list_mail: bool,
 ) -> Result<()> {
+    let fallback_key = format!("row:{local_message_id}");
+    let context = ObservationContext {
+        account_id,
+        local_message_id,
+        logical_key: message_id
+            .map(|id| format!("mid:{id}"))
+            .unwrap_or(fallback_key),
+        at: msg.date,
+    };
     if outgoing {
         for addr in msg.to.iter().chain(&msg.cc).chain(&msg.bcc) {
-            upsert(
+            observe_address(
                 conn,
-                account_id,
+                &context,
                 addr,
+                "sent",
                 guess_contact_kind(addr, false),
-                0,
-                1,
-                msg.date,
             )?;
         }
     } else {
         let kind = guess_contact_kind(&msg.from, list_mail);
-        upsert(conn, account_id, &msg.from, kind, 1, 0, msg.date)?;
+        observe_address(conn, &context, &msg.from, "received", kind)?;
     }
     Ok(())
 }
@@ -200,8 +247,7 @@ impl Store {
     }
 
     /// Like `contacts_list`, limited to contacts visible with the given accounts: a contact is
-    /// visible when mail from or to it was seen in at least one of them, or when it belongs to
-    /// no account at all (created by hand).
+    /// visible when mail from or to it was seen in at least one of them, or when created by hand.
     pub fn contacts_list_scoped(
         &self,
         filter: ContactFilter,
@@ -304,8 +350,8 @@ impl Store {
             }
             let kind = guess_contact_kind(&Address::new(Some(name), &email), false);
             tx.execute(
-                "INSERT INTO contacts (email, name, name_locked, kind, company, phone, logo_domain)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO contacts (email, name, name_locked, kind, company, phone, logo_domain, manual)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
                 params![
                     email,
                     name,
@@ -660,5 +706,61 @@ mod tests {
         store.messages_upsert(acc.sent, &[reply]).unwrap();
         assert!(store.contact_written_to("ANNA@example.org").unwrap());
         assert!(!store.contact_written_to("unbekannt@example.org").unwrap());
+    }
+
+    #[test]
+    fn mirrored_copies_count_once_and_last_removal_clears_scope() {
+        let (store, account) = store_with_account();
+        let visible = add_account(&store, "visible@example.net");
+        let message = msg(1, "Hallo", "anna@example.org", 1_000).with_id("shared-copy@example.org");
+        store
+            .messages_upsert(account.inbox, std::slice::from_ref(&message))
+            .unwrap();
+        let mut mirror = message.clone();
+        mirror.uid = 2;
+        store.messages_upsert(account.archive, &[mirror]).unwrap();
+
+        let anna = store.contact_by_email("anna@example.org").unwrap().unwrap();
+        assert_eq!(anna.message_count, 1);
+        store
+            .contact_update(
+                anna.id,
+                &ContactPatch {
+                    blocked: Some(true),
+                    trust_images: Some(true),
+                    ..Default::default()
+                },
+                Actor::User,
+            )
+            .unwrap();
+
+        store.messages_remove_uids(account.inbox, &[1]).unwrap();
+        assert_eq!(
+            store
+                .contact_by_email("anna@example.org")
+                .unwrap()
+                .unwrap()
+                .message_count,
+            1
+        );
+        store.messages_remove_uids(account.archive, &[2]).unwrap();
+
+        let anna = store.contact_by_email("anna@example.org").unwrap().unwrap();
+        assert_eq!(anna.message_count, 0);
+        assert_eq!(anna.first_seen, None);
+        assert_eq!(anna.last_seen, None);
+        assert!(anna.blocked);
+        assert!(anna.trust_images);
+        assert!(
+            store
+                .contacts_list_scoped(ContactFilter::All, None, &[visible.id])
+                .unwrap()
+                .iter()
+                .all(|contact| contact.email != "anna@example.org")
+        );
+        assert!(matches!(
+            store.contact_get_scoped(anna.id, &[visible.id]),
+            Err(crate::Error::NotFound { .. })
+        ));
     }
 }
