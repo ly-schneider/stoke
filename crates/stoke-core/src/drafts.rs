@@ -358,10 +358,18 @@ pub(crate) fn delete_local(conn: &Connection, draft_id: Id, now: i64) -> Result<
     Ok(Some(account_id))
 }
 
-pub(crate) fn restore(conn: &Connection, s: &DraftSnapshot, now: i64) -> Result<()> {
-    let n = conn.execute(
-        "UPDATE drafts SET to_json = ?2, cc_json = ?3, bcc_json = ?4, subject = ?5, body_html = ?6,
-           dirty = 1, updated_at = ?7 WHERE id = ?1",
+pub(crate) fn restore(conn: &Connection, s: &DraftSnapshot, now: i64) -> Result<Id> {
+    let account_id: Option<Id> = conn
+        .prepare_cached("SELECT account_id FROM drafts WHERE id = ?1")?
+        .query_row([s.id], |row| row.get(0))
+        .optional()?;
+    let Some(account_id) = account_id else {
+        recreate(conn, s, now)?;
+        return Ok(s.account_id);
+    };
+    conn.execute(
+        "UPDATE drafts SET to_json = ?2, cc_json = ?3, bcc_json = ?4, subject = ?5,
+           body_html = ?6, dirty = 1, updated_at = ?7 WHERE id = ?1",
         params![
             s.id,
             serde_json::to_string(&s.to)?,
@@ -372,10 +380,8 @@ pub(crate) fn restore(conn: &Connection, s: &DraftSnapshot, now: i64) -> Result<
             now
         ],
     )?;
-    if n == 0 {
-        return recreate(conn, s, now);
-    }
-    queue_append(conn, s.account_id, s.id, Origin::User, now)
+    queue_append(conn, account_id, s.id, Origin::User, now)?;
+    Ok(account_id)
 }
 
 pub(crate) fn recreate(conn: &Connection, s: &DraftSnapshot, now: i64) -> Result<()> {

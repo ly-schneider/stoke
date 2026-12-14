@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::actions;
 use crate::error::{Error, Result};
 use crate::ingest::MessageFacts;
-use crate::rules::RuleHit;
+use crate::rules::{self, RuleHit};
 use crate::store::Store;
 use crate::threading;
 use crate::types::{Address, Category, FolderRole, Id, UnixMs};
@@ -303,6 +303,9 @@ fn record_one(
         .execute(params![r.message_id, state])?;
     report.account_ids.push(stored.account_id);
     for hit in &r.rules {
+        if rules::targets_protected_folder(conn, &hit.actions)? {
+            continue;
+        }
         let out = actions::apply_rule_in(conn, r.message_id, hit, now)?;
         report.activity_ids.extend(out.activity_id);
         report.thread_ids.extend(out.thread_ids);
@@ -525,6 +528,43 @@ mod tests {
         let plan = plan.join(" | ");
         assert!(plan.contains("messages_triage_pending"), "{plan}");
         assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+    }
+
+    #[test]
+    fn triage_skips_a_legacy_rule_that_targets_sent_or_drafts() {
+        let (store, acc) = store_with_account();
+        let message = store
+            .messages_upsert(
+                acc.inbox,
+                &[msg(94, "Ihre Bestellung", "shop@example.com", 1_000)],
+            )
+            .unwrap()
+            .inserted[0]
+            .id;
+        let report = store
+            .triage_record(&[TriageResult {
+                message_id: message,
+                category: None,
+                important: None,
+                decided_by: Decider::Heuristic,
+                waiting_for_ai: false,
+                rules: vec![RuleHit {
+                    rule_id: 9,
+                    rule_name: "Altregel".into(),
+                    actions: vec![
+                        RuleAction::MarkRead,
+                        RuleAction::Move {
+                            folder_id: acc.drafts,
+                        },
+                    ],
+                }],
+            }])
+            .unwrap();
+        assert_eq!(report.recorded, 1);
+        let stored = store.message_get(message).unwrap();
+        assert_eq!(stored.folder_role, FolderRole::Inbox);
+        assert!(!stored.flags.seen, "the unsafe rule is skipped as a whole");
+        assert_eq!(state_of(&store, message), TriageState::Done);
     }
 
     #[test]

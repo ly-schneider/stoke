@@ -22,7 +22,7 @@ use crate::accounts::{folder_get, require_folder};
 use crate::activity::{self, Change};
 use crate::error::{Error, Result};
 use crate::ops::{self, ImapFlag, OpPayload, Rollback, mask};
-use crate::rules::RuleHit;
+use crate::rules::{self, RuleHit};
 use crate::store::Store;
 use crate::threading;
 use crate::triage::Decider;
@@ -657,6 +657,7 @@ pub(crate) fn apply_rule_in(
     if rows.is_empty() {
         return Err(Error::not_found("Nachricht", message_id));
     }
+    rules::validate_rule_actions(tx, rows[0].account_id, &hit.actions)?;
     let mut planner = Planner {
         conn: tx,
         folders: HashMap::new(),

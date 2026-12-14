@@ -514,6 +514,8 @@ impl<'a> Gate<'a> {
     /// Blocks or unblocks an address. An unknown address is added as a contact first.
     pub fn block_sender(&self, email: &str, blocked: bool) -> Result<(Option<Contact>, Vec<Id>)> {
         self.access.require(Permission::Rules)?;
+        self.access
+            .require_triage_everywhere("Blocking or unblocking a sender")?;
         let existing = match self.store.contact_by_email(email)? {
             Some(c) => match self.store.contact_get_scoped(c.id, self.scope()) {
                 Ok(_) => Some(c),
@@ -583,18 +585,15 @@ impl<'a> Gate<'a> {
             }
         };
         self.access.require(permission)?;
-        match (info.kind, info.account_ids.as_slice()) {
-            // The block list is not tied to an account.
-            (ActivityKind::Contact, _) => {}
-            (_, []) => self
-                .access
-                .require_triage_everywhere("Undoing this change")?,
-            (_, accounts) => {
-                for &a in accounts {
-                    self.access.require_triage(a)?;
-                }
+        match self.store.activity_undo_scoped(entry_id) {
+            Ok(outcome) => Ok(outcome.activity_id),
+            Err(stoke_core::Error::NotFound { .. }) => Err(not_found()),
+            Err(stoke_core::Error::Invalid(message))
+                if message.contains("set to «") || message.contains("every account") =>
+            {
+                Err(ToolError::Denied(message))
             }
+            Err(error) => Err(error.into()),
         }
-        Ok(self.store.activity_undo(entry_id, Origin::Mcp)?.activity_id)
     }
 }

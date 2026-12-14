@@ -618,6 +618,11 @@ fn rules_and_block_list_with_undo() {
             .is_empty()
     );
 
+    for account in [fx.atelier, fx.privat, fx.verein] {
+        fx.store
+            .account_set_mcp_access(account.id, stoke_core::McpAccess::Triage)
+            .unwrap();
+    }
     let b = fx.ok(
         "block_sender",
         json!({ "email": "werbung@spam.example.com" }),

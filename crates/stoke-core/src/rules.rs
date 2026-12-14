@@ -13,7 +13,8 @@ use crate::error::{Error, OrNotFound, Result};
 use crate::ingest::MessageFacts;
 use crate::store::Store;
 use crate::types::{
-    Address, Category, Id, Origin, Rule, RuleAction, RuleCondition, RuleField, RuleInput, RuleOp,
+    Address, Category, FolderRole, Id, Origin, Rule, RuleAction, RuleCondition, RuleField,
+    RuleInput, RuleOp,
 };
 
 /// A rule that matched, with the actions to run (see `Store::apply_rule`).
@@ -135,6 +136,41 @@ pub(crate) fn rules_mentioning(conn: &Connection, email: &str) -> Result<Vec<Id>
         .collect())
 }
 
+pub(crate) fn targets_protected_folder(conn: &Connection, actions: &[RuleAction]) -> Result<bool> {
+    for action in actions {
+        if let RuleAction::Move { folder_id } = action {
+            let folder = folder_get(conn, *folder_id)?;
+            if matches!(folder.role, FolderRole::Drafts | FolderRole::Sent) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn validate_rule_actions(
+    conn: &Connection,
+    account_id: Id,
+    actions: &[RuleAction],
+) -> Result<()> {
+    if targets_protected_folder(conn, actions)? {
+        return Err(Error::invalid(
+            "Eine Regel darf normale Nachrichten nicht in Gesendet oder Entwürfe verschieben.",
+        ));
+    }
+    for action in actions {
+        if let RuleAction::Move { folder_id } = action {
+            let folder = folder_get(conn, *folder_id)?;
+            if account_id != folder.account_id {
+                return Err(Error::invalid(
+                    "Eine Regel, die verschiebt, muss für das Konto des Zielordners gelten.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate(conn: &Connection, input: &RuleInput) -> Result<()> {
     if input.name.trim().is_empty() {
         return Err(Error::invalid("Die Regel braucht einen Namen."));
@@ -150,15 +186,16 @@ fn validate(conn: &Connection, input: &RuleInput) -> Result<()> {
     if let Some(a) = input.account_id {
         crate::accounts::account_get(conn, a)?;
     }
-    for action in &input.actions {
-        if let RuleAction::Move { folder_id } = action {
-            let folder = folder_get(conn, *folder_id)?;
-            if input.account_id != Some(folder.account_id) {
-                return Err(Error::invalid(
-                    "Eine Regel, die verschiebt, muss für das Konto des Zielordners gelten.",
-                ));
-            }
-        }
+    if let Some(account_id) = input.account_id {
+        validate_rule_actions(conn, account_id, &input.actions)?;
+    } else if input
+        .actions
+        .iter()
+        .any(|action| matches!(action, RuleAction::Move { .. }))
+    {
+        return Err(Error::invalid(
+            "Eine Regel, die verschiebt, muss für das Konto des Zielordners gelten.",
+        ));
     }
     Ok(())
 }
@@ -203,6 +240,7 @@ pub(crate) fn restore(conn: &Connection, rule: &Rule, now: i64) -> Result<()> {
         conditions: rule.conditions.clone(),
         actions: rule.actions.clone(),
     };
+    validate(conn, &input)?;
     write_rule(conn, Some(rule.id), &input, now)?;
     Ok(())
 }
@@ -433,5 +471,57 @@ mod tests {
             store.contact_get(contact.id).unwrap().rule_ids,
             vec![again.id]
         );
+    }
+
+    #[test]
+    fn rules_cannot_target_sent_or_drafts_even_when_already_stored() {
+        let (store, acc) = store_with_account();
+        let message = store
+            .messages_upsert(
+                acc.inbox,
+                &[msg(91, "Ihre Bestellung 91", "news@shop.example.com", 91)],
+            )
+            .unwrap()
+            .inserted[0]
+            .id;
+        let base = RuleInput {
+            id: None,
+            name: "Shop".into(),
+            enabled: true,
+            account_id: Some(acc.id),
+            match_mode: RuleMatch::All,
+            conditions: vec![cond(RuleField::Subject, RuleOp::Contains, "Bestellung")],
+            actions: vec![RuleAction::Archive],
+        };
+
+        for folder_id in [acc.drafts, acc.sent] {
+            let mut unsafe_rule = base.clone();
+            unsafe_rule.actions = vec![RuleAction::Move { folder_id }];
+            assert!(store.rule_save(&unsafe_rule, Origin::User).is_err());
+
+            let saved = store.rule_save(&base, Origin::User).unwrap();
+            let unsafe_actions = serde_json::to_string(&unsafe_rule.actions).unwrap();
+            store
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE rules SET actions = ?2 WHERE id = ?1",
+                        rusqlite::params![saved.id, unsafe_actions],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let stored = store.rules_for_account(acc.id).unwrap();
+            let mut facts = facts();
+            facts.message_id = message;
+            facts.account_id = acc.id;
+            let hit = evaluate(&stored, &facts).remove(0);
+            let before = store.message_get(message).unwrap();
+            assert!(store.apply_rule(message, &hit).is_err());
+            assert_eq!(
+                store.message_get(message).unwrap().folder_id,
+                before.folder_id
+            );
+            store.rule_delete(saved.id, Origin::User).unwrap();
+        }
     }
 }

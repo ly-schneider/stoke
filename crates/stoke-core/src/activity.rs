@@ -88,6 +88,133 @@ impl Change {
     }
 }
 
+fn add_scope_account(accounts: &mut Vec<Id>, account_id: Option<Id>) {
+    if let Some(account_id) = account_id
+        && !accounts.contains(&account_id)
+    {
+        accounts.push(account_id);
+    }
+}
+
+fn current_account(conn: &Connection, table: &str, id: Id) -> Result<Option<Id>> {
+    let sql = format!("SELECT account_id FROM {table} WHERE id = ?1");
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row([id], |row| row.get(0))
+        .optional()?)
+}
+
+fn mcp_undo_scope(
+    conn: &Connection,
+    entry: &ActivityEntry,
+    change: &Change,
+) -> Result<(bool, Vec<Id>)> {
+    let mut global = false;
+    let mut accounts = change.accounts(entry.account_id);
+    match change {
+        Change::Mail { messages, snoozes } => {
+            for message in messages {
+                add_scope_account(
+                    &mut accounts,
+                    current_account(conn, "messages", message.message_id)?,
+                );
+            }
+            for snooze in snoozes {
+                add_scope_account(
+                    &mut accounts,
+                    current_account(conn, "threads", snooze.thread_id)?,
+                );
+            }
+        }
+        Change::DraftCreated { draft_id } => {
+            accounts.clear();
+            add_scope_account(&mut accounts, current_account(conn, "drafts", *draft_id)?);
+        }
+        Change::DraftUpdated { before } => {
+            accounts.clear();
+            add_scope_account(
+                &mut accounts,
+                Some(current_account(conn, "drafts", before.id)?.unwrap_or(before.account_id)),
+            );
+        }
+        Change::DraftDeleted { before } => {
+            accounts.clear();
+            add_scope_account(&mut accounts, Some(before.account_id));
+        }
+        Change::ContactUpdated { .. } | Change::ContactCreated { .. } => global = true,
+        Change::RuleSaved { rule_id, before } => {
+            accounts.clear();
+            let current: Option<Option<Id>> = conn
+                .prepare_cached("SELECT account_id FROM rules WHERE id = ?1")?
+                .query_row([rule_id], |row| row.get(0))
+                .optional()?;
+            global |= current.is_some_and(|account| account.is_none());
+            add_scope_account(&mut accounts, current.flatten());
+            if let Some(rule) = before {
+                global |= rule.account_id.is_none();
+                add_scope_account(&mut accounts, rule.account_id);
+            }
+        }
+        Change::RuleDeleted { before } => {
+            accounts.clear();
+            let current: Option<Option<Id>> = conn
+                .prepare_cached("SELECT account_id FROM rules WHERE id = ?1")?
+                .query_row([before.id], |row| row.get(0))
+                .optional()?;
+            global |=
+                before.account_id.is_none() || current.is_some_and(|account| account.is_none());
+            add_scope_account(&mut accounts, current.flatten());
+            add_scope_account(&mut accounts, before.account_id);
+        }
+        Change::Undo { .. } => {}
+    }
+    accounts.sort_unstable();
+    Ok((global, accounts))
+}
+
+fn require_mcp_undo_scope(conn: &Connection, change: &Change, entry: &ActivityEntry) -> Result<()> {
+    let (global, accounts) = mcp_undo_scope(conn, entry, change)?;
+    if global {
+        let limited: bool = conn
+            .prepare_cached("SELECT EXISTS (SELECT 1 FROM accounts WHERE mcp_access <> 'triage')")?
+            .query_row([], |row| row.get(0))?;
+        if limited {
+            return Err(Error::invalid(
+                "Undoing this change would affect every account, which Claude may only do when every account is set to «Sortieren». Give an accountId instead.",
+            ));
+        }
+    } else {
+        for account_id in accounts {
+            let (name, email, access): (String, String, crate::types::McpAccess) = conn
+                .prepare_cached("SELECT name, email, mcp_access FROM accounts WHERE id = ?1")?
+                .query_row([account_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .optional()?
+                .ok_or_else(|| Error::not_found("account", account_id))?;
+            match access {
+                crate::types::McpAccess::Triage => {}
+                crate::types::McpAccess::None => {
+                    return Err(Error::not_found("account", account_id));
+                }
+                level => {
+                    let label = match level {
+                        crate::types::McpAccess::Read => "Lesen",
+                        crate::types::McpAccess::Triage => "Sortieren",
+                        crate::types::McpAccess::None => {
+                            return Err(Error::not_found("account", account_id));
+                        }
+                    };
+                    return Err(Error::invalid(format!(
+                        "The account «{name}» ({email}) is set to «{label}» for Claude, so Claude can read it but not change it. The owner can set it to «Sortieren» in the Stoke app under Einstellungen > Konten."
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// What kind of change an entry records, so a caller can check the matching permission
 /// before undoing it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -297,6 +424,20 @@ impl Store {
     /// Undoes an entry: applies the inverse locally (only where nothing newer changed the same
     /// field) and enqueues the inverse server ops. An undo by MCP or a rule is logged itself.
     pub fn activity_undo(&self, entry_id: Id, origin: Origin) -> Result<ActionOutcome> {
+        self.activity_undo_inner(entry_id, origin, false)
+    }
+
+    /// MCP undo rechecks the current object scope in the same transaction as applying it.
+    pub fn activity_undo_scoped(&self, entry_id: Id) -> Result<ActionOutcome> {
+        self.activity_undo_inner(entry_id, Origin::Mcp, true)
+    }
+
+    fn activity_undo_inner(
+        &self,
+        entry_id: Id,
+        origin: Origin,
+        check_mcp_scope: bool,
+    ) -> Result<ActionOutcome> {
         let now = self.now();
         self.write(|tx| {
             let entry = entry_get(tx, entry_id)?;
@@ -317,6 +458,9 @@ impl Store {
                     |r| r.get::<_, String>(0),
                 )
                 .map(|s| serde_json::from_str(&s))??;
+            if check_mcp_scope {
+                require_mcp_undo_scope(tx, &change, &entry)?;
+            }
             let mut outcome = ActionOutcome::default();
             match &change {
                 Change::Mail { messages, snoozes } => {
@@ -346,8 +490,7 @@ impl Store {
                 }
                 Change::DraftUpdated { before } => {
                     drafts::ensure_editable(tx, before.id)?;
-                    drafts::restore(tx, before, now)?;
-                    outcome.account_ids = vec![before.account_id];
+                    outcome.account_ids = vec![drafts::restore(tx, before, now)?];
                 }
                 Change::DraftDeleted { before } => {
                     drafts::recreate(tx, before, now)?;

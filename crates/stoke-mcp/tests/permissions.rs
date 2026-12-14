@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use common::{Fixture, ids};
 use serde_json::{Value, json};
-use stoke_core::{McpAccess, McpSettingsPatch, Origin, RuleAction, RuleHit, ThreadAction};
+use stoke_core::{
+    DraftInput, McpAccess, McpSettingsPatch, Origin, RuleAction, RuleHit, RuleInput, ThreadAction,
+};
 use stoke_mcp::access::Permission;
 use stoke_mcp::tools::TOOLS;
 use stoke_mcp::{Service, ToolError};
@@ -29,6 +31,11 @@ fn each_switch_off_refuses_exactly_its_tools() {
     for p in Permission::ALL {
         let fx = Fixture::new();
         fx.set(fx.all_but(p));
+        for account in [fx.atelier, fx.privat, fx.verein] {
+            fx.store
+                .account_set_mcp_access(account.id, McpAccess::Triage)
+                .unwrap();
+        }
         for spec in TOOLS {
             let args = fx.sample_args(spec.name);
             let result = fx.call(spec.name, args);
@@ -57,6 +64,13 @@ fn each_switch_alone_is_enough_for_its_tools() {
     for p in Permission::ALL {
         let fx = Fixture::new();
         fx.set(fx.only(p));
+        if p == Permission::Rules {
+            for account in [fx.atelier, fx.privat, fx.verein] {
+                fx.store
+                    .account_set_mcp_access(account.id, McpAccess::Triage)
+                    .unwrap();
+            }
+        }
         for spec in TOOLS.iter().filter(|s| s.permission == Some(p)) {
             let args = fx.sample_args(spec.name);
             if let Err(e) = fx.call(spec.name, args) {
@@ -233,6 +247,272 @@ fn triage_everywhere_allows_a_global_rule() {
         }),
     );
     assert!(rule["accountId"].is_null());
+}
+
+#[test]
+fn rules_cannot_move_mail_into_sent_or_drafts() {
+    let fx = Fixture::new();
+    let existing_count = fx.store.rules_list().unwrap().len();
+    for folder_id in [fx.atelier.sent, fx.atelier.drafts] {
+        let err = fx.err(
+            "save_rule",
+            json!({
+                "name": "Falsches Ziel",
+                "accountId": fx.atelier.id,
+                "conditions": [{ "field": "subject", "op": "contains", "value": "Info" }],
+                "actions": [{ "kind": "move", "folderId": folder_id }],
+            }),
+        );
+        assert!(err.to_string().contains("Gesendet oder Entwürfe"));
+        assert_eq!(fx.store.rules_list().unwrap().len(), existing_count);
+    }
+    fx.ok(
+        "save_rule",
+        json!({
+            "name": "Archivieren",
+            "accountId": fx.atelier.id,
+            "conditions": [{ "field": "subject", "op": "contains", "value": "Info" }],
+            "actions": [{ "kind": "move", "folderId": fx.atelier.archive }],
+        }),
+    );
+}
+
+#[test]
+fn sender_blocking_and_undo_require_triage_in_every_account() {
+    let fx = Fixture::new();
+    let denied_block = fx.err(
+        "block_sender",
+        json!({ "email": "anna.muster@example.org" }),
+    );
+    assert!(denied(&denied_block).contains("every account"));
+    assert!(
+        fx.store
+            .contact_by_email("anna.muster@example.org")
+            .unwrap()
+            .is_some_and(|contact| !contact.blocked)
+    );
+    let unknown = fx.err(
+        "block_sender",
+        json!({ "email": "werbung@spam.example.com" }),
+    );
+    assert!(denied(&unknown).contains("every account"));
+    assert!(
+        fx.store
+            .contact_by_email("werbung@spam.example.com")
+            .unwrap()
+            .is_none()
+    );
+
+    fx.store
+        .account_set_mcp_access(fx.privat.id, McpAccess::Triage)
+        .unwrap();
+    fx.store
+        .account_set_mcp_access(fx.verein.id, McpAccess::Triage)
+        .unwrap();
+    let blocked = fx.ok(
+        "block_sender",
+        json!({ "email": "anna.muster@example.org" }),
+    );
+    let entry = blocked["activityIds"][0].as_i64().unwrap();
+
+    fx.store
+        .account_set_mcp_access(fx.verein.id, McpAccess::None)
+        .unwrap();
+    assert!(
+        denied(&fx.err("undo_activity", json!({ "activityId": entry }))).contains("every account")
+    );
+    let contact = fx
+        .store
+        .contact_by_email("anna.muster@example.org")
+        .unwrap()
+        .unwrap();
+    assert!(contact.blocked);
+
+    fx.store
+        .account_set_mcp_access(fx.verein.id, McpAccess::Triage)
+        .unwrap();
+    fx.ok("undo_activity", json!({ "activityId": entry }));
+    assert!(
+        !fx.store
+            .contact_by_email("anna.muster@example.org")
+            .unwrap()
+            .unwrap()
+            .blocked
+    );
+}
+
+#[test]
+fn draft_undo_checks_the_current_account_scope() {
+    let fx = Fixture::new();
+    let created = fx.ok(
+        "create_draft",
+        json!({ "accountId": fx.atelier.id, "subject": "Notiz" }),
+    );
+    let id = created["draftId"].as_i64().unwrap();
+    let entry = created["activityId"].as_i64().unwrap();
+    let draft = fx.store.draft_get(id).unwrap();
+    fx.store
+        .draft_save(
+            &DraftInput {
+                id,
+                account_id: fx.privat.id,
+                to: draft.to,
+                cc: draft.cc,
+                bcc: draft.bcc,
+                subject: draft.subject,
+                body_html: draft.body_html,
+            },
+            Origin::User,
+        )
+        .unwrap();
+
+    fx.store
+        .account_set_mcp_access(fx.privat.id, McpAccess::None)
+        .unwrap();
+    assert_not_found(
+        fx.err("undo_activity", json!({ "activityId": entry })),
+        "activity entry",
+        entry,
+    );
+    assert_eq!(fx.store.draft_get(id).unwrap().account_id, fx.privat.id);
+
+    fx.store
+        .account_set_mcp_access(fx.privat.id, McpAccess::Read)
+        .unwrap();
+    let denied_current = fx.err("undo_activity", json!({ "activityId": entry }));
+    assert!(denied(&denied_current).contains("«Lesen»"));
+
+    fx.store
+        .account_set_mcp_access(fx.atelier.id, McpAccess::Read)
+        .unwrap();
+    fx.store
+        .account_set_mcp_access(fx.privat.id, McpAccess::Triage)
+        .unwrap();
+    fx.ok("undo_activity", json!({ "activityId": entry }));
+    assert!(fx.store.draft_get(id).is_err());
+}
+
+#[test]
+fn rule_undo_checks_both_current_and_restored_rule_scopes() {
+    let scoped = || {
+        json!({
+            "name": "Atelier Regel",
+            "accountId": 1,
+            "conditions": [{ "field": "subject", "op": "contains", "value": "Info" }],
+            "actions": [{ "kind": "markRead" }],
+        })
+    };
+    let global = || {
+        json!({
+            "name": "Alle Konten",
+            "conditions": [{ "field": "subject", "op": "contains", "value": "Info" }],
+            "actions": [{ "kind": "markRead" }],
+        })
+    };
+
+    let fx = Fixture::new();
+    let mut args = scoped();
+    args["accountId"] = json!(fx.atelier.id);
+    let created = fx.ok("save_rule", args);
+    let entry = created["activityId"].as_i64().unwrap();
+    let rule_id = created["ruleId"].as_i64().unwrap();
+    let current = fx
+        .store
+        .rules_list()
+        .unwrap()
+        .into_iter()
+        .find(|rule| rule.id == rule_id)
+        .unwrap();
+    fx.store
+        .rule_save(
+            &RuleInput {
+                id: Some(current.id),
+                name: current.name,
+                enabled: current.enabled,
+                account_id: None,
+                match_mode: current.match_mode,
+                conditions: current.conditions,
+                actions: current.actions,
+            },
+            Origin::User,
+        )
+        .unwrap();
+    fx.store
+        .account_set_mcp_access(fx.verein.id, McpAccess::None)
+        .unwrap();
+    assert!(
+        denied(&fx.err("undo_activity", json!({ "activityId": entry }))).contains("every account")
+    );
+    assert!(
+        fx.store
+            .rules_list()
+            .unwrap()
+            .into_iter()
+            .find(|rule| rule.id == rule_id)
+            .unwrap()
+            .account_id
+            .is_none()
+    );
+    fx.store
+        .account_set_mcp_access(fx.privat.id, McpAccess::Triage)
+        .unwrap();
+    fx.store
+        .account_set_mcp_access(fx.verein.id, McpAccess::Triage)
+        .unwrap();
+    fx.ok("undo_activity", json!({ "activityId": entry }));
+    assert!(
+        fx.store
+            .rules_list()
+            .unwrap()
+            .into_iter()
+            .all(|rule| rule.id != rule_id)
+    );
+
+    let fx = Fixture::new();
+    fx.store
+        .account_set_mcp_access(fx.privat.id, McpAccess::Triage)
+        .unwrap();
+    fx.store
+        .account_set_mcp_access(fx.verein.id, McpAccess::Triage)
+        .unwrap();
+    let created = fx.ok("save_rule", global());
+    let entry = created["activityId"].as_i64().unwrap();
+    let rule_id = created["ruleId"].as_i64().unwrap();
+    let current = fx
+        .store
+        .rules_list()
+        .unwrap()
+        .into_iter()
+        .find(|rule| rule.id == rule_id)
+        .unwrap();
+    fx.store
+        .rule_save(
+            &RuleInput {
+                id: Some(current.id),
+                name: current.name,
+                enabled: current.enabled,
+                account_id: Some(fx.atelier.id),
+                match_mode: current.match_mode,
+                conditions: current.conditions,
+                actions: current.actions,
+            },
+            Origin::User,
+        )
+        .unwrap();
+    fx.store
+        .account_set_mcp_access(fx.privat.id, McpAccess::Read)
+        .unwrap();
+    fx.store
+        .account_set_mcp_access(fx.verein.id, McpAccess::None)
+        .unwrap();
+    fx.ok("undo_activity", json!({ "activityId": entry }));
+    assert!(
+        fx.store
+            .rules_list()
+            .unwrap()
+            .into_iter()
+            .all(|rule| rule.id != rule_id)
+    );
 }
 
 #[test]

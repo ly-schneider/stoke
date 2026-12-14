@@ -121,6 +121,11 @@ fn no_tool_offers_sending() {
 #[test]
 fn calling_every_tool_queues_no_send_op() {
     let fx = Fixture::new();
+    for account in [fx.atelier, fx.privat, fx.verein] {
+        fx.store
+            .account_set_mcp_access(account.id, stoke_core::McpAccess::Triage)
+            .unwrap();
+    }
     for spec in TOOLS {
         let args = fx.sample_args(spec.name);
         fx.ok(spec.name, args);
