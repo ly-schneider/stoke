@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SenderHistory, SiftCard, SiftThread, ThreadSummary } from "../../lib/api";
 import { suggestSift, type SiftFacts } from "../../lib/api/mock/sift";
-import { commandForKey, historyLead, suggestionFor, type OpenCard } from "./model";
+import { commandForKey, historyLead, suggestionFor, unavailable, type OpenCard } from "./model";
 
 const key = (k: string, mods: Partial<{ shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; altKey: boolean }> = {}) =>
   commandForKey({ key: k, shiftKey: false, metaKey: false, ctrlKey: false, altKey: false, ...mods });
@@ -154,6 +154,13 @@ describe("suggestions", () => {
     expect(suggestSift(waiting)).toMatchObject({ decision: { kind: "important" }, sure: true });
     const stranger = facts({ section: "newSender", threads: [thread({ category: "other" })], history: history({ received: 1 }) });
     expect(suggestSift(stranger)).toMatchObject({ decision: { kind: "keep" }, sure: false });
+  });
+
+  it("keeps sender-wide decisions away from senders without a contact", () => {
+    const card = { ...facts({}), key: "k", sender: { name: null, email: "a@example.org" }, contactId: null, open: [thread()], unsubscribe: null } as unknown as OpenCard;
+    expect(unavailable(card, "important")).toBeNull();
+    expect(unavailable(card, "important", true)).toBe("Absender unbekannt.");
+    expect(unavailable(card, "block")).toBe("Absender unbekannt.");
   });
 
   it("lets the AI replace only a guess", () => {

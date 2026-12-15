@@ -97,7 +97,8 @@ export function commandForKey(e: KeyLike): Command | null {
 }
 
 /** Whether a decision can apply to a card at all, and why not. */
-export function unavailable(card: OpenCard, kind: DecisionKind): string | null {
+export function unavailable(card: OpenCard, kind: DecisionKind, future = false): string | null {
+  if (future && kind === "important" && card.contactId === null) return "Absender unbekannt.";
   switch (kind) {
     case "unsubscribe":
       return card.unsubscribe ? null : "Dieser Absender bietet keine Abmeldung an.";

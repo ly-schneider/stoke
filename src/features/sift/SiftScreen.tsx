@@ -112,7 +112,8 @@ function SiftSession({ accountId }: { accountId: Id | null }) {
       case "pickSnooze":
         return setPicker({ kind: "snooze" });
       case "decide":
-        if (!unavailable(focus, command.decision)) session.decide(focus, { kind: command.decision } as SiftDecision, command.future);
+        if (!unavailable(focus, command.decision, command.future))
+          session.decide(focus, { kind: command.decision } as SiftDecision, command.future);
         return;
     }
   };
@@ -625,8 +626,8 @@ function ActionBar({ card, shift, run }: { card: OpenCard; shift: boolean; run: 
       {GROUPS.map((group, i) => (
         <div key={i} className="flex gap-1">
           {group.map((action) => {
-            const why = unavailable(card, action.decision);
             const future = shift && !!action.shiftLabel;
+            const why = unavailable(card, action.decision, future);
             return (
               <Button
                 key={action.key}
