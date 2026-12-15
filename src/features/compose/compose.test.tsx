@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { renderApp } from "../../test/render";
@@ -116,6 +116,24 @@ describe("compose", () => {
     await user.click(screen.getAllByRole("button", { name: "Senden zurücknehmen" }).at(-1)!);
     await waitFor(() => expect(mock.state.drafts.get(draft.id)?.sendAt).toBeNull());
     expect(await screen.findAllByRole("button", { name: "Weiter bearbeiten" })).not.toHaveLength(0);
+  });
+
+  it("schedules a draft for the selected local date, hour and minute", async () => {
+    const { user, dialog, mock } = await openCompose();
+    await user.type(within(dialog).getByLabelText("An"), "jonas");
+    await user.click(await within(dialog).findByRole("option", { name: /Jonas Brunner/ }));
+    await user.type(within(dialog).getByLabelText("Betreff"), "Termin prüfen");
+    await user.click(within(dialog).getByRole("button", { name: "Später senden" }));
+    const picker = within(dialog).getByRole("form", { name: "Sendezeitpunkt" });
+    const when = new Date();
+    when.setDate(when.getDate() + 2);
+    when.setHours(14, 37, 0, 0);
+    const day = `${when.getFullYear()}-${String(when.getMonth() + 1).padStart(2, "0")}-${String(when.getDate()).padStart(2, "0")}`;
+    fireEvent.change(within(picker).getByLabelText("Datum"), { target: { value: day } });
+    fireEvent.change(within(picker).getByLabelText("Uhrzeit"), { target: { value: "14:37" } });
+    await user.click(within(picker).getByRole("button", { name: "Senden planen" }));
+
+    await waitFor(() => expect([...mock.state.drafts.values()].find((d) => d.subject === "Termin prüfen")?.sendAt).toBe(when.getTime()));
   });
 
   it("shows a permanent send failure and its server reason", async () => {

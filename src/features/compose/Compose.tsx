@@ -40,6 +40,7 @@ import { MailFrame } from "../mail/MailFrame";
 import { htmlToText, isBlank, sanitizeComposeHtml, splitQuote, textToHtml } from "./composeHtml";
 import { cancelDraftSend, openDraft } from "./openCompose";
 import { RecipientField } from "./RecipientField";
+import { SendLater } from "./SendLater";
 
 const TITLES: Record<ComposeMode, string> = {
   new: "Neue Nachricht",
@@ -76,21 +77,6 @@ async function takeBackAndReopen(id: Id) {
   } catch (err) {
     toast(errorMessage(err), { tone: "danger" });
   }
-}
-
-function sendLaterOptions(now = new Date()) {
-  const at = (days: number, hour: number) => {
-    const d = new Date(now);
-    d.setDate(d.getDate() + days);
-    d.setHours(hour, 0, 0, 0);
-    return d.getTime();
-  };
-  const opts = [];
-  if (now.getHours() < 16) opts.push({ label: "Heute Nachmittag", until: at(0, 17) });
-  opts.push({ label: "Morgen früh", until: at(1, 8) });
-  const toMonday = (8 - now.getDay()) % 7 || 7;
-  if (toMonday > 1) opts.push({ label: "Montag früh", until: at(toMonday, 8) });
-  return opts;
 }
 
 function FieldRow({ label, children, className }: { label: string; children: React.ReactNode; className?: string }) {
@@ -588,7 +574,16 @@ export function Compose({ draftId }: { draftId: Id }) {
             aria-readonly={locked}
             onBeforeInput={(e) => { if (locked) e.preventDefault(); }}
             suppressContentEditableWarning
+            onFocus={() => document.execCommand?.("defaultParagraphSeparator", false, "p")}
             onInput={touch}
+            onKeyDown={(e) => {
+              if (locked || e.key !== "Enter" || e.nativeEvent.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+              const command = e.shiftKey ? "insertLineBreak" : "insertParagraph";
+              if (document.execCommand?.(command)) {
+                e.preventDefault();
+                rememberSelection();
+              }
+            }}
             onKeyUp={rememberSelection}
             onMouseUp={rememberSelection}
             onPaste={(e) => {
@@ -711,23 +706,7 @@ export function Compose({ draftId }: { draftId: Id }) {
           )}
           <div className="flex-1" />
           <IconButton icon={TrashIcon} label="Entwurf verwerfen" variant="ghost" disabled={locked} onClick={() => void discard()} />
-          <Menu
-            side="top"
-            align="end"
-            width={250}
-            trigger={(p) => (
-              <Button {...p} variant="ghost" icon={ClockIcon} disabled={locked}>
-                Später senden
-              </Button>
-            )}
-          >
-            <MenuLabel>Senden</MenuLabel>
-            {sendLaterOptions().map((o) => (
-              <MenuItem key={o.label} onSelect={() => void send(o.until)} hint={futureTime(o.until)}>
-                {o.label}
-              </MenuItem>
-            ))}
-          </Menu>
+          <SendLater disabled={locked} onSchedule={(when) => void send(when)} />
           <Button variant="primary" className="ml-0.5 pr-[10px]!" disabled={locked} hint="⌘↵" onClick={() => void send(null)}>
             Senden
           </Button>
