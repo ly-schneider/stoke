@@ -221,18 +221,34 @@ impl Client {
         temperature: f64,
         schema: Option<Value>,
     ) -> Result<(String, Usage)> {
+        let haiku_vertex_eu = self.cfg.eu_only
+            && matches!(
+                self.cfg.model.as_str(),
+                "anthropic/claude-haiku-5.5" | "anthropic/claude-haiku-5.5-20261007"
+            );
+        let mut provider = json!({ "zdr": true, "data_collection": "deny" });
+        if haiku_vertex_eu {
+            provider["only"] = json!(["google-vertex/europe"]);
+            provider["allow_fallbacks"] = json!(false);
+            if schema.is_some() {
+                provider["require_parameters"] = json!(true);
+            }
+        }
         let mut body = json!({
             "model": self.cfg.model,
             "messages": [
                 { "role": "system", "content": system },
                 { "role": "user", "content": user },
             ],
-            "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": false,
             "reasoning": { "enabled": false },
-            "provider": { "zdr": true, "data_collection": "deny" },
+            "provider": provider,
         });
+        // Vertex doesn't advertise temperature for Haiku 5.5, so requesting it would exclude the pinned route.
+        if !haiku_vertex_eu {
+            body["temperature"] = json!(temperature);
+        }
         if let (Some(schema), Some(map)) = (schema, body.as_object_mut()) {
             map.insert(
                 "response_format".into(),

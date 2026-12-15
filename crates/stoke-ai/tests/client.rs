@@ -22,7 +22,11 @@ fn mail(text: &str) -> MailForAi {
 }
 
 fn client(eu: &str, global: &str, eu_only: bool) -> Client {
-    let mut cfg = ClientConfig::new(MODEL, eu_only);
+    client_for_model(MODEL, eu, global, eu_only)
+}
+
+fn client_for_model(model: &str, eu: &str, global: &str, eu_only: bool) -> Client {
+    let mut cfg = ClientConfig::new(model, eu_only);
     cfg.endpoints = Endpoints {
         eu: eu.into(),
         global: global.into(),
@@ -117,10 +121,57 @@ async fn classify_sends_exactly_the_allowed_request_to_the_eu_region() {
 }
 
 #[tokio::test]
+async fn eu_haiku_pins_vertex_and_requires_the_classification_schema() {
+    let eu = Server::sequence(vec![
+        chat_ok(&classification("person", true)),
+        chat_ok("Vielen Dank für deine Nachricht."),
+        Resp::new(404, "{}"),
+    ])
+    .await;
+    let global = Server::sequence(vec![]).await;
+    let c = client_for_model(stoke_core::DEFAULT_AI_MODEL, &eu.url, &global.url, true);
+
+    c.classify(&mail("Antwort bis Freitag")).await.unwrap();
+    c.rewrite(&RewriteRequest {
+        text: "Danke für deine Nachricht.".into(),
+        style: RewriteStyle::Formal,
+        target_language: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        c.classify(&mail("Bitte um Antwort")).await.unwrap_err(),
+        AiError::ModelUnavailable
+    );
+    assert_eq!(global.count(), 0);
+
+    let requests = eu.requests();
+    assert_eq!(requests.len(), 3);
+    for (index, request) in requests.iter().enumerate() {
+        let body = request.json();
+        let expects_schema = index != 1;
+        assert_eq!(body["provider"]["only"], json!(["google-vertex/europe"]));
+        assert_eq!(body["provider"]["allow_fallbacks"], false);
+        assert_eq!(body["provider"]["zdr"], true);
+        assert_eq!(body["provider"]["data_collection"], "deny");
+        assert_eq!(body["reasoning"], json!({ "enabled": false }));
+        assert!(body.get("temperature").is_none());
+        assert_eq!(
+            body["provider"].get("require_parameters"),
+            expects_schema.then_some(&Value::Bool(true))
+        );
+        assert_eq!(body.get("response_format").is_some(), expects_schema);
+        if expects_schema {
+            assert_eq!(body["response_format"]["json_schema"]["strict"], true);
+        }
+    }
+}
+
+#[tokio::test]
 async fn global_url_is_used_only_when_eu_only_is_off() {
     let eu = Server::sequence(vec![chat_ok("{}")]).await;
     let global = Server::sequence(vec![chat_ok(&classification("person", true))]).await;
-    let c = client(&eu.url, &global.url, false);
+    let c = client_for_model(stoke_core::DEFAULT_AI_MODEL, &eu.url, &global.url, false);
     let got = c.classify(&mail("Hi")).await.expect("classify");
     assert_eq!(got.classification.category, Category::Person);
     assert_eq!(eu.count(), 0);
