@@ -115,6 +115,40 @@ describe("mailbox", () => {
       await act(async () => { releaseNext(); await pending; });
     }
   });
+
+  it("lets you select 180 Trash suggestions and exclude an exception without visiting each row", async () => {
+    const user = userEvent.setup();
+    const { mock } = renderApp();
+    const review = mock.aiReviewInbox.bind(mock);
+    const sample = (await review(null, null, 1)).rows[0];
+    const candidates = Array.from({ length: 180 }, (_, i) => ({
+      ...sample, thread: { ...sample.thread, id: 10_000 + i, subject: `Newsletter ${i + 1}` },
+      review: { ...sample.review, disposition: "trashCandidate" as const },
+    }));
+    vi.spyOn(mock, "aiReviewInbox").mockImplementation(async (_account, cursor, limit) => {
+      const start = Number(cursor ?? 0);
+      return {
+        rows: candidates.slice(start, start + limit),
+        total: candidates.length,
+        nextCursor: start + limit < candidates.length ? String(start + limit) : null,
+      };
+    });
+    const apply = vi.spyOn(mock, "aiApplyInboxAction").mockResolvedValue({ undoId: null });
+    await user.click(await screen.findByRole("button", { name: "Posteingang prüfen" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Posteingang prüfen" }));
+    expect(dialog.getByRole("radio", { name: /Gesamter Posteingang/ })).toBeChecked();
+    await user.click(dialog.getByRole("button", { name: "Prüfung starten" }));
+    await user.click(await dialog.findByRole("button", { name: "Alle 180 auswählen" }));
+    const exceptions = dialog.getAllByRole("checkbox");
+    expect(exceptions.length).toBeLessThan(candidates.length);
+    expect(exceptions.every((checkbox) => (checkbox as HTMLInputElement).checked)).toBe(true);
+    await user.click(exceptions[1]);
+    expect(apply).not.toHaveBeenCalled();
+    await user.click(dialog.getByRole("button", { name: "179 in den Papierkorb" }));
+    expect(apply.mock.calls.map(([id, , action]) => [id, action.kind])).toEqual(
+      candidates.filter((_, index) => index !== 1).map(({ thread }) => [thread.id, "trash"]),
+    );
+  });
   it("resizes the navigation by dragging and the list with the keyboard", async () => {
     localStorage.removeItem("stoke.paneWidths");
     const { unmount } = renderApp();

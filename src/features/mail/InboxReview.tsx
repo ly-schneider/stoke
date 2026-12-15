@@ -35,8 +35,8 @@ type Scope = "recent" | "all";
 type Phase = "setup" | "scanning" | "paused" | "limited" | "complete" | "error";
 
 const SCOPE_CHOICES = [
-  { value: "recent", label: "Letzte 50", description: "Beginnt mit den neuesten Mails." },
-  { value: "all", label: "Gesamter Posteingang", description: "Prüft auch ältere Mails." },
+  { value: "all", label: "Gesamter Posteingang", description: "Prüft neue und ältere Mails." },
+  { value: "recent", label: "Letzte 50", description: "Prüft die neuesten Mails." },
 ] as const;
 
 interface Scan {
@@ -79,7 +79,7 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
   const { data: settings } = useSettings();
   const accessIssue = settings ? aiAccessIssue(settings.ai) : null;
   const [accountId, setAccountId] = useState(initialAccount);
-  const [scope, setScope] = useState<Scope>("recent");
+  const [scope, setScope] = useState<Scope>("all");
   const [scan, setScan] = useState<Scan>(INITIAL_SCAN);
   const [pausing, setPausing] = useState(false);
   const [applying, setApplying] = useState(false);
@@ -120,7 +120,13 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
   const groupItems = groups[group];
   const selected = entries.filter(({ row, action, group }) => action && group !== "applied" && approved.has(row.thread.id));
   const trashCount = selected.filter(({ action }) => action === "trash").length;
-  const bulk = groups.actions.filter(({ row, action, suggested }) => action === suggested && !approved.has(row.thread.id));
+  const suggestions = groups.actions.filter(({ action, suggested }) => action === suggested);
+  const markCount = suggestions.filter(({ action }) => action === "important").length;
+  const selectedSuggestions = suggestions.filter(({ row }) => approved.has(row.thread.id)).length;
+  const trashSuggestions = groups.trash.filter(({ action }) => action === "trash");
+  const allTrashSelected = trashSuggestions.length > 0 && trashSuggestions.every(({ row }) => approved.has(row.thread.id));
+  const groupAccounts = new Set(groupItems.map(({ row }) => row.thread.accountId));
+  const commonFolders = groupAccounts.size === 1 ? groupItems[0].folders : [];
   const target = scan.total === null ? null : scope === "recent" ? Math.min(RECENT_LIMIT, scan.total) : scan.total;
   const checked = scan.rows.length;
   const progress = scan.phase === "complete" || scan.phase === "limited" ? 100 : target ? Math.min(100, checked / target * 100) : 0;
@@ -154,8 +160,8 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
     }
   };
 
-  const apply = async () => {
-    if (applyingNow.current || !selected.length) return;
+  const apply = async (batch: ReviewEntry[]) => {
+    if (applyingNow.current || !batch.length) return;
     applyingNow.current = true;
     setApplying(true);
     setApplyError("");
@@ -163,7 +169,7 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
     const undo: Id[] = [];
     const errors: string[] = [];
     try {
-      for (const { row, action } of selected) {
+      for (const { row, action } of batch) {
         try {
           const result = await api.aiApplyInboxAction(row.thread.id, row.snapshot, actionFor(action));
           changed.add(row.thread.id);
@@ -208,6 +214,24 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
     setChosenGroup(next);
     setDetailId(null);
     setVisibleCount(ROW_PAGE);
+  };
+
+  const toggleSuggestionSelection = (group: Group, suggestions: ReviewEntry[], clear: boolean) => {
+    setChosenGroup(group);
+    setApproved((current) => {
+      const next = new Set(current);
+      for (const { row } of suggestions) {
+        if (clear) next.delete(row.thread.id);
+        else next.add(row.thread.id);
+      }
+      return next;
+    });
+  };
+
+  const setGroupAction = (action: string) => {
+    setChosenGroup(group);
+    setChoices((current) => ({ ...current, ...Object.fromEntries(groupItems.map(({ row }) => [row.thread.id, action])) }));
+    setApproved((current) => new Set([...current, ...groupItems.map(({ row }) => row.thread.id)]));
   };
   const close = () => {
     if (applyingNow.current) return;
@@ -280,14 +304,10 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
             </div>
           </div>
 
-          {!!checked && <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 pb-3">
+          {!!checked && <div className="shrink-0 px-5 pb-3">
             <Tabs value={group} onChange={changeGroup} className="flex-wrap"
               items={GROUPS.filter((item) => item.value !== "applied" || groups.applied.length > 0)
                 .map((item) => ({ value: item.value, label: item.label, count: groups[item.value].length }))} />
-            {group === "actions" && bulk.length > 0 && <Button variant="ghost" size="sm" disabled={applying} onClick={() => {
-              setChosenGroup("actions");
-              setApproved((current) => new Set([...current, ...bulk.map(({ row }) => row.thread.id)]));
-            }}>Vorschläge auswählen</Button>}
           </div>}
 
           <div role="tabpanel" aria-label={GROUPS.find((item) => item.value === group)?.label} className="min-h-0 flex-1 overflow-y-auto bg-pane px-6 py-3">
@@ -296,7 +316,37 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
               running && !checked ? <div aria-hidden className="space-y-4 py-3">{[1, 2, 3].map((length) =>
                 <div key={length} className="h-12 rounded-row bg-raised motion-safe:animate-pulse" />)}</div> :
               checked > 0 && !groupItems.length ? <p className="py-6 text-small text-ink-secondary">{GROUPS.find((item) => item.value === group)?.empty}</p> : null}
-            {group === "trash" && groupItems.length > 0 && <p className="my-2 text-small text-ink-secondary">Wähle die Mails für den Papierkorb einzeln aus.</p>}
+            {group === "actions" && suggestions.length > 0 && <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-row bg-raised px-3 py-2">
+              <p className="text-small text-ink-secondary">
+                {[markCount ? `${markCount} als wichtig markieren` : "", suggestions.length > markCount ? `${suggestions.length - markCount} ablegen` : ""].filter(Boolean).join(" · ")}
+              </p>
+              <div className="flex flex-wrap items-center gap-1">
+                {suggestions.length > 1 && <Button variant="ghost" size="sm" disabled={applying}
+                  onClick={() => toggleSuggestionSelection("actions", suggestions, selectedSuggestions === suggestions.length)}>
+                  {selectedSuggestions === suggestions.length ? "Vorschlagsauswahl aufheben" : "Auswahl anpassen"}
+                </Button>}
+                {selected.length === 0 && <Button variant="soft" size="sm" disabled={applying} onClick={() => {
+                  setChosenGroup("actions");
+                  void apply(suggestions);
+                }}>{suggestions.length === 1 ? "Vorschlag übernehmen" : `Alle ${suggestions.length} Vorschläge übernehmen`}</Button>}
+              </div>
+            </div>}
+            {group === "trash" && trashSuggestions.length > 0 && <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-row bg-raised px-3 py-2">
+              <p className="text-small text-ink-secondary">{trashSuggestions.length} für den Papierkorb vorgeschlagen</p>
+              <Button variant="soft" size="sm" disabled={applying} onClick={() => toggleSuggestionSelection("trash", trashSuggestions, allTrashSelected)}>
+                {allTrashSelected ? "Papierkorb-Auswahl aufheben" : `Alle ${trashSuggestions.length} auswählen`}
+              </Button>
+            </div>}
+            {(group === "review" || group === "keep") && groupItems.length > 0 && <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-row bg-raised px-3 py-2">
+              <p className="text-small text-ink-secondary">Im Posteingang lassen oder eine Aktion für die Gruppe wählen.</p>
+              <select aria-label="Aktion für die ganze Gruppe" className={cn(SELECT, "h-8 w-auto max-w-full")}
+                disabled={applying} value="" onChange={(event) => setGroupAction(event.target.value)}>
+                <option value="" disabled>Aktion für alle …</option>
+                <option value="archive">Alle archivieren</option>
+                <option value="important">Alle als wichtig markieren</option>
+                {commonFolders.map((folder) => <option key={folder.id} value={`folder:${folder.id}`}>Alle nach {folderLabel(folder)}</option>)}
+              </select>
+            </div>}
             {groupItems.slice(0, visibleCount).map(({ row, action, folders: destinations }) => {
               const { id, subject, sender, date, snippet } = row.thread;
               const title = subject || "(Kein Betreff)";
@@ -353,8 +403,8 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
               {selected.length ? `${selected.length} ausgewählt${trashCount ? `, davon ${trashCount} für den Papierkorb` : ""}` : "Keine Änderungen ausgewählt"}
             </p>
             {!running && <Button variant="ghost" disabled={applying} onClick={reset}>Neue Prüfung</Button>}
-            <Button variant="primary" disabled={!selected.length || applying} onClick={() => void apply()}>
-              {applying ? "Wird angewendet …" : selected.length ? `${selected.length} anwenden` : "Auswahl anwenden"}
+            <Button variant={trashCount > 0 ? "danger" : "primary"} disabled={!selected.length || applying} onClick={() => void apply(selected)}>
+              {applying ? "Wird angewendet …" : trashCount && trashCount === selected.length ? `${trashCount} in den Papierkorb` : selected.length ? `${selected.length} anwenden` : "Auswahl anwenden"}
             </Button>
           </footer>
         </>
