@@ -36,6 +36,7 @@ mod chars;
 mod color;
 mod css;
 mod html;
+mod image;
 mod links;
 mod media;
 mod model;
@@ -47,6 +48,7 @@ mod visible;
 pub use auth::{AuthOutcome, SenderVerification, verify_sender};
 pub use chars::strip_invisible;
 pub use html::MAX_HTML_BYTES;
+pub use image::{IMAGE_MAX_DIMENSION, ImageError, ImageInfo, inspect_raster_image};
 pub use links::{CleanedLink, clean_link};
 pub use model::{
     DEFAULT_MAX_DATA_URL_BYTES, MessageBody, Policy, PrivacyReport, RemoteContent, RemoteResource,

@@ -18,11 +18,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ammonia::{Builder, UrlRelative};
+use base64::{Engine, engine::general_purpose::STANDARD_PAD_INDIFFERENT};
 use dom_query::{Document, NodeRef};
 use percent_encoding::percent_decode_str;
 use url::Url;
 
 use crate::css::{self, UrlHandler};
+use crate::image::inspect_raster_image;
 use crate::links;
 use crate::model::{
     Policy, PrivacyReport, RemoteContent, RemoteResource, ResourceKind, ResourceOutcome, Sanitized,
@@ -224,8 +226,6 @@ const SAFE_DATA_IMAGE_TYPES: &[&str] = &[
     "image/bmp",
     "image/gif",
     "image/jpeg",
-    "image/jpg",
-    "image/pjpeg",
     "image/png",
     "image/webp",
 ];
@@ -984,8 +984,12 @@ fn valid_data_image(raw: &str, max_len: usize) -> Option<String> {
     }
     let (meta, payload) = compact[scheme_end + 1..].split_once(',')?;
     let mut parts = meta.split(';');
-    let mime = parts.next()?.to_ascii_lowercase();
-    if !SAFE_DATA_IMAGE_TYPES.contains(&mime.as_str()) {
+    let declared_mime = parts.next()?.to_ascii_lowercase();
+    let mime = match declared_mime.as_str() {
+        "image/jpg" | "image/pjpeg" => "image/jpeg",
+        mime => mime,
+    };
+    if !SAFE_DATA_IMAGE_TYPES.contains(&mime) {
         return None;
     }
     let params: Vec<&str> = parts.collect();
@@ -996,11 +1000,12 @@ fn valid_data_image(raw: &str, max_len: usize) -> Option<String> {
         p.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'=' | b'-' | b'_' | b'.'))
     });
-    let payload_ok = !payload.is_empty()
-        && payload
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
-    (base64 && params_ok && payload_ok).then_some(compact)
+    if !base64 || !params_ok {
+        return None;
+    }
+    let bytes = STANDARD_PAD_INDIFFERENT.decode(payload).ok()?;
+    let image = inspect_raster_image(&bytes).ok()?;
+    (image.mime == mime).then_some(compact)
 }
 
 /// True if the visible text of a link names a different site than the one it opens.
@@ -1157,18 +1162,27 @@ mod tests {
 
     #[test]
     fn data_images() {
-        let png = "data:image/png;base64,iVBORw0KGgo=";
-        assert_eq!(valid_data_image(png, 1000).as_deref(), Some(png));
-        assert_eq!(
-            valid_data_image("DATA:Image/PNG;base64,iVBO\n Rw0K", 1000).as_deref(),
-            Some("DATA:Image/PNG;base64,iVBORw0K")
+        const PAYLOAD: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        let png = format!("data:image/png;base64,{PAYLOAD}");
+        let unpadded = PAYLOAD.trim_end_matches('=');
+        let wrapped = format!(
+            "DATA:Image/PNG;base64,{}\n {}",
+            &unpadded[..8],
+            &unpadded[8..]
         );
+        assert_eq!(valid_data_image(&png, 1000), Some(png.clone()));
+        assert_eq!(
+            valid_data_image(&wrapped, 1000),
+            Some(format!("DATA:Image/PNG;base64,{unpadded}"))
+        );
+        assert!(valid_data_image(&format!("data:image/gif;base64,{PAYLOAD}"), 1000).is_none());
+        assert!(valid_data_image("data:image/png;base64,iVBORw0KGgo=", 1000).is_none());
         assert!(valid_data_image("data:image/svg+xml;base64,PHN2Zz4=", 1000).is_none());
         assert!(valid_data_image("data:text/html;base64,PHNjcmlwdD4=", 1000).is_none());
         assert!(valid_data_image("data:image/png,%89PNG", 1000).is_none());
         assert!(valid_data_image("data:image/png;base64,", 1000).is_none());
         assert!(valid_data_image("data:image/png;base64,AAA\"onerror=x", 1000).is_none());
-        assert!(valid_data_image(png, 10).is_none());
+        assert!(valid_data_image(&png, 10).is_none());
     }
 
     #[test]

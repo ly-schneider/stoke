@@ -11,12 +11,12 @@ use std::time::Duration;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use reqwest::{Client, redirect};
-use stoke_privacy::{OneClickRequest, is_blocked_host};
+use stoke_privacy::{
+    ImageError, ImageInfo, OneClickRequest, inspect_raster_image, is_blocked_host,
+};
 use url::{Host, Url};
 
 pub const IMAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
-pub const IMAGE_MAX_DIMENSION: usize = 16_384;
-pub const IMAGE_MAX_PIXELS: usize = 32_000_000;
 pub const LOGO_MAX_BYTES: usize = 1024 * 1024;
 pub const PAGE_MAX_BYTES: usize = 512 * 1024;
 pub const IMAGE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -103,6 +103,10 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
     // NAT64 and 6to4 carry an IPv4 address that the gateway will connect to.
     if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
         return is_public_v4(embedded(s[6], s[7]));
+    }
+    // RFC 8215 reserves this prefix for translation inside a local network.
+    if s[..3] == [0x64, 0xff9b, 1] {
+        return false;
     }
     if s[0] == 0x2002 {
         return is_public_v4(embedded(s[1], s[2]));
@@ -254,13 +258,6 @@ pub async fn fetch(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageInfo {
-    pub mime: &'static str,
-    pub width: usize,
-    pub height: usize,
-}
-
 /// Accepts raster images only, judged by their bytes; the header may say `image/*` or a
 /// generic binary type but nothing else. SVG is refused: it is a document, not a picture.
 pub fn validate_image(bytes: &[u8], content_type: Option<&str>) -> Result<ImageInfo, Refusal> {
@@ -272,34 +269,9 @@ pub fn validate_image(bytes: &[u8], content_type: Option<&str>) -> Result<ImageI
     {
         return Err(Refusal::NotImage);
     }
-    use imagesize::ImageType;
-    let mime = match imagesize::image_type(bytes).map_err(|_| Refusal::NotImage)? {
-        ImageType::Png => "image/png",
-        ImageType::Jpeg => "image/jpeg",
-        ImageType::Gif => "image/gif",
-        ImageType::Webp => "image/webp",
-        ImageType::Bmp => "image/bmp",
-        ImageType::Ico => "image/x-icon",
-        ImageType::Heif(imagesize::Compression::Av1) => "image/avif",
-        ImageType::Heif(_) => "image/heic",
-        _ => return Err(Refusal::NotImage),
-    };
-    let size = imagesize::blob_size(bytes).map_err(|_| Refusal::NotImage)?;
-    if size.width == 0
-        || size.height == 0
-        || size.width > IMAGE_MAX_DIMENSION
-        || size.height > IMAGE_MAX_DIMENSION
-        || size
-            .width
-            .checked_mul(size.height)
-            .is_none_or(|pixels| pixels > IMAGE_MAX_PIXELS)
-    {
-        return Err(Refusal::TooLarge);
-    }
-    Ok(ImageInfo {
-        mime,
-        width: size.width,
-        height: size.height,
+    inspect_raster_image(bytes).map_err(|error| match error {
+        ImageError::NotImage => Refusal::NotImage,
+        ImageError::InvalidDimensions => Refusal::TooLarge,
     })
 }
 
@@ -334,6 +306,7 @@ pub async fn one_click_unsubscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use stoke_privacy::IMAGE_MAX_DIMENSION;
 
     fn url(s: &str) -> Url {
         Url::parse(s).unwrap()
@@ -362,6 +335,8 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:192.168.0.1",
             "64:ff9b::a00:1",
+            "64:ff9b:1::",
+            "64:ff9b:1:ffff:ffff:ffff:ffff:ffff",
             "2002:c0a8:0101::1",
             "2001:db8::1",
         ] {
@@ -372,6 +347,7 @@ mod tests {
             "1.1.1.1",
             "2606:4700:4700::1111",
             "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
         ] {
             assert!(is_public_ip(ip.parse().unwrap()), "{ip} is public");
         }

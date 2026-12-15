@@ -4156,7 +4156,6 @@ dependencies = [
  "async-imap",
  "futures",
  "getrandom 0.3.4",
- "imagesize",
  "percent-encoding",
  "reqwest",
  "serde",
@@ -4224,8 +4223,10 @@ name = "stoke-privacy"
 version = "0.1.0"
 dependencies = [
  "ammonia",
+ "base64 0.23.1",
  "cssparser",
  "dom_query",
+ "imagesize",
  "percent-encoding",
  "proptest",
  "serde",

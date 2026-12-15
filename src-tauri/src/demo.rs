@@ -946,7 +946,7 @@ mod tests {
     #[test]
     fn png_is_valid_and_sized() {
         let bytes = png(300, 250, |x, y| [x as u8, y as u8, 0]);
-        let size = imagesize::blob_size(&bytes).unwrap();
+        let size = stoke_privacy::inspect_raster_image(&bytes).unwrap();
         assert_eq!((size.width, size.height), (300, 250));
         assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);

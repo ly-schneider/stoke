@@ -72,9 +72,8 @@ export function MailFrame({
     const containerRect = container.getBoundingClientRect();
     const offset = { x: frameRect.left - containerRect.left, y: frameRect.top - containerRect.top };
     const boxes: LinkBox[] = [];
-    doc.querySelectorAll<HTMLAnchorElement>("a[href]").forEach((a, i) => {
-      const href = a.getAttribute("href") ?? "";
-      if (!href || href.startsWith("#")) return;
+    doc.querySelectorAll<HTMLAnchorElement>("a[data-stoke-href]").forEach((a, i) => {
+      const href = a.getAttribute("data-stoke-href")!;
       const text = (a.textContent ?? "").replace(/\s+/g, " ").trim();
       const host = a.getAttribute("data-stoke-host");
       const mismatch = a.getAttribute("data-stoke-mismatch") === "true";

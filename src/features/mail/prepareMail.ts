@@ -134,6 +134,17 @@ export function prepareMailHtml(html: string): PreparedMail {
   const doc = new DOMParser().parseFromString(html, "text/html");
   const light = hasOwnBackground(doc);
 
+  for (const link of doc.querySelectorAll("a[href], a[data-stoke-href]")) {
+    const href = link.getAttribute("href");
+    link.removeAttribute("data-stoke-href");
+    link.removeAttribute("target");
+    if (!href || href.startsWith("#")) continue;
+    // Keep link styling while preventing native activation of the destination.
+    link.setAttribute("href", "#");
+    link.setAttribute("tabindex", "-1");
+    link.setAttribute("data-stoke-href", href);
+  }
+
   for (const ph of doc.querySelectorAll<HTMLElement>("[data-stoke-placeholder]")) {
     const { width, height } = placeholderSize(ph.getAttribute("style") ?? "");
     const small = (width !== null && width < SMALL_IMAGE) || (height !== null && height < 48);

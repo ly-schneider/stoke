@@ -2,8 +2,12 @@ mod common;
 
 use std::cell::Cell;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use common::{assert_safe, sanitize_allowed, sanitize_blocked};
-use stoke_privacy::{Policy, PrivacyReport, ResourceKind, ResourceOutcome, TrackerKind, sanitize};
+use stoke_privacy::{
+    IMAGE_MAX_DIMENSION, Policy, PrivacyReport, ResourceKind, ResourceOutcome, TrackerKind,
+    sanitize,
+};
 
 #[test]
 fn scripts_and_event_handlers_are_removed() {
@@ -342,6 +346,12 @@ fn data_images_are_limited_to_safe_types_and_size() {
     policy.max_data_url_bytes = 40;
     let small = sanitize(&format!("<img src=\"{png}\">"), &policy).html;
     assert!(!small.contains("data:"), "{small}");
+
+    let mut bytes = STANDARD.decode(png.split_once(',').unwrap().1).unwrap();
+    bytes[16..20].copy_from_slice(&(IMAGE_MAX_DIMENSION as u32 + 1).to_be_bytes());
+    let wide = STANDARD.encode(bytes);
+    let out = sanitize_blocked(&format!("<img src=\"data:image/png;base64,{wide}\">")).html;
+    assert!(out.contains("data-stoke-placeholder=\"missing\""), "{out}");
 }
 
 #[test]

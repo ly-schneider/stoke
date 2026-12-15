@@ -245,6 +245,7 @@ pub fn check_safe(html: &str) -> Result<(), String> {
                 "action" | "formaction" | "poster" | "data" | "ping" | "xlink:href" | "lowsrc"
                 | "dynsrc" => false,
                 "rel" => value == "noopener noreferrer",
+                "class" | "id" | "title" | "alt" => true,
                 _ => !compact(&value).contains("javascript:"),
             };
             if !ok {

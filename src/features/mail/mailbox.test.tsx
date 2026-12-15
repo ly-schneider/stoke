@@ -165,6 +165,29 @@ describe("mail html", () => {
     expect([...hints].map((h) => h.textContent)).toEqual(["sbb.ch · Tracking-Parameter entfernt"]);
   });
 
+  it("keeps external destinations on the overlay and preserves local fragments", () => {
+    const html = [
+      '<a href="https://shop.example/order?x=1&amp;y=2" target="_blank" data-stoke-host="shop.example">Order</a>',
+      '<a href="mailto:help@example.org">Help</a>',
+      '<a href="#details">Details</a>',
+      '<a data-stoke-href="https://shop.example">Plain text</a>',
+      '<p id="details">Delivery details</p>',
+    ].join("");
+    const doc = new DOMParser().parseFromString(prepareMailHtml(html).srcdoc, "text/html");
+    const [order, help, details, plain] = doc.querySelectorAll("a");
+    expect(order.getAttribute("data-stoke-href")).toBe("https://shop.example/order?x=1&y=2");
+    expect(order.getAttribute("data-stoke-host")).toBe("shop.example");
+    expect(help.getAttribute("data-stoke-href")).toBe("mailto:help@example.org");
+    for (const link of [order, help]) {
+      expect(link.getAttribute("href")).toBe("#");
+      expect(link.getAttribute("tabindex")).toBe("-1");
+      expect(link.hasAttribute("target")).toBe(false);
+    }
+    expect(details.getAttribute("href")).toBe("#details");
+    expect(details.hasAttribute("data-stoke-href")).toBe(false);
+    expect(plain.hasAttribute("data-stoke-href")).toBe(false);
+  });
+
   it("puts mail with its own backgrounds on a light card", () => {
     expect(prepareMailHtml('<table bgcolor="#f6f9fc"><tr><td>x</td></tr></table>').light).toBe(true);
     expect(prepareMailHtml('<div style="background-color: #fff">x</div>').light).toBe(true);
