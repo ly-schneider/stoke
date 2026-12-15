@@ -146,12 +146,12 @@ impl Cursor {
 }
 
 /// Columns read by [`summary_from_row`], `t` being `threads`.
-const SUMMARY_COLS: &str = "t.id, t.account_id, t.subject, t.snippet, t.sender_name, \
+pub(crate) const SUMMARY_COLS: &str = "t.id, t.account_id, t.subject, t.snippet, t.sender_name, \
      t.sender_email, t.participants, t.logo_domain, t.message_count, t.important, t.starred, \
      t.has_attachments, t.category, t.has_draft, t.snoozed_until";
 
 /// Reads [`SUMMARY_COLS`] followed by the date and unread count to show.
-fn summary_from_row(r: &Row<'_>) -> rusqlite::Result<ThreadSummary> {
+pub(crate) fn summary_from_row(r: &Row<'_>) -> rusqlite::Result<ThreadSummary> {
     let participants: String = r.get(6)?;
     let unread: i64 = r.get(16)?;
     Ok(ThreadSummary {
@@ -340,19 +340,6 @@ impl Store {
         self.read(|c| message_get(c, message_id))
     }
 
-    /// The inbox review needs one message body per thread and never reads attachment data.
-    pub fn latest_inbox_message(&self, thread_id: Id) -> Result<Option<MessageRecord>> {
-        self.read(|c| {
-            let sql = format!(
-                "{RECORD_SELECT} WHERE m.thread_id = ?1 AND f.role = 'inbox' AND m.draft = 0
-                 ORDER BY m.date DESC, m.id DESC LIMIT 1"
-            );
-            Ok(c.prepare_cached(&sql)?
-                .query_row([thread_id], record_from_row)
-                .optional()?)
-        })
-    }
-
     /// Allows remote images for one message (`once`) or for its sender (`sender`).
     pub fn message_allow_remote_images(
         &self,
@@ -475,7 +462,12 @@ impl Store {
 
 /// Lower is preferred when the same message exists in several folders.
 fn copy_rank(m: &MessageRecord) -> u8 {
-    match m.folder_role {
+    role_rank(m.folder_role)
+}
+
+/// Which copy of a message that sits in several folders counts: the most visible one.
+pub(crate) fn role_rank(role: FolderRole) -> u8 {
+    match role {
         FolderRole::Inbox => 0,
         FolderRole::Custom => 1,
         FolderRole::Sent => 2,
@@ -746,7 +738,7 @@ fn list_drafts(
     })
 }
 
-const RECORD_SELECT: &str = "SELECT m.id, m.thread_id, m.account_id, m.folder_id, f.role, m.uid, \
+pub(crate) const RECORD_SELECT: &str = "SELECT m.id, m.thread_id, m.account_id, m.folder_id, f.role, m.uid, \
      m.message_id, m.in_reply_to, m.refs, m.from_name, m.from_email, m.to_json, m.cc_json, \
      m.bcc_json, m.reply_to_json, m.subject, m.date, m.seen, m.starred, m.answered, m.draft, \
      m.category, m.important, m.summary, m.snippet, m.auth_results, b.message_id IS NOT NULL, \
@@ -757,7 +749,7 @@ const RECORD_SELECT: &str = "SELECT m.id, m.thread_id, m.account_id, m.folder_id
      LEFT JOIN message_bodies b ON b.message_id = m.id \
      LEFT JOIN contacts c ON c.email = m.from_email";
 
-fn record_from_row(r: &Row<'_>) -> rusqlite::Result<MessageRecord> {
+pub(crate) fn record_from_row(r: &Row<'_>) -> rusqlite::Result<MessageRecord> {
     let json_list = |i: usize| -> rusqlite::Result<Vec<Address>> {
         let s: String = r.get(i)?;
         Ok(serde_json::from_str(&s).unwrap_or_default())

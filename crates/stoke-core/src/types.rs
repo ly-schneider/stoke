@@ -583,6 +583,171 @@ pub struct RewriteRequest {
     pub target_language: Option<String>,
 }
 
+// ---------- Sichten (inbox triage) ----------
+
+/// The steps of Sichten, in the order they are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SiftSection {
+    Newsletter,
+    Notification,
+    Receipt,
+    Other,
+    NewSender,
+    Person,
+}
+text_enum!(SiftSection {
+    Newsletter => "newsletter",
+    Notification => "notification",
+    Receipt => "receipt",
+    Other => "other",
+    NewSender => "newSender",
+    Person => "person",
+});
+
+impl SiftSection {
+    /// The section a thread's category leads to, before the new-sender check.
+    pub fn of(category: Category) -> SiftSection {
+        match category {
+            Category::Newsletter => SiftSection::Newsletter,
+            Category::Notification => SiftSection::Notification,
+            Category::Receipt => SiftSection::Receipt,
+            Category::Person => SiftSection::Person,
+            Category::Other => SiftSection::Other,
+        }
+    }
+}
+
+/// What happens to a card's threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SiftDecision {
+    Keep,
+    Important,
+    Archive,
+    Trash,
+    Spam,
+    Block,
+    Unsubscribe,
+    Move { folder_id: Id },
+    Snooze { until: UnixMs },
+}
+
+/// `(messageId, folderId, starred, important)` of every message in a thread, oldest first.
+pub type ReviewSnapshot = Vec<(Id, Id, bool, bool)>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiftThread {
+    pub thread: ThreadSummary,
+    pub snapshot: ReviewSnapshot,
+    /// The newest message is from someone else and the owner has not answered it.
+    pub awaiting_reply: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FiledFolder {
+    pub folder_id: Id,
+    pub count: i64,
+}
+
+/// What the owner has done with a sender's mail so far, across all accounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SenderHistory {
+    pub received: i64,
+    pub opened: i64,
+    pub sent: i64,
+    pub last_sent_at: Option<UnixMs>,
+    pub first_seen: Option<UnixMs>,
+    pub trashed: i64,
+    pub archived: i64,
+    pub spammed: i64,
+    pub filed: Option<FiledFolder>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SiftSource {
+    History,
+    Heuristic,
+    Ai,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiftSuggestion {
+    pub decision: SiftDecision,
+    /// German, Swiss spelling, at most about eight words.
+    pub reason: String,
+    pub source: SiftSource,
+    /// False when Stoke is guessing.
+    pub sure: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiftCard {
+    /// `sender:<section>:<email>` or `thread:<id>`.
+    pub key: String,
+    pub section: SiftSection,
+    pub sender: Address,
+    pub contact_id: Option<Id>,
+    pub logo_domain: Option<String>,
+    pub sender_important: bool,
+    /// Newest first.
+    pub threads: Vec<SiftThread>,
+    pub history: SenderHistory,
+    pub unsubscribe: Option<UnsubscribeInfo>,
+    pub suggestion: SiftSuggestion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiftQueue {
+    pub cards: Vec<SiftCard>,
+    pub thread_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiftAssessment {
+    pub thread_id: Id,
+    pub suggestion: SiftSuggestion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiftTarget {
+    pub thread_id: Id,
+    pub snapshot: ReviewSnapshot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiftApplyInput {
+    pub targets: Vec<SiftTarget>,
+    pub decision: SiftDecision,
+    pub sender_email: Option<String>,
+    /// archive and move: a rule for the sender's future mail; important: the sender becomes
+    /// important. Ignored for the other decisions.
+    pub future: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiftApplyResult {
+    pub undo_id: Option<Id>,
+    pub skipped: Vec<Id>,
+    pub unsubscribe: Option<UnsubscribeResult>,
+    pub rule_id: Option<Id>,
+}
+
 // ---------- Rules ----------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -967,6 +1132,7 @@ mod tests {
         check_text_enum(DraftOrigin::ALL, DraftOrigin::as_str);
         check_text_enum(RuleMatch::ALL, RuleMatch::as_str);
         check_text_enum(Actor::ALL, Actor::as_str);
+        check_text_enum(SiftSection::ALL, SiftSection::as_str);
     }
 
     #[test]
@@ -1031,6 +1197,62 @@ mod tests {
         assert_eq!(
             serde_json::to_value(RuleOp::EndsWith).unwrap(),
             json!("endsWith")
+        );
+    }
+
+    #[test]
+    fn sift_types_match_typescript() {
+        assert_eq!(
+            serde_json::to_value(SiftDecision::Move { folder_id: 4 }).unwrap(),
+            json!({"kind": "move", "folderId": 4})
+        );
+        assert_eq!(
+            serde_json::to_value(SiftDecision::Snooze { until: 9 }).unwrap(),
+            json!({"kind": "snooze", "until": 9})
+        );
+        assert_eq!(
+            serde_json::to_value(SiftSection::NewSender).unwrap(),
+            json!("newSender")
+        );
+        assert_eq!(
+            serde_json::to_value(SenderHistory {
+                filed: Some(FiledFolder {
+                    folder_id: 3,
+                    count: 2
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+            json!({"received": 0, "opened": 0, "sent": 0, "lastSentAt": null, "firstSeen": null,
+                   "trashed": 0, "archived": 0, "spammed": 0, "filed": {"folderId": 3, "count": 2}})
+        );
+        assert_eq!(
+            serde_json::to_value(SiftSuggestion {
+                decision: SiftDecision::Keep,
+                reason: "Unklar".into(),
+                source: SiftSource::Heuristic,
+                sure: false,
+            })
+            .unwrap(),
+            json!({"decision": {"kind": "keep"}, "reason": "Unklar", "source": "heuristic", "sure": false})
+        );
+        let input: SiftApplyInput = serde_json::from_value(json!({
+            "targets": [{"threadId": 7, "snapshot": [[1, 2, false, true]]}],
+            "decision": {"kind": "archive"},
+            "senderEmail": null,
+            "future": true
+        }))
+        .unwrap();
+        assert_eq!(input.targets[0].snapshot, vec![(1, 2, false, true)]);
+        assert_eq!(
+            serde_json::to_value(SiftApplyResult {
+                undo_id: Some(1),
+                skipped: vec![2],
+                unsubscribe: None,
+                rule_id: None,
+            })
+            .unwrap(),
+            json!({"undoId": 1, "skipped": [2], "unsubscribe": null, "ruleId": null})
         );
     }
 

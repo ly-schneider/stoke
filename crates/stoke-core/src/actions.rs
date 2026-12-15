@@ -26,7 +26,9 @@ use crate::rules::{self, RuleHit};
 use crate::store::Store;
 use crate::threading;
 use crate::triage::Decider;
-use crate::types::{ActionResult, Category, FolderRole, Id, Origin, RuleAction, ThreadAction};
+use crate::types::{
+    ActionResult, Category, FolderRole, Id, Origin, ReviewSnapshot, RuleAction, ThreadAction,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,9 +74,6 @@ pub struct ActionOutcome {
     pub undo_id: Option<Id>,
 }
 
-pub type InboxReviewMessage = (Id, Id, bool, bool);
-pub type InboxReviewSnapshot = Vec<InboxReviewMessage>;
-
 impl ActionOutcome {
     /// The IPC result of `threadsAction`.
     pub fn result(&self) -> ActionResult {
@@ -101,7 +100,7 @@ impl Row {
         matches!(self.role, FolderRole::Trash | FolderRole::Spam)
     }
 
-    fn review_state(&self) -> (Id, Id, bool, bool) {
+    fn snapshot_entry(&self) -> (Id, Id, bool, bool) {
         (
             self.id,
             self.state.folder_id,
@@ -622,7 +621,7 @@ pub(crate) fn category_label(c: Category) -> &'static str {
     }
 }
 
-fn verb(conn: &Connection, action: &ThreadAction) -> Result<String> {
+pub(crate) fn verb(conn: &Connection, action: &ThreadAction) -> Result<String> {
     Ok(match *action {
         ThreadAction::Archive => "archiviert".into(),
         ThreadAction::Trash => "in den Papierkorb gelegt".into(),
@@ -642,7 +641,7 @@ fn verb(conn: &Connection, action: &ThreadAction) -> Result<String> {
     })
 }
 
-fn thread_label(conn: &Connection, thread_ids: &[Id]) -> Result<String> {
+pub(crate) fn thread_label(conn: &Connection, thread_ids: &[Id]) -> Result<String> {
     if let [only] = thread_ids {
         let subject: Option<String> = conn
             .prepare_cached("SELECT subject FROM threads WHERE id = ?1")?
@@ -788,6 +787,104 @@ fn mark_decided(conn: &Connection, changes: &[MessageChange], by: Decider) -> Re
     Ok(())
 }
 
+/// Thread actions planned against the current rows, not written yet.
+pub(crate) struct Staged {
+    /// The given threads that exist, in first-seen order.
+    pub threads: Vec<Id>,
+    pub changes: Vec<MessageChange>,
+    pub snoozes: Vec<SnoozeChange>,
+}
+
+/// What [`Staged::commit`] wrote.
+pub(crate) struct Committed {
+    pub op_ids: Vec<Id>,
+    pub move_op_ids: Vec<Id>,
+}
+
+/// Plans `actions` in order on the threads' messages. Unknown thread ids are ignored.
+pub(crate) fn stage(
+    conn: &Connection,
+    thread_ids: &[Id],
+    actions: &[ThreadAction],
+) -> Result<Staged> {
+    let mut rows = load_rows(conn, "m.thread_id", thread_ids)?;
+    let threads: Vec<Id> = {
+        let mut seen = HashSet::new();
+        rows.iter()
+            .map(|r| r.thread_id)
+            .filter(|t| seen.insert(*t))
+            .collect()
+    };
+    let mut planner = Planner {
+        conn,
+        folders: HashMap::new(),
+    };
+    let mut snooze_to = None;
+    for action in actions {
+        planner.plan(&mut rows, action, Scope::Threads)?;
+        match *action {
+            ThreadAction::Snooze { until } => snooze_to = Some(Some(until)),
+            ThreadAction::Unsnooze => snooze_to = Some(None),
+            _ => {}
+        }
+    }
+    let mut snoozes = Vec::new();
+    if let Some(after) = snooze_to {
+        let mut stmt =
+            conn.prepare_cached("SELECT account_id, snoozed_until FROM threads WHERE id = ?1")?;
+        for &t in &threads {
+            let (account_id, before): (Id, Option<i64>) =
+                stmt.query_row([t], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if before != after {
+                snoozes.push(SnoozeChange {
+                    thread_id: t,
+                    account_id,
+                    before,
+                    after,
+                });
+            }
+        }
+    }
+    Ok(Staged {
+        threads,
+        changes: changes_of(&rows),
+        snoozes,
+    })
+}
+
+impl Staged {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.changes.is_empty() && self.snoozes.is_empty()
+    }
+
+    /// Writes the changes, enqueues the server ops and notes who decided.
+    pub(crate) fn commit(&self, tx: &Connection, origin: Origin, now: i64) -> Result<Committed> {
+        let op_ids = commit(tx, &self.changes, &self.snoozes, origin, true, now)?;
+        let move_op_ids = move_op_ids(tx, &op_ids)?;
+        let by = if origin == Origin::Rule {
+            Decider::Rule
+        } else {
+            Decider::Manual
+        };
+        mark_decided(tx, &self.changes, by)?;
+        Ok(Committed {
+            op_ids,
+            move_op_ids,
+        })
+    }
+
+    pub(crate) fn account(&self) -> Option<Id> {
+        single_account(&self.changes, &self.snoozes)
+    }
+}
+
+/// The snapshot a thread is compared against: every message, oldest first.
+pub(crate) fn thread_snapshot(conn: &Connection, thread_id: Id) -> Result<(ReviewSnapshot, bool)> {
+    let rows = load_rows(conn, "m.thread_id", &[thread_id])?;
+    let in_inbox = rows.iter().any(|r| r.role == FolderRole::Inbox);
+    Ok((rows.iter().map(Row::snapshot_entry).collect(), in_inbox))
+}
+
 impl Store {
     /// Applies a thread action locally, enqueues the server ops and, for origin `mcp` or
     /// `rule`, writes an undoable activity entry. Unknown thread ids are ignored.
@@ -797,98 +894,16 @@ impl Store {
         action: &ThreadAction,
         origin: Origin,
     ) -> Result<ActionOutcome> {
-        self.apply_thread_action_checked(thread_ids, action, origin, None)
-    }
-
-    pub fn inbox_review_snapshot(&self, thread_id: Id) -> Result<InboxReviewSnapshot> {
-        self.read(|conn| {
-            Ok(load_rows(conn, "m.thread_id", &[thread_id])?
-                .iter()
-                .map(Row::review_state)
-                .collect())
-        })
-    }
-
-    pub fn apply_reviewed_thread_action(
-        &self,
-        thread_id: Id,
-        snapshot: &[InboxReviewMessage],
-        action: &ThreadAction,
-    ) -> Result<ActionOutcome> {
-        self.apply_thread_action_checked(&[thread_id], action, Origin::User, Some(snapshot))
-    }
-
-    fn apply_thread_action_checked(
-        &self,
-        thread_ids: &[Id],
-        action: &ThreadAction,
-        origin: Origin,
-        snapshot: Option<&[InboxReviewMessage]>,
-    ) -> Result<ActionOutcome> {
         let now = self.now();
         self.write(|tx| {
-            let mut rows = load_rows(tx, "m.thread_id", thread_ids)?;
-            // A proposal must never move replies that arrived after the user reviewed it.
-            if let Some(snapshot) = snapshot
-                && (!rows.iter().any(|row| row.role == FolderRole::Inbox)
-                    || !rows
-                        .iter()
-                        .map(Row::review_state)
-                        .eq(snapshot.iter().copied()))
-            {
-                return Err(Error::invalid(
-                    "Diese Unterhaltung hat sich geändert. Prüfe sie erneut.",
-                ));
-            }
-            let existing: Vec<Id> = {
-                let mut seen = HashSet::new();
-                rows.iter()
-                    .map(|r| r.thread_id)
-                    .filter(|t| seen.insert(*t))
-                    .collect()
-            };
-            let mut planner = Planner {
-                conn: tx,
-                folders: HashMap::new(),
-            };
-            planner.plan(&mut rows, action, Scope::Threads)?;
-            let changes = changes_of(&rows);
-
-            let mut snoozes = Vec::new();
-            let target = match *action {
-                ThreadAction::Snooze { until } => Some(Some(until)),
-                ThreadAction::Unsnooze => Some(None),
-                _ => None,
-            };
-            if let Some(after) = target {
-                let mut stmt = tx.prepare_cached(
-                    "SELECT account_id, snoozed_until FROM threads WHERE id = ?1",
-                )?;
-                for &t in &existing {
-                    let (account_id, before): (Id, Option<i64>) =
-                        stmt.query_row([t], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                    if before != after {
-                        snoozes.push(SnoozeChange {
-                            thread_id: t,
-                            account_id,
-                            before,
-                            after,
-                        });
-                    }
-                }
-            }
-
-            let label = thread_label(tx, &existing)?;
-            let op_ids = commit(tx, &changes, &snoozes, origin, true, now)?;
-            let move_op_ids = move_op_ids(tx, &op_ids)?;
-            let by = if origin == Origin::Rule {
-                Decider::Rule
-            } else {
-                Decider::Manual
-            };
-            mark_decided(tx, &changes, by)?;
+            let staged = stage(tx, thread_ids, std::slice::from_ref(action))?;
+            let label = thread_label(tx, &staged.threads)?;
+            let Committed {
+                op_ids,
+                move_op_ids,
+            } = staged.commit(tx, origin, now)?;
             // Every origin gets an undo entry; the user's own are hidden from the log.
-            let entry_id = if !changes.is_empty() || !snoozes.is_empty() {
+            let entry_id = if !staged.is_empty() {
                 let summary = match action {
                     ThreadAction::Unstar => format!("Stern bei {label} entfernt"),
                     _ => format!("{label} {}", verb(tx, action)?),
@@ -897,11 +912,11 @@ impl Store {
                     tx,
                     origin,
                     &summary,
-                    single_account(&changes, &snoozes),
+                    staged.account(),
                     now,
                     &Change::Mail {
-                        messages: changes.clone(),
-                        snoozes: snoozes.clone(),
+                        messages: staged.changes.clone(),
+                        snoozes: staged.snoozes.clone(),
                         move_op_ids,
                     },
                 )?)
@@ -912,7 +927,14 @@ impl Store {
                 activity::prune_user_entries(tx)?;
             }
             let activity_id = entry_id.filter(|_| origin.is_logged());
-            outcome(&changes, &snoozes, tx, op_ids, activity_id, entry_id)
+            outcome(
+                &staged.changes,
+                &staged.snoozes,
+                tx,
+                op_ids,
+                activity_id,
+                entry_id,
+            )
         })
     }
 
@@ -1032,46 +1054,6 @@ mod tests {
 
     fn folder_of(store: &crate::Store, message_id: Id) -> Id {
         store.message_get(message_id).unwrap().folder_id
-    }
-
-    #[test]
-    fn inbox_review_rejects_changes_to_flags_or_new_replies() {
-        let (store, acc) = store_with_account();
-        let (tid, inbox_msg, _) = conversation(&store, &acc);
-        let snapshot = store.inbox_review_snapshot(tid).unwrap();
-        store
-            .apply_thread_action(
-                &[tid],
-                &ThreadAction::SetImportant { value: true },
-                Actor::User,
-            )
-            .unwrap();
-        assert!(
-            store
-                .apply_reviewed_thread_action(tid, &snapshot, &ThreadAction::Trash)
-                .is_err()
-        );
-
-        let snapshot = store.inbox_review_snapshot(tid).unwrap();
-        let reply = msg(2, "Re: Frage", "anna@example.org", 3_000)
-            .with_id("r@x")
-            .reply_to_ids("a@x", &["q@x", "a@x"]);
-        let new = store.messages_upsert(acc.inbox, &[reply]).unwrap().inserted[0];
-        assert_eq!(new.thread_id, tid);
-        assert!(
-            store
-                .apply_reviewed_thread_action(tid, &snapshot, &ThreadAction::Trash)
-                .is_err()
-        );
-        assert_eq!(folder_of(&store, inbox_msg), acc.inbox);
-        assert_eq!(folder_of(&store, new.id), acc.inbox);
-
-        let snapshot = store.inbox_review_snapshot(tid).unwrap();
-        let action = store
-            .apply_reviewed_thread_action(tid, &snapshot, &ThreadAction::Archive)
-            .unwrap();
-        assert!(action.undo_id.is_some());
-        assert_eq!(folder_of(&store, new.id), acc.archive);
     }
 
     #[test]

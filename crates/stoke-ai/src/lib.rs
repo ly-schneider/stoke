@@ -10,10 +10,10 @@ mod error;
 pub mod heuristics;
 mod models;
 mod prompts;
+pub mod sift;
 mod text;
 mod types;
 
-pub use assisted::{MailReview, REVIEW_BATCH_SIZE, ReviewDisposition};
 pub use client::{Client, ClientConfig, EU_BASE_URL, Endpoints, GLOBAL_BASE_URL};
 pub use error::{AiError, Result};
 pub use heuristics::HeuristicInput;
@@ -22,4 +22,5 @@ pub use prompts::{
     CLASSIFY_TEXT_CHARS, REWRITE_MAX_INPUT_CHARS, REWRITE_MAX_OUTPUT_CHARS, SUMMARY_MAX_CHARS,
     SUMMARY_MAX_MESSAGES, SUMMARY_MESSAGE_CHARS, SUMMARY_TOTAL_CHARS,
 };
+pub use sift::{AiSiftDecision, AiSiftVerdict, SIFT_BATCH_SIZE};
 pub use types::*;

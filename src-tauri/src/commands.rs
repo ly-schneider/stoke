@@ -6,14 +6,13 @@ use std::sync::Arc;
 use stoke_core::{
     Account, AccountInput, ActionResult, ActivityEntry, AiModel, ComposeMode, Contact,
     ContactDetail, ContactFilter, ContactInput, ContactPatch, Draft, DraftInput, Folder, Id,
-    InboxReviewSnapshot, McpAccess, MessageDetail, RemoteImageScope, RewriteRequest, Rule,
-    RuleInput, Settings, SettingsPatch, SparkImportPreview, SparkImportResult,
-    SparkImportSelection, ThreadAction, ThreadPage, ThreadQuery, ThreadSummary, UnixMs,
-    UnsubscribeResult,
+    McpAccess, MessageDetail, RemoteImageScope, RewriteRequest, Rule, RuleInput, Settings,
+    SettingsPatch, SiftApplyInput, SiftApplyResult, SiftAssessment, SiftQueue, SparkImportPreview,
+    SparkImportResult, SparkImportSelection, ThreadAction, ThreadPage, ThreadQuery, ThreadSummary,
+    UnixMs, UnsubscribeResult,
 };
 use tauri::State;
 
-use crate::ai::InboxReviewPage;
 use crate::core::Core;
 use crate::error::{AppResult, INTERNAL};
 
@@ -261,31 +260,31 @@ pub async fn ai_write_draft(
 }
 
 #[tauri::command]
-pub async fn ai_review_inbox(
-    core: Shared<'_>,
-    account_id: Option<Id>,
-    cursor: Option<String>,
-    limit: u32,
-) -> Result<InboxReviewPage, String> {
-    run(&core, move |c| c.ai_review_inbox(account_id, cursor, limit)).await
-}
-
-#[tauri::command]
-pub async fn ai_apply_inbox_action(
-    core: Shared<'_>,
-    thread_id: Id,
-    snapshot: InboxReviewSnapshot,
-    action: ThreadAction,
-) -> Result<ActionResult, String> {
-    run(&core, move |c| {
-        c.ai_apply_inbox_action(thread_id, &snapshot, &action)
-    })
-    .await
-}
-
-#[tauri::command]
 pub async fn ai_models(core: Shared<'_>) -> Result<Vec<AiModel>, String> {
     run(&core, |c| c.ai_models()).await
+}
+
+// ---------- Sichten ----------
+
+#[tauri::command]
+pub async fn sift_queue(core: Shared<'_>, account_id: Option<Id>) -> Result<SiftQueue, String> {
+    run(&core, move |c| c.sift_queue(account_id)).await
+}
+
+#[tauri::command]
+pub async fn sift_assess(
+    core: Shared<'_>,
+    thread_ids: Vec<Id>,
+) -> Result<Vec<SiftAssessment>, String> {
+    run(&core, move |c| c.sift_assess(&thread_ids)).await
+}
+
+#[tauri::command]
+pub async fn sift_apply(
+    core: Shared<'_>,
+    input: SiftApplyInput,
+) -> Result<SiftApplyResult, String> {
+    run(&core, move |c| c.sift_apply(&input)).await
 }
 
 // ---------- Rules ----------

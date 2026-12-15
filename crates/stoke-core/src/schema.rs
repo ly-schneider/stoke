@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -546,6 +546,14 @@ UPDATE threads SET snippet = ''
 WHERE EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.id AND m.snippet_pending = 1);
 "#;
 
+const V9: &str = r#"
+-- Threads kept in Sichten. Sichten skips a thread until inbox mail newer than `through` arrives.
+CREATE TABLE sift_kept (
+  thread_id INTEGER PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+  through   INTEGER NOT NULL
+);
+"#;
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
@@ -842,5 +850,61 @@ mod tests {
         assert_eq!(store.thread_summary(1).unwrap().snippet, "");
         assert_eq!(store.message_get(1).unwrap().snippet, "");
         assert_eq!(store.message_html_snippets_pending(8).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn v9_adds_sift_kept_to_an_existing_v8_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for migration in [
+                super::V1,
+                super::V2,
+                super::V3,
+                super::V4,
+                super::V5,
+                super::V6,
+                super::V7,
+                super::V8,
+            ] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO accounts (id, name, email, display_name, imap_host, imap_port,
+                   imap_security, imap_username, smtp_host, smtp_port, smtp_security,
+                   smtp_username, created_at)
+                 VALUES (1, 'a', 'a@example.org', 'A', 'h', 993, 'tls', 'u', 'h', 465, 'tls', 'u', 0);
+                 INSERT INTO folders (id, account_id, name, path, role) VALUES (1, 1, 'INBOX', 'INBOX', 'inbox');
+                 INSERT INTO threads (id, account_id, last_date, category) VALUES (1, 1, 5000, 'newsletter');
+                 INSERT INTO messages (id, account_id, folder_id, remote_folder_id, uid, thread_id,
+                   from_email, date, created_at)
+                 VALUES (1, 1, 1, 1, 1, 1, 'news@example.org', 5000, 0);
+                 INSERT INTO thread_folders (folder_id, last_date, thread_id, role, unread_count,
+                   message_count, important, category)
+                 VALUES (1, 5000, 1, 'inbox', 1, 1, 0, 'newsletter');",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 8).unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), super::SCHEMA_VERSION);
+        let facts = store.sift_queue_facts(None).unwrap();
+        assert_eq!(facts.thread_count, 1, "nothing is kept after the upgrade");
+        let raw = Connection::open(&path).unwrap();
+        raw.pragma_update(None, "foreign_keys", true).unwrap();
+        raw.execute(
+            "INSERT INTO sift_kept (thread_id, through) VALUES (1, 5000)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(store.sift_queue_facts(None).unwrap().thread_count, 0);
+        raw.execute_batch("DELETE FROM messages; DELETE FROM thread_folders; DELETE FROM threads;")
+            .unwrap();
+        let left: i64 = raw
+            .query_row("SELECT count(*) FROM sift_kept", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "kept rows go with their thread");
     }
 }

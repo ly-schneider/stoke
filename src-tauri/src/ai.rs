@@ -11,15 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::Serialize;
-use stoke_ai::{
-    AiError, Client, ClientConfig, Endpoints, KeyCheck, MailForAi, MailReview, ModelCatalog,
-    REVIEW_BATCH_SIZE, ReviewDisposition,
-};
+use stoke_ai::{AiError, Client, ClientConfig, Endpoints, KeyCheck, MailForAi, ModelCatalog};
 use stoke_core::{
-    ActionResult, Address, AiModel, Category, FolderRole, Id, InboxReviewMessage,
-    InboxReviewSnapshot, MailboxView, MessageRecord, RewriteRequest, Settings, StokeEvent,
-    ThreadAction, ThreadFilter, ThreadQuery, ThreadSummary, UnifiedRole,
+    Address, AiModel, FolderRole, Id, MessageRecord, RewriteRequest, Settings, StokeEvent,
 };
 use stoke_privacy::{strip_invisible, visible_text};
 use stoke_sync::secrets::OPENROUTER_KEY;
@@ -32,28 +26,6 @@ pub const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 /// A thread is summarised when its messages together show at least this much text; shorter
 /// threads read faster than a summary.
 pub const SUMMARY_MIN_CHARS: usize = 1_200;
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InboxReviewRow {
-    thread: ThreadSummary,
-    snapshot: InboxReviewSnapshot,
-    review: MailReview,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InboxReviewPage {
-    rows: Vec<InboxReviewRow>,
-    next_cursor: Option<String>,
-    total: i64,
-}
-
-struct ReviewInput {
-    row: usize,
-    protected: bool,
-    mail: MailForAi,
-}
 
 /// Where the client talks to; tests point it at a local server.
 #[derive(Debug, Clone)]
@@ -185,7 +157,13 @@ impl Core {
         Client::new(key, cfg).map(Some)
     }
 
-    fn manual_ai_client(&self, settings: &Settings, missing_key: &str) -> AppResult<Client> {
+    /// A client for a feature the owner starts by hand: a missing key is the German error
+    /// `missing_key`, a key known to be invalid says so.
+    pub(crate) fn manual_ai_client(
+        &self,
+        settings: &Settings,
+        missing_key: &str,
+    ) -> AppResult<Client> {
         if settings.ai.has_api_key && settings.ai.api_key_valid == Some(false) {
             return Err(AiError::InvalidKey.into());
         }
@@ -331,152 +309,6 @@ impl Core {
         let draft = result.inspect_err(|error| self.note_ai_error(error))?;
         self.store.ai_usage_add(0, draft.usage.cost_usd)?;
         Ok(draft.text)
-    }
-
-    pub fn ai_review_inbox(
-        &self,
-        account_id: Option<Id>,
-        cursor: Option<String>,
-        limit: u32,
-    ) -> AppResult<InboxReviewPage> {
-        let settings = self.settings_get()?;
-        let client = self.manual_ai_client(&settings, "Der OpenRouter-Schlüssel fehlt.")?;
-        let query = ThreadQuery {
-            view: MailboxView::Unified {
-                role: UnifiedRole::Inbox,
-            },
-            filter: ThreadFilter::All,
-            limit: limit.clamp(1, (2 * REVIEW_BATCH_SIZE) as u32),
-            cursor,
-        };
-        let page = if let Some(id) = account_id {
-            self.store.account_get(id)?;
-            self.store.threads_list_scoped(&query, &[id])?
-        } else {
-            self.store.threads_list(&query)?
-        };
-        let mut rows = Vec::new();
-        let mut ready = Vec::new();
-        let mut missing = Vec::new();
-        for thread in page.threads {
-            let snapshot = self.store.inbox_review_snapshot(thread.id)?;
-            let latest = self.store.latest_inbox_message(thread.id)?;
-            let protected = snapshot.len() != 1
-                || snapshot
-                    .iter()
-                    .any(|(_, _, starred, important)| *starred || *important)
-                || thread.important
-                || thread.starred
-                || thread.has_attachments
-                || matches!(thread.category, Category::Receipt | Category::Person);
-            let unavailable = MailReview {
-                disposition: ReviewDisposition::Review,
-                important: thread.important,
-                category: thread.category,
-                reason: "Nachrichtentext hier noch nicht verfügbar.".into(),
-            };
-            if let Some(message) = &latest {
-                if message.body_fetched {
-                    let text = visible_body(message);
-                    if !text.trim().is_empty() {
-                        ready.push(ReviewInput {
-                            row: rows.len(),
-                            protected,
-                            mail: mail_for_ai(&message.from, &message.subject, text),
-                        });
-                    }
-                } else {
-                    missing.push((message.id, message.account_id));
-                }
-            }
-            rows.push(InboxReviewRow {
-                thread,
-                snapshot,
-                review: unavailable,
-            });
-        }
-        self.fetch_bodies_later(missing);
-        let (first, second) = ready.split_at(ready.len().min(REVIEW_BATCH_SIZE));
-        let (first_reviews, second_reviews) = tauri::async_runtime::block_on(async {
-            tokio::join!(
-                self.review_inbox_batch(&client, first),
-                self.review_inbox_batch(&client, second),
-            )
-        });
-        for (input, mut review) in ready
-            .into_iter()
-            .zip(first_reviews?.into_iter().chain(second_reviews?))
-        {
-            if review.disposition == ReviewDisposition::TrashCandidate
-                && (input.protected || review.important || review.category != Category::Newsletter)
-            {
-                review.disposition = ReviewDisposition::Review;
-                review.reason = "Vor dem Löschen bitte persönlich prüfen.".into();
-            }
-            rows[input.row].review = review;
-        }
-        Ok(InboxReviewPage {
-            rows,
-            next_cursor: page.next_cursor,
-            total: page.total,
-        })
-    }
-
-    async fn review_inbox_batch(
-        &self,
-        client: &Client,
-        batch: &[ReviewInput],
-    ) -> AppResult<Vec<MailReview>> {
-        if batch.is_empty() {
-            return Ok(Vec::new());
-        }
-        if self
-            .store
-            .ai_attempts_reserve(1, crate::triage::AI_DAILY_CAP)?
-            == 0
-        {
-            return Err(AppError::invalid("Das KI-Tageslimit ist erreicht."));
-        }
-        let mails: Vec<_> = batch.iter().map(|input| input.mail.clone()).collect();
-        let (reviews, usage) = client
-            .review_mail(&mails)
-            .await
-            .inspect_err(|error| self.note_ai_error(error))?;
-        self.store.ai_usage_add(0, usage.cost_usd)?;
-        Ok(reviews)
-    }
-
-    pub fn ai_apply_inbox_action(
-        &self,
-        thread_id: Id,
-        snapshot: &[InboxReviewMessage],
-        action: &ThreadAction,
-    ) -> AppResult<ActionResult> {
-        match action {
-            ThreadAction::Archive
-            | ThreadAction::Trash
-            | ThreadAction::SetImportant { value: true } => {}
-            ThreadAction::Move { folder_id }
-                if matches!(
-                    self.store.folder_get(*folder_id)?.role,
-                    FolderRole::Custom | FolderRole::Archive
-                ) => {}
-            _ => {
-                return Err(AppError::invalid(
-                    "Diese Aktion ist in der Posteingangsprüfung nicht verfügbar.",
-                ));
-            }
-        }
-        let outcome = self
-            .store
-            .apply_reviewed_thread_action(thread_id, snapshot, action)?;
-        if outcome.messages_changed > 0 {
-            self.mail_changed(outcome.account_ids.clone());
-        }
-        if !outcome.op_ids.is_empty() {
-            self.kick(&outcome.account_ids);
-        }
-        Ok(outcome.result())
     }
 
     /// When a thread is opened: summarise it once in the background if summaries are on and

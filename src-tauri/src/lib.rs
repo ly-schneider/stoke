@@ -27,6 +27,7 @@ mod paths;
 mod protocols;
 mod render;
 mod service;
+mod sift;
 mod sync;
 #[cfg(test)]
 mod testutil;
@@ -214,9 +215,10 @@ pub fn run() {
             commands::draft_cancel_send,
             commands::ai_rewrite,
             commands::ai_write_draft,
-            commands::ai_review_inbox,
-            commands::ai_apply_inbox_action,
             commands::ai_models,
+            commands::sift_queue,
+            commands::sift_assess,
+            commands::sift_apply,
             commands::rules_list,
             commands::rule_save,
             commands::rule_delete,

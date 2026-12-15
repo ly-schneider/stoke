@@ -11,6 +11,7 @@ use crate::drafts::{self, DraftSnapshot};
 use crate::error::{Error, OrNotFound, Result};
 use crate::ops::mask;
 use crate::rules;
+use crate::sift::{self, ContactFlags, KeptChange};
 use crate::store::Store;
 use crate::types::{ActivityEntry, Actor, ContactPatch, Id, Origin, Rule};
 
@@ -55,6 +56,22 @@ pub(crate) enum Change {
     Undo {
         entry_id: Id,
     },
+    /// One Sichten decision: mail, the sender's flags, a rule for future mail and kept
+    /// threads. Undone in reverse order.
+    Sift {
+        #[serde(default)]
+        messages: Vec<MessageChange>,
+        #[serde(default)]
+        snoozes: Vec<SnoozeChange>,
+        #[serde(default)]
+        move_op_ids: Vec<Id>,
+        #[serde(default)]
+        contacts: Vec<ContactFlags>,
+        #[serde(default)]
+        rule_id: Option<Id>,
+        #[serde(default)]
+        kept: Vec<KeptChange>,
+    },
 }
 
 impl Change {
@@ -64,7 +81,7 @@ impl Change {
 
     fn kind(&self) -> ActivityKind {
         match self {
-            Change::Mail { .. } => ActivityKind::Mail,
+            Change::Mail { .. } | Change::Sift { .. } => ActivityKind::Mail,
             Change::DraftCreated { .. }
             | Change::DraftUpdated { .. }
             | Change::DraftDeleted { .. } => ActivityKind::Draft,
@@ -78,6 +95,9 @@ impl Change {
     fn accounts(&self, account_id: Option<Id>) -> Vec<Id> {
         let mut ids: Vec<Id> = match self {
             Change::Mail {
+                messages, snoozes, ..
+            }
+            | Change::Sift {
                 messages, snoozes, ..
             } => messages
                 .iter()
@@ -118,7 +138,11 @@ fn mcp_undo_scope(
     match change {
         Change::Mail {
             messages, snoozes, ..
+        }
+        | Change::Sift {
+            messages, snoozes, ..
         } => {
+            global |= matches!(change, Change::Sift { .. });
             for message in messages {
                 add_scope_account(
                     &mut accounts,
@@ -291,6 +315,35 @@ impl Drop for CaptureFrame {
             c.borrow_mut().pop();
         });
     }
+}
+
+fn revert_mail(
+    tx: &Connection,
+    messages: &[MessageChange],
+    snoozes: &[SnoozeChange],
+    move_op_ids: &[Id],
+    origin: Origin,
+    now: i64,
+    outcome: &mut ActionOutcome,
+) -> Result<()> {
+    let inverse = actions::revert_activity(tx, messages, mask::ALL, move_op_ids, origin, now)?;
+    let snooze_inverse = actions::revert_snoozes(tx, snoozes, origin, now)?;
+    outcome.messages_changed = inverse.len();
+    let mut accounts: Vec<Id> = inverse
+        .iter()
+        .map(|c| c.account_id)
+        .chain(snooze_inverse.iter().map(|s| s.account_id))
+        .collect();
+    accounts.sort_unstable();
+    accounts.dedup();
+    outcome.account_ids = accounts;
+    let ids: Vec<Id> = inverse.iter().map(|c| c.message_id).collect();
+    let mut threads = crate::threading::threads_of_messages(tx, &ids)?;
+    threads.extend(snooze_inverse.iter().map(|s| s.thread_id));
+    threads.sort_unstable();
+    threads.dedup();
+    outcome.thread_ids = threads;
+    Ok(())
 }
 
 /// The user's own undo entries kept; older ones are deleted as new ones arrive.
@@ -474,30 +527,38 @@ impl Store {
                     snoozes,
                     move_op_ids,
                 } => {
-                    let inverse = actions::revert_activity(
+                    revert_mail(
                         tx,
                         messages,
-                        mask::ALL,
+                        snoozes,
                         move_op_ids,
                         origin,
                         now,
+                        &mut outcome,
                     )?;
-                    let snooze_inverse = actions::revert_snoozes(tx, snoozes, origin, now)?;
-                    outcome.messages_changed = inverse.len();
-                    let mut accounts: Vec<Id> = inverse
-                        .iter()
-                        .map(|c| c.account_id)
-                        .chain(snooze_inverse.iter().map(|s| s.account_id))
-                        .collect();
-                    accounts.sort_unstable();
-                    accounts.dedup();
-                    outcome.account_ids = accounts;
-                    let ids: Vec<Id> = inverse.iter().map(|c| c.message_id).collect();
-                    let mut threads = crate::threading::threads_of_messages(tx, &ids)?;
-                    threads.extend(snooze_inverse.iter().map(|s| s.thread_id));
-                    threads.sort_unstable();
-                    threads.dedup();
-                    outcome.thread_ids = threads;
+                }
+                Change::Sift {
+                    messages,
+                    snoozes,
+                    move_op_ids,
+                    contacts,
+                    rule_id,
+                    kept,
+                } => {
+                    sift::revert_kept(tx, kept)?;
+                    if let Some(rule_id) = rule_id {
+                        rules::delete_row(tx, *rule_id)?;
+                    }
+                    sift::revert_contacts(tx, contacts)?;
+                    revert_mail(
+                        tx,
+                        messages,
+                        snoozes,
+                        move_op_ids,
+                        origin,
+                        now,
+                        &mut outcome,
+                    )?;
                 }
                 Change::DraftCreated { draft_id } => {
                     drafts::ensure_editable(tx, *draft_id)?;

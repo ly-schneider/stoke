@@ -358,3 +358,81 @@ fn bench_100k() {
     println!("search \"from:person7\", 50 threads         {t_search_from:>10.2?}");
     println!("markRead+markUnread on 5 threads           {t_action:>10.2?}");
 }
+
+/// `cargo test -p stoke-core --release -- --ignored --nocapture bench_sift`
+#[test]
+#[ignore]
+fn bench_sift_queue_1k_inbox_threads_in_100k() {
+    const ACCOUNTS: usize = 5;
+    const PER_ACCOUNT: u32 = 20_000;
+    const INBOX_PER_ACCOUNT: u32 = 200;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("bench.db")).unwrap();
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let day = 86_400_000i64;
+    let start = 1_700_000_000_000i64;
+    store.set_clock(Some(start + 400 * day));
+    for a in 0..ACCOUNTS {
+        let acc = add_account(&store, &format!("konto{a}@example.org"));
+        let mut by_folder: std::collections::BTreeMap<Id, Vec<IncomingMessage>> =
+            Default::default();
+        for i in 0..PER_ACCOUNT {
+            let date = start + i64::from(i) * (365 * day / i64::from(PER_ACCOUNT));
+            let newsletter = rng.below(100) < 40;
+            let from = if newsletter {
+                format!("news{}@shop{}.example.com", rng.below(20), rng.below(10))
+            } else {
+                format!(
+                    "person{}@firma{}.example.com",
+                    rng.below(300),
+                    rng.below(40)
+                )
+            };
+            let folder = if i >= PER_ACCOUNT - INBOX_PER_ACCOUNT {
+                acc.inbox
+            } else {
+                match rng.below(100) {
+                    0..=59 => acc.archive,
+                    60..=74 => acc.trash,
+                    75..=84 => acc.custom,
+                    85..=89 => acc.spam,
+                    _ => acc.sent,
+                }
+            };
+            let from = if folder == acc.sent {
+                format!("konto{a}@example.org")
+            } else {
+                from
+            };
+            let mut m = msg(i + 1, &format!("Betreff {a} {i}"), &from, date)
+                .with_id(&format!("s{a}.{i}@bench"));
+            m.flags.seen = rng.below(100) < 70;
+            m.category = Some(if newsletter {
+                Category::Newsletter
+            } else {
+                match rng.below(4) {
+                    0 => Category::Notification,
+                    1 => Category::Other,
+                    _ => Category::Person,
+                }
+            });
+            if newsletter {
+                m.headers.list_unsubscribe = Some("<mailto:ab@shop.example.com>".into());
+            }
+            m.snippet = None;
+            by_folder.entry(folder).or_default().push(m);
+        }
+        for (folder, msgs) in by_folder {
+            for chunk in msgs.chunks(1_000) {
+                store.messages_upsert(folder, chunk).unwrap();
+            }
+        }
+    }
+    let facts = store.sift_queue_facts(None).unwrap();
+    let t = time(20, || store.sift_queue_facts(None).unwrap());
+    println!(
+        "\n--- sift_queue_facts: {} inbox threads in {} cards, 100k messages: {t:.2?} ---",
+        facts.thread_count,
+        facts.cards.len()
+    );
+}

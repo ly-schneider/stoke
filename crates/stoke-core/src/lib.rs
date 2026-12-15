@@ -15,6 +15,8 @@
 //! - [`activity`]: the log of MCP and rule changes, `activity_undo`, and
 //!   `capture_activity` to learn which entries a write produced.
 //! - [`triage`]: sorting incoming mail once (`triage_next`, `triage_record`).
+//! - [`sift`]: Sichten, the inbox as cards with sender history, and one undoable step per
+//!   decision (`sift_queue_facts`, `sift_apply`).
 //! - [`drafts`], [`contacts`], [`rules`], [`settings`].
 //!
 //! Callers that may see only some accounts (MCP) use the `_scoped` variants
@@ -74,6 +76,7 @@ pub mod rules;
 mod schema;
 mod search;
 pub mod settings;
+pub mod sift;
 mod store;
 mod threading;
 pub mod triage;
@@ -87,7 +90,7 @@ mod testutil;
 mod bench;
 
 pub use accounts::{FolderInput, FolderSyncState};
-pub use actions::{ActionOutcome, InboxReviewMessage, InboxReviewSnapshot};
+pub use actions::ActionOutcome;
 pub use activity::{ActivityInfo, ActivityKind, ActivityRef};
 pub use drafts::{DraftAttachmentRecord, DraftFields, DraftRecord, NewDraftAttachment};
 pub use error::{Error, Result};
@@ -101,6 +104,10 @@ pub use rules::{RuleHit, evaluate as evaluate_rules};
 pub use schema::SCHEMA_VERSION;
 pub use settings::{
     DEFAULT_AI_MODEL, DEFAULT_MCP_COMMAND, SettingsRuntime, UNDO_SEND_CHOICES, default_settings,
+};
+pub use sift::{
+    FiledFolderInfo, SIFT_MAX_TARGETS, SiftAssessFacts, SiftCardFacts, SiftCheck, SiftOutcome,
+    SiftQueueFacts, UnsubscribeSource,
 };
 pub use store::Store;
 pub use triage::{

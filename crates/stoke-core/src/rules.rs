@@ -250,6 +250,12 @@ pub(crate) fn delete_row(conn: &Connection, id: Id) -> Result<()> {
     Ok(())
 }
 
+/// Creates a rule with the same validation as `rule_save`, without logging it.
+pub(crate) fn create(conn: &Connection, input: &RuleInput, now: i64) -> Result<Id> {
+    validate(conn, input)?;
+    write_rule(conn, None, input, now)
+}
+
 impl Store {
     pub fn rules_list(&self) -> Result<Vec<Rule>> {
         self.read(all_rules)

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use stoke_core::{
     Draft, MessageBody, MessageDetail, MessageRecord, PrivacyReport, PrivacySettings,
-    UnsubscribeInfo, UnsubscribeMethod,
+    UnsubscribeInfo, UnsubscribeMethod, UnsubscribeSource,
 };
 use stoke_privacy::{MessageInput, Policy, Unsubscribe, render_message, sanitize};
 use url::Url;
@@ -146,7 +146,7 @@ pub fn message_detail(
     record.into_detail(body, report, unsubscribe)
 }
 
-fn ipc_unsubscribe(u: &Unsubscribe) -> UnsubscribeInfo {
+pub(crate) fn ipc_unsubscribe(u: &Unsubscribe) -> UnsubscribeInfo {
     let info = u.info();
     UnsubscribeInfo {
         method: match info.method {
@@ -160,12 +160,39 @@ fn ipc_unsubscribe(u: &Unsubscribe) -> UnsubscribeInfo {
 
 /// The unsubscribe methods of a message, best first, with the same DKIM rule as the reader.
 pub fn unsubscribe_of(record: &MessageRecord) -> Option<Unsubscribe> {
-    record.list_unsubscribe.as_ref()?;
-    let auth = auth_results(record);
+    unsubscribe_from_headers(
+        &record.from.email,
+        record.list_unsubscribe.as_deref()?,
+        record.list_unsubscribe_post.as_deref(),
+        record.authentication_results.as_deref(),
+    )
+}
+
+/// The same for a message Sichten found by its headers alone.
+pub fn unsubscribe_from_source(source: &UnsubscribeSource) -> Option<Unsubscribe> {
+    unsubscribe_from_headers(
+        &source.from_email,
+        &source.list_unsubscribe,
+        source.list_unsubscribe_post.as_deref(),
+        source.authentication_results.as_deref(),
+    )
+}
+
+fn unsubscribe_from_headers(
+    from: &str,
+    list_unsubscribe: &str,
+    list_unsubscribe_post: Option<&str>,
+    authentication_results: Option<&str>,
+) -> Option<Unsubscribe> {
+    let auth: Vec<&str> = authentication_results.into_iter().collect();
     let headers_only = MessageInput {
         html: None,
         text: None,
-        ..input(record, &auth)
+        from_address: Some(from),
+        list_unsubscribe: Some(list_unsubscribe),
+        list_unsubscribe_post,
+        authentication_results: &auth,
+        trusted_authserv_ids: &[],
     };
     render_message(&headers_only, &Policy::default()).unsubscribe
 }
