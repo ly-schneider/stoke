@@ -97,4 +97,6 @@ The frontend talks to the backend only through `src/lib/api`. It ships two adapt
 
 ## Local macOS package
 
-Run `pnpm build:app` from the repository root. The build compiles `stoke-mcp` separately, then bundles the CLI next to the app executable in `Stoke.app/Contents/MacOS`. The script prints the bundle path, checks that the bundled CLI runs, and verifies the local ad-hoc signature.
+Run `pnpm build:app` for the macOS app or `pnpm build:dmg` for the installer. The build compiles `stoke-mcp` separately, bundles it in `Stoke.app/Contents/MacOS`, and verifies the signature.
+
+Set `APPLE_SIGNING_IDENTITY` or put the Developer ID Application certificate's SHA-1 fingerprint on one line in the git-ignored `.stoke-signing.local` file. Developer ID builds sign the CLI, app and disk image with secure timestamps. Unconfigured builds use ad hoc signing for local testing.

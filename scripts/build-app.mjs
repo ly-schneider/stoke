@@ -2,8 +2,10 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   renameSync,
   rmSync,
   statSync,
@@ -12,6 +14,13 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const signingConfig = join(root, ".stoke-signing.local");
+const signingIdentity = (
+  process.env.APPLE_SIGNING_IDENTITY ??
+  (existsSync(signingConfig) ? readFileSync(signingConfig, "utf8") : "-")
+).trim();
+const developerId = signingIdentity !== "-";
+const developerIdRequirement = "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists";
 
 function run(command, args) {
   execFileSync(command, args, {
@@ -29,6 +38,10 @@ function output(command, args) {
 
 if (process.platform !== "darwin") {
   throw new Error("build:app must run on macOS and targets the local Rust host.");
+}
+
+if (!signingIdentity) {
+  throw new Error("The configured macOS signing identity is empty.");
 }
 
 const hostTriple = output("rustc", ["-vV"])
@@ -86,11 +99,13 @@ if (!statSync(bundledCli, { throwIfNoEntry: false })?.isFile()) {
   throw new Error(`Tauri bundle is missing the CLI sidecar at ${bundledCli}`);
 }
 
-run("codesign", ["--force", "--sign", "-", bundledCli]);
-run("codesign", ["--force", "--deep", "--sign", "-", "--options", "runtime", appPath]);
+const signingOptions = ["--force", "--sign", signingIdentity, ...(developerId ? ["--timestamp"] : [])];
+const verifyIdentity = developerId ? [`-R=${developerIdRequirement}`] : [];
+run("codesign", [...signingOptions, "--options", "runtime", "--identifier", "app.stokemail.desktop.stoke", bundledCli]);
+run("codesign", [...signingOptions, "--options", "runtime", appPath]);
 run(bundledCli, ["--help"]);
-run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath]);
-console.log(`Verified local app bundle: ${appPath}`);
+run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", ...verifyIdentity, appPath]);
+console.log(`Verified ${developerId ? "Developer ID" : "ad hoc"}-signed app bundle: ${appPath}`);
 
 if (process.argv.includes("--dmg")) {
   const version = output("plutil", [
@@ -117,6 +132,10 @@ if (process.argv.includes("--dmg")) {
       "Stoke",
       image,
     ]);
+    if (developerId) {
+      run("codesign", [...signingOptions, image]);
+      run("codesign", ["--verify", "--verbose=2", ...verifyIdentity, image]);
+    }
     run("hdiutil", ["verify", image]);
     renameSync(image, dmgPath);
     console.log(`Verified local disk image: ${dmgPath}`);
