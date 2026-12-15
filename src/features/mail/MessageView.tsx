@@ -1,5 +1,12 @@
 import {
+  ArrowBendDoubleUpLeftIcon,
+  ArrowBendUpLeftIcon,
+  ArrowBendUpRightIcon,
+  CaretDownIcon,
+  CopySimpleIcon,
+  DotsThreeIcon,
   DownloadSimpleIcon,
+  EnvelopeSimpleIcon,
   FileIcon,
   FileImageIcon,
   FilePdfIcon,
@@ -11,15 +18,17 @@ import {
   type Icon,
 } from "@phosphor-icons/react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { Fragment } from "react";
+import { Fragment, useId, useState } from "react";
 import { SenderAvatar } from "../../components/Avatar";
+import { useContextMenu } from "../../components/ContextMenu";
+import { Menu, MenuItem } from "../../components/Menu";
 import { Button, cn, IconButton, Pill } from "../../components/ui";
 import { api, errorMessage, type Address, type Attachment, type Category, type Id, type MessageDetail } from "../../lib/api";
 import { displayName, domainOf, formatBytes, fullDate, plural, relativeTime } from "../../lib/format";
-import { openExternal } from "../../lib/links";
-import { invalidateMail, keys, queryClient } from "../../lib/query";
+import { copyText, openExternal } from "../../lib/links";
+import { invalidateMail, keys, queryClient, useAccounts } from "../../lib/query";
 import { toast } from "../../lib/store";
-import { cancelDraftSend, openDraft, openNewCompose } from "../compose/openCompose";
+import { cancelDraftSend, openDraft, openNewCompose, openReplyCompose } from "../compose/openCompose";
 import { MailFrame, type LinkTarget } from "./MailFrame";
 import { hostOf } from "./prepareMail";
 
@@ -29,18 +38,49 @@ const CATEGORY_LABEL: Partial<Record<Category, string>> = {
   receipt: "Beleg",
 };
 
-function recipientLine(m: MessageDetail): string {
-  const list = (as: Address[]) =>
-    as.length === 1 ? as[0].email : as.slice(0, 2).map(displayName).join(", ") + (as.length > 2 ? ` +${as.length - 2}` : "");
-  let line = `${m.from.email} an ${m.to.length ? list(m.to) : "unbekannt"}`;
-  if (m.cc.length) line += ` · Cc ${list(m.cc)}`;
-  return line;
+function AddressList({ addresses }: { addresses: Address[] }) {
+  const context = useContextMenu();
+  if (!addresses.length) return <span className="text-ink-tertiary">Nicht angegeben</span>;
+  return <ul className="space-y-1.5">
+    {addresses.map((address, index) => {
+      const compose = () => void openNewCompose({ to: [address] });
+      const copy = () => void copyText(address.email, "Adresse kopiert");
+      return <li key={`${address.email}-${index}`} className="flex min-w-0 flex-wrap items-baseline gap-x-1.5"
+        onContextMenu={(event) => context(event, [[
+          { label: "Neue Nachricht", icon: EnvelopeSimpleIcon, run: compose },
+          { label: "Adresse kopieren", icon: CopySimpleIcon, run: copy },
+        ]])}>
+        {address.name && address.name !== address.email && <span className="text-ink-primary wrap-anywhere">{address.name}</span>}
+        <button type="button" onClick={compose} className="max-w-full text-left text-ink-secondary wrap-anywhere hover:underline">{address.email}</button>
+      </li>;
+    })}
+  </ul>;
 }
 
 function SenderRow({ m }: { m: MessageDetail }) {
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  const { data: accounts } = useAccounts();
+  const account = accounts?.find((entry) => entry.id === m.accountId);
   const category = CATEGORY_LABEL[m.category];
+  const total = m.to.length + m.cc.length + m.bcc.length;
+  const reply = () => void openReplyCompose("reply", m.id);
+  const replyAll = () => void openReplyCompose("replyAll", m.id);
+  const forward = () => void openReplyCompose("forward", m.id);
+  const replyAi = () => void openReplyCompose("reply", m.id, true);
+  const openContext = useContextMenu();
   return (
-    <div className="flex items-center gap-3">
+    <div>
+      <header className="flex flex-wrap items-start gap-y-2" onContextMenu={(event) => {
+        if (document.getSelection()?.toString()) return;
+        openContext(event, [[
+          { label: "Antworten", icon: ArrowBendUpLeftIcon, run: reply },
+          { label: "Allen antworten", icon: ArrowBendDoubleUpLeftIcon, run: replyAll },
+          { label: "Weiterleiten", icon: ArrowBendUpRightIcon, run: forward },
+          { label: "Antwort mit KI entwerfen", icon: PencilSimpleIcon, run: replyAi },
+        ], [{ label: expanded ? "Details einklappen" : "Nachrichtendetails", icon: CaretDownIcon, run: () => setExpanded(!expanded) }]]);
+      }}>
+      <div className="flex min-w-[150px] flex-1 items-center gap-3">
       <SenderAvatar name={m.from.name} email={m.from.email} logoDomain={m.logoDomain} size={40} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
@@ -51,13 +91,35 @@ function SenderRow({ m }: { m: MessageDetail }) {
             </span>
           )}
         </div>
-        <div className="truncate text-small text-ink-tertiary">{recipientLine(m)}</div>
+        <button type="button" aria-label="Nachrichtendetails" aria-expanded={expanded} aria-controls={detailsId}
+          onClick={() => setExpanded(!expanded)} className="flex max-w-full items-center gap-1.5 rounded-control text-left text-small text-ink-tertiary hover:text-ink-primary">
+          <span className="truncate">{m.to.length ? `An ${displayName(m.to[0])}` : "Empfänger"}</span>
+          {total > (m.to.length ? 1 : 0) && <span className="shrink-0">+{total - (m.to.length ? 1 : 0)}</span>}
+          <CaretDownIcon size={12} className={cn("shrink-0", expanded && "rotate-180")} />
+        </button>
       </div>
-      <div className="flex shrink-0 items-center gap-3">
+      </div>
+      <div className="ml-auto flex h-8 shrink-0 items-center gap-2 pl-3">
         {m.important && <Pill tone="important">Wichtig</Pill>}
         {category && <Pill className="bg-raised">{category}</Pill>}
-        <span className="text-caption text-ink-tertiary">{fullDate(m.date)}</span>
+        <time dateTime={new Date(m.date).toISOString()} className="text-caption text-ink-tertiary">{fullDate(m.date)}</time>
+        <Menu align="end" width={224} trigger={(props) => <IconButton {...props} icon={DotsThreeIcon} label="Nachrichtenaktionen" size={26} variant="ghost" />}>
+          <MenuItem icon={ArrowBendUpLeftIcon} onSelect={reply}>Antworten</MenuItem>
+          <MenuItem icon={ArrowBendDoubleUpLeftIcon} onSelect={replyAll}>Allen antworten</MenuItem>
+          <MenuItem icon={ArrowBendUpRightIcon} onSelect={forward}>Weiterleiten</MenuItem>
+          <MenuItem icon={PencilSimpleIcon} onSelect={replyAi}>Antwort mit KI entwerfen</MenuItem>
+        </Menu>
       </div>
+      </header>
+      {expanded && <dl id={detailsId} className="mt-3 grid max-h-72 grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 overflow-y-auto rounded-card bg-raised px-4 py-3 text-small">
+        <dt className="text-ink-tertiary">Von</dt><dd><AddressList addresses={[m.from]} /></dd>
+        {m.replyTo && <><dt className="text-ink-tertiary">Antwort an</dt><dd><AddressList addresses={[m.replyTo]} /></dd></>}
+        <dt className="text-ink-tertiary">An</dt><dd><AddressList addresses={m.to} /></dd>
+        {m.cc.length > 0 && <><dt className="text-ink-tertiary">Cc</dt><dd><AddressList addresses={m.cc} /></dd></>}
+        {m.bcc.length > 0 && <><dt className="text-ink-tertiary">Bcc</dt><dd><AddressList addresses={m.bcc} /></dd></>}
+        <dt className="text-ink-tertiary">Datum</dt><dd className="text-ink-secondary">{new Intl.DateTimeFormat("de-CH", { dateStyle: "long", timeStyle: "short" }).format(m.date)}</dd>
+        {account && <><dt className="text-ink-tertiary">Konto</dt><dd className="text-ink-secondary wrap-anywhere">{account.email}</dd></>}
+      </dl>}
     </div>
   );
 }
@@ -144,6 +206,7 @@ const FILE_ICONS: [RegExp, Icon][] = [
 ];
 
 function Attachments({ items }: { items: Attachment[] }) {
+  const openContext = useContextMenu();
   const visible = items.filter((a) => !a.inline);
   if (visible.length === 0) return null;
   const run = (fn: () => Promise<void>, ok?: string) =>
@@ -155,7 +218,10 @@ function Attachments({ items }: { items: Attachment[] }) {
       {visible.map((a) => {
         const IconCmp = FILE_ICONS.find(([re]) => re.test(a.mime))?.[1] ?? FileIcon;
         return (
-          <div key={a.id} className="group flex h-14 items-center gap-3 rounded-row bg-raised pr-2 pl-3.5 transition-colors hover:bg-hover">
+          <div key={a.id} className="group flex h-14 items-center gap-3 rounded-row bg-raised pr-2 pl-3.5 transition-colors hover:bg-hover" onContextMenu={(event) => openContext(event, [[
+            { label: "Anhang öffnen", icon: IconCmp, run: () => void run(() => api.attachmentOpen(a.id)) },
+            { label: "Anhang sichern", icon: DownloadSimpleIcon, run: () => void run(() => api.attachmentSave(a.id)) },
+          ]])}>
             <button
               type="button"
               className="flex min-w-0 flex-1 items-center gap-3 text-left"

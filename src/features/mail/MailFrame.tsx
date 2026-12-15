@@ -1,6 +1,9 @@
+import { ArrowSquareOutIcon, CopySimpleIcon } from "@phosphor-icons/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useContextMenu } from "../../components/ContextMenu";
 import { cn } from "../../components/ui";
-import { prepareMailHtml } from "./prepareMail";
+import { copyText } from "../../lib/links";
+import { prepareMailHtml, replaceFailedImages } from "./prepareMail";
 
 export interface LinkTarget {
   href: string;
@@ -55,10 +58,12 @@ export function MailFrame({
   onHover: (link: LinkTarget | null) => void;
 }) {
   const prepared = useMemo(() => prepareMailHtml(html), [html]);
+  const openContext = useContextMenu();
   const frame = useRef<HTMLIFrameElement>(null);
   const wrap = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(prepared.light ? 400 : 120);
   const [links, setLinks] = useState<LinkBox[]>([]);
+  const imageCheck = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const measure = useCallback(() => {
     const iframe = frame.current;
@@ -66,6 +71,9 @@ export function MailFrame({
     const doc = iframe?.contentDocument;
     if (!doc?.body) return;
     if (!iframe || !container) return;
+    // A sandboxed WebKit document cannot reliably deliver image error events to the parent.
+    clearTimeout(imageCheck.current);
+    if (replaceFailedImages(doc, prepared.light)) imageCheck.current = setTimeout(measure, 250);
     const h = Math.ceil(doc.documentElement.scrollHeight);
     setHeight((prev) => (Math.abs(prev - h) > 1 ? h : prev));
     const frameRect = iframe.getBoundingClientRect();
@@ -87,7 +95,7 @@ export function MailFrame({
       });
     });
     setLinks(boxes);
-  }, []);
+  }, [prepared.light]);
 
   useEffect(() => {
     const el = wrap.current;
@@ -97,6 +105,7 @@ export function MailFrame({
     ro.observe(el);
     return () => {
       timers.forEach(clearTimeout);
+      clearTimeout(imageCheck.current);
       ro.disconnect();
     };
   }, [measure, prepared]);
@@ -121,6 +130,10 @@ export function MailFrame({
             className="pointer-events-auto absolute cursor-pointer rounded-[3px] focus-visible:outline-2"
             style={{ left: l.left, top: l.top, width: l.width, height: l.height }}
             onClick={() => onLink(l)}
+            onContextMenu={(event) => openContext(event, [[
+              { label: "Link öffnen", icon: ArrowSquareOutIcon, run: () => onLink(l) },
+              { label: "Link kopieren", icon: CopySimpleIcon, run: () => void copyText(l.href, "Link kopiert") },
+            ]])}
             onMouseEnter={() => onHover(l)}
             onMouseLeave={() => onHover(null)}
             onFocus={() => onHover(l)}

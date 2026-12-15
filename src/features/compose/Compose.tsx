@@ -20,6 +20,7 @@ import {
 } from "@phosphor-icons/react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AccountTile } from "../../components/Avatar";
+import { useContextMenu } from "../../components/ContextMenu";
 import { Menu, MenuItem, MenuLabel } from "../../components/Menu";
 import { Modal } from "../../components/Overlay";
 import { Button, cn, IconButton, Spinner } from "../../components/ui";
@@ -37,7 +38,7 @@ import { formatBytes, futureTime } from "../../lib/format";
 import { invalidateMail, keys, queryClient, useAccounts, useSettings } from "../../lib/query";
 import { toast, ui } from "../../lib/store";
 import { MailFrame } from "../mail/MailFrame";
-import { htmlToText, isBlank, sanitizeComposeHtml, splitQuote, textToHtml } from "./composeHtml";
+import { composeLinkUrl, htmlToText, isBlank, sanitizeComposeHtml, splitQuote, textToHtml } from "./composeHtml";
 import { cancelDraftSend, openDraft } from "./openCompose";
 import { RecipientField } from "./RecipientField";
 import { SendLater } from "./SendLater";
@@ -115,7 +116,8 @@ function FormatBar({ exec }: { exec: (cmd: string, value?: string) => void }) {
   );
 }
 
-export function Compose({ draftId }: { draftId: Id }) {
+export function Compose({ draftId, startAi = false }: { draftId: Id; startAi?: boolean }) {
+  const openContext = useContextMenu();
   const cached = queryClient.getQueryData<Draft>(keys.draft(draftId));
   const [draft, setDraft] = useState<Draft | null>(cached ?? null);
   const { data: accounts = [] } = useAccounts();
@@ -132,10 +134,13 @@ export function Compose({ draftId }: { draftId: Id }) {
   const [quote, setQuote] = useState("");
   const [showQuote, setShowQuote] = useState(false);
   const [showFormat, setShowFormat] = useState(false);
-  const [linkInput, setLinkInput] = useState<string | null>(null);
+  const [link, setLink] = useState<{ url: string; label: string; existing: boolean } | null>(null);
+  const [linkError, setLinkError] = useState(false);
   // A draft that already existed before this window opened is, by definition, saved.
   const [saveState, setSaveState] = useState<SaveState>(cached && Date.now() - cached.updatedAt > 3000 ? "saved" : "idle");
-  const [rewrite, setRewrite] = useState<{ style: RewriteStyle; text: string } | null>(null);
+  const [rewrite, setRewrite] = useState<{ style: RewriteStyle | "draft"; text: string } | null>(null);
+  const [showBrief, setShowBrief] = useState(startAi);
+  const [brief, setBrief] = useState("");
   const [rewriting, setRewriting] = useState(false);
   const [sending, setSending] = useState(false);
   const sendInProgress = useRef(false);
@@ -330,6 +335,7 @@ export function Compose({ draftId }: { draftId: Id }) {
 
   const queued = draft?.sendAt !== null && draft?.sendAt !== undefined;
   const locked = queued || sending;
+  const sendDisabled = locked || showBrief || rewrite !== null || rewriting || link !== null;
   const takeBack = async () => {
     if (!queued || takingBackInCompose.current) return;
     takingBackInCompose.current = true;
@@ -360,7 +366,61 @@ export function Compose({ draftId }: { draftId: Id }) {
 
   const rememberSelection = () => {
     const sel = window.getSelection();
-    if (sel && sel.rangeCount && editor.current?.contains(sel.anchorNode)) savedRange.current = sel.getRangeAt(0).cloneRange();
+    if (!sel?.rangeCount) return;
+    const range = sel.getRangeAt(0);
+    if (editor.current?.contains(range.commonAncestorContainer)) savedRange.current = range.cloneRange();
+  };
+
+  const openLink = () => {
+    if (!editor.current || link) return;
+    rememberSelection();
+    let range = savedRange.current;
+    if (!range || !editor.current.contains(range.commonAncestorContainer)) {
+      range = document.createRange();
+      range.selectNodeContents(editor.current);
+      range.collapse(false);
+    }
+    const node = range.commonAncestorContainer;
+    const anchor = (node instanceof Element ? node : node.parentElement)?.closest("a[href]");
+    if (anchor && editor.current.contains(anchor)) range.selectNode(anchor);
+    savedRange.current = range;
+    setLinkError(false);
+    setLink({ url: anchor?.getAttribute("href") ?? "", label: anchor?.textContent ?? range.toString(), existing: !!anchor });
+  };
+
+  const restoreLinkSelection = () => {
+    editor.current?.focus();
+    const selection = window.getSelection();
+    const range = savedRange.current;
+    if (!range || !editor.current?.contains(range.commonAncestorContainer)) return null;
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    return range;
+  };
+
+  const applyLink = (remove = false) => {
+    if (!link) return;
+    const url = remove ? null : composeLinkUrl(link.url);
+    if (!remove && !url) {
+      setLinkError(true);
+      return;
+    }
+    const range = restoreLinkSelection();
+    if (range) {
+      const label = link.label.trim() || url || "";
+      const node = url ? Object.assign(document.createElement("a"), { href: url, textContent: label }) : document.createTextNode(label);
+      const wrapper = document.createElement("div");
+      wrapper.append(node);
+      if (!document.execCommand?.("insertHTML", false, wrapper.innerHTML)) {
+        range.deleteContents();
+        range.insertNode(node);
+        range.setStartAfter(node);
+        range.collapse(true);
+      }
+      rememberSelection();
+      touch();
+    }
+    setLink(null);
   };
 
   const improve = async (style: RewriteStyle, lang?: string) => {
@@ -402,13 +462,38 @@ export function Compose({ draftId }: { draftId: Id }) {
 
   const account = accounts.find((a) => a.id === accountId);
   const writingHelp = settings ? settings.ai.enabled && settings.ai.writingHelp : true;
+  const writeWithAi = async () => {
+    if (locked || rewriting || !draft || (!brief.trim() && draft.sourceMessageId === null)) return;
+    setRewriting(true);
+    try {
+      const text = await api.aiWriteDraft(draftId, brief.trim());
+      setShowBrief(false);
+      setRewrite({ style: "draft", text });
+    } catch (err) {
+      toast(errorMessage(err), { tone: "danger" });
+    } finally {
+      setRewriting(false);
+    }
+  };
 
   return (
     <Modal onClose={() => void close()} className="flex h-[640px] w-[720px] flex-col rounded-[22px] bg-raised" labelledBy="compose-title">
       <div
         className="flex min-h-0 flex-1 flex-col"
+        onContextMenu={(event) => {
+          if (!(event.target instanceof Element) || event.target.closest("input,textarea,select,[contenteditable=true]") || document.getSelection()?.toString()) return;
+          openContext(event, [locked ? [] : [
+            { label: "Link einfügen", icon: LinkIcon, hint: "⌘K", run: openLink },
+            { label: "Anhang hinzufügen", icon: PaperclipIcon, run: () => void attach() },
+            ...(!rewriting ? [{ label: "Entwurf mit KI", icon: PencilSimpleIcon, run: () => { setRewrite(null); setShowBrief(true); } }] : []),
+          ], [{ label: "Schliessen", icon: XIcon, hint: "Esc", run: () => void close() }]]);
+        }}
         onKeyDown={(e) => {
-          if (!locked && e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+          if (e.nativeEvent.isComposing || !(e.metaKey || e.ctrlKey)) return;
+          if (!locked && !showBrief && e.key.toLowerCase() === "k" && !e.shiftKey && !e.altKey) {
+            e.preventDefault();
+            openLink();
+          } else if (!sendDisabled && e.key === "Enter") {
             e.preventDefault();
             void send(null);
           }
@@ -544,13 +629,36 @@ export function Compose({ draftId }: { draftId: Id }) {
               Von Claude über MCP vorbereitet. Gesendet wird erst, wenn du auf Senden drückst.
             </div>
           )}
+          {showBrief && (
+            <div className="mb-4 rounded-card bg-pane p-4">
+              <div className="text-small font-semibold">Entwurf mit KI</div>
+              {writingHelp ? (
+                <textarea
+                  aria-label="Anweisungen für den Entwurf"
+                  placeholder={draft?.sourceMessageId != null ? "Was soll in der Antwort stehen?" : "Was soll in der Nachricht stehen?"}
+                  value={brief}
+                  maxLength={2000}
+                  onChange={(e) => setBrief(e.target.value)}
+                  disabled={locked || rewriting}
+                  className="mt-2 block min-h-18 w-full resize-y rounded-row bg-raised px-3 py-2 text-body outline-none focus-visible:ring-1 focus-visible:ring-ink-tertiary"
+                />
+              ) : <p className="mt-2 text-small text-ink-secondary">Aktiviere die Schreibhilfe unter Einstellungen → KI & Claude.</p>}
+              <div className="mt-3 flex gap-2">
+                {writingHelp && <Button variant="primary" disabled={locked || rewriting || !draft || (!brief.trim() && draft.sourceMessageId === null)} onClick={() => void writeWithAi()}>
+                  {rewriting && <Spinner size={14} />}{rewriting ? "Entwurf wird erstellt …" : "Vorschlag erstellen"}
+                </Button>}
+                <Button variant="ghost" disabled={rewriting} onClick={() => setShowBrief(false)}>Schliessen</Button>
+              </div>
+            </div>
+          )}
           {rewrite && (
             <div className="mb-4 rounded-card bg-pane p-4">
-              <div className="mb-2 text-caption text-ink-tertiary">Vorschlag · {IMPROVE_DONE[rewrite.style]}</div>
+              <div className="mb-2 text-caption text-ink-tertiary">{rewrite.style === "draft" ? "Entwurfsvorschlag" : `Vorschlag · ${IMPROVE_DONE[rewrite.style]}`}</div>
               <div className="text-body-l whitespace-pre-wrap text-ink-primary select-text">{rewrite.text}</div>
               <div className="mt-4 flex gap-2">
                 <Button
                   variant="primary"
+                  disabled={locked}
                   onClick={() => {
                     if (editor.current) editor.current.innerHTML = textToHtml(rewrite.text);
                     setRewrite(null);
@@ -633,35 +741,31 @@ export function Compose({ draftId }: { draftId: Id }) {
         </div>
 
         {showFormat && <FormatBar exec={exec} />}
-        {linkInput !== null && (
+        {link && (
           <form
-            className="mx-6 mb-2 flex items-center gap-2 rounded-pill bg-pane py-1 pr-1 pl-4"
+            className="mx-6 mb-2 grid shrink-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 rounded-card bg-pane px-3 py-2"
             onSubmit={(e) => {
               e.preventDefault();
-              const url = /^(https?:|mailto:)/i.test(linkInput) ? linkInput : `https://${linkInput}`;
-              exec("createLink", url);
-              setLinkInput(null);
+              applyLink();
             }}
-          >
-            <LinkIcon size={15} className="text-ink-tertiary" />
-            <input
-              autoFocus
-              aria-label="Link-Adresse"
-              placeholder="https://"
-              value={linkInput}
-              onChange={(e) => setLinkInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setLinkInput(null);
-                }
-              }}
-              className="h-8 flex-1 bg-transparent text-small outline-none"
-            />
-            <Button size="sm" type="submit" variant="soft">
-              Einfügen
-            </Button>
+            onKeyDown={(e) => {
+              if (e.key !== "Escape") return;
+              e.preventDefault();
+              e.stopPropagation();
+              restoreLinkSelection();
+              setLink(null);
+            }}>
+            <label htmlFor="compose-link-label" className="text-caption text-ink-tertiary">Text</label>
+            <input id="compose-link-label" placeholder="Optional" value={link.label}
+              onChange={(event) => setLink({ ...link, label: event.target.value })} className="h-7 rounded-control bg-hover px-2 text-small" />
+            <Button size="sm" type="submit" variant="soft" className="row-span-2">{link.existing ? "Aktualisieren" : "Einfügen"}</Button>
+            <label htmlFor="compose-link-url" className="text-caption text-ink-tertiary">Link-Adresse</label>
+            <input id="compose-link-url" autoFocus aria-invalid={linkError} placeholder="https://" value={link.url}
+              onFocus={(event) => event.target.select()}
+              onChange={(event) => { setLink({ ...link, url: event.target.value }); setLinkError(false); }}
+              className="h-7 rounded-control bg-hover px-2 text-small" />
+            {linkError && <p role="alert" className="col-span-3 text-caption text-danger">Gib eine gültige Web- oder Mailadresse ein.</p>}
+            {link.existing && <Button size="sm" variant="ghost" className="col-start-2 justify-self-start" onClick={() => applyLink(true)}>Link entfernen</Button>}
           </form>
         )}
 
@@ -671,15 +775,19 @@ export function Compose({ draftId }: { draftId: Id }) {
           <IconButton
             icon={LinkIcon}
             label="Link einfügen"
+            aria-keyshortcuts="Meta+K"
             variant="ghost"
             disabled={locked}
             onMouseDown={(e) => {
               e.preventDefault();
               rememberSelection();
             }}
-            onClick={() => setLinkInput("")}
+            onClick={openLink}
           />
-          {writingHelp && (
+          <Button variant="ghost" icon={PencilSimpleIcon} disabled={locked || rewriting} onClick={() => { setRewrite(null); setShowBrief((shown) => !shown); }}>
+            Entwurf mit KI
+          </Button>
+          {writingHelp && !showBrief && (
             <Menu
               side="top"
               width={216}
@@ -706,8 +814,8 @@ export function Compose({ draftId }: { draftId: Id }) {
           )}
           <div className="flex-1" />
           <IconButton icon={TrashIcon} label="Entwurf verwerfen" variant="ghost" disabled={locked} onClick={() => void discard()} />
-          <SendLater disabled={locked} onSchedule={(when) => void send(when)} />
-          <Button variant="primary" className="ml-0.5 pr-[10px]!" disabled={locked} hint="⌘↵" onClick={() => void send(null)}>
+          <SendLater disabled={sendDisabled} onSchedule={(when) => void send(when)} />
+          <Button variant="primary" className="ml-0.5 pr-[10px]!" disabled={sendDisabled} hint="⌘↵" onClick={() => void send(null)}>
             Senden
           </Button>
         </footer>

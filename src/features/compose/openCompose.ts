@@ -21,12 +21,12 @@ function currentAccountId(): Id | null {
   return folders.find((f) => f.id === view.folderId)?.accountId ?? null;
 }
 
-function show(draft: Draft) {
+function show(draft: Draft, startAi = false) {
   queryClient.setQueryData(keys.draft(draft.id), draft);
-  ui.set({ compose: { draftId: draft.id }, paletteOpen: false });
+  ui.set({ compose: { draftId: draft.id, startAi }, paletteOpen: false });
 }
 
-export async function openNewCompose(opts: { to?: Address[] } = {}) {
+export async function openNewCompose(opts: { to?: Address[]; startAi?: boolean } = {}) {
   if (ui.get().compose) return;
   try {
     let draft = await api.draftCreate("new", currentAccountId(), null);
@@ -41,16 +41,16 @@ export async function openNewCompose(opts: { to?: Address[] } = {}) {
         bodyHtml: draft.bodyHtml,
       });
     }
-    show(draft);
+    show(draft, opts.startAi);
   } catch (err) {
     toast(errorMessage(err), { tone: "danger" });
   }
 }
 
-export async function openReplyCompose(mode: Exclude<ComposeMode, "new">, messageId: Id) {
+export async function openReplyCompose(mode: Exclude<ComposeMode, "new">, messageId: Id, startAi = false) {
   if (ui.get().compose) return;
   try {
-    show(await api.draftCreate(mode, null, messageId));
+    show(await api.draftCreate(mode, null, messageId), startAi);
   } catch (err) {
     toast(errorMessage(err), { tone: "danger" });
   }

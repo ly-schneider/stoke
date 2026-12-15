@@ -6,12 +6,14 @@ use std::sync::Arc;
 use stoke_core::{
     Account, AccountInput, ActionResult, ActivityEntry, AiModel, ComposeMode, Contact,
     ContactDetail, ContactFilter, ContactInput, ContactPatch, Draft, DraftInput, Folder, Id,
-    McpAccess, MessageDetail, RemoteImageScope, RewriteRequest, Rule, RuleInput, Settings,
-    SettingsPatch, SparkImportPreview, SparkImportResult, SparkImportSelection, ThreadAction,
-    ThreadPage, ThreadQuery, ThreadSummary, UnixMs, UnsubscribeResult,
+    InboxReviewSnapshot, McpAccess, MessageDetail, RemoteImageScope, RewriteRequest, Rule,
+    RuleInput, Settings, SettingsPatch, SparkImportPreview, SparkImportResult,
+    SparkImportSelection, ThreadAction, ThreadPage, ThreadQuery, ThreadSummary, UnixMs,
+    UnsubscribeResult,
 };
 use tauri::State;
 
+use crate::ai::InboxReviewPage;
 use crate::core::Core;
 use crate::error::{AppResult, INTERNAL};
 
@@ -247,6 +249,37 @@ pub async fn draft_cancel_send(core: Shared<'_>, id: Id) -> Result<Draft, String
 #[tauri::command]
 pub async fn ai_rewrite(core: Shared<'_>, request: RewriteRequest) -> Result<String, String> {
     run(&core, move |c| c.ai_rewrite(&request)).await
+}
+
+#[tauri::command]
+pub async fn ai_write_draft(
+    core: Shared<'_>,
+    draft_id: Id,
+    brief: String,
+) -> Result<String, String> {
+    run(&core, move |c| c.ai_write_draft(draft_id, &brief)).await
+}
+
+#[tauri::command]
+pub async fn ai_review_inbox(
+    core: Shared<'_>,
+    account_id: Id,
+    cursor: Option<String>,
+) -> Result<InboxReviewPage, String> {
+    run(&core, move |c| c.ai_review_inbox(account_id, cursor)).await
+}
+
+#[tauri::command]
+pub async fn ai_apply_inbox_action(
+    core: Shared<'_>,
+    thread_id: Id,
+    snapshot: InboxReviewSnapshot,
+    action: ThreadAction,
+) -> Result<ActionResult, String> {
+    run(&core, move |c| {
+        c.ai_apply_inbox_action(thread_id, &snapshot, &action)
+    })
+    .await
 }
 
 #[tauri::command]

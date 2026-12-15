@@ -2,6 +2,7 @@ import {
   AddressBookIcon,
   CaretRightIcon,
   CheckIcon,
+  CopyIcon,
   DotsThreeIcon,
   MagnifyingGlassIcon,
   NotePencilIcon,
@@ -15,6 +16,7 @@ import { useMutation } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { SenderAvatar } from "../../components/Avatar";
+import { useContextMenu } from "../../components/ContextMenu";
 import { Menu, MenuItem } from "../../components/Menu";
 import { Modal } from "../../components/Overlay";
 import { Button, cn, Dot, EmptyState, IconButton, LoadError, Tabs, Toggle } from "../../components/ui";
@@ -48,6 +50,7 @@ type Item = { kind: "letter"; letter: string; first: boolean } | { kind: "contac
 export { handleContactsKey } from "./hotkeys";
 
 function ContactList({ width }: { width: number }) {
+  const openContext = useContextMenu();
   const filter = useUi((s) => s.contactFilter);
   const query = useUi((s) => s.contactQuery);
   const selected = useUi((s) => s.contactId);
@@ -194,6 +197,11 @@ function ContactList({ width }: { width: number }) {
                         role="option"
                         aria-selected={it.contact.id === selected}
                         onClick={() => ui.set({ contactId: it.contact.id })}
+                        onContextMenu={(event) => openContext(event, [[
+                          { label: "Kontakt öffnen", icon: AddressBookIcon, run: () => ui.set({ contactId: it.contact.id }) },
+                          { label: "Nachricht schreiben", icon: NotePencilIcon, run: () => void openNewCompose({ to: [{ name: it.contact.name, email: it.contact.email }] }) },
+                          { label: "Adresse kopieren", icon: CopyIcon, run: () => void navigator.clipboard?.writeText(it.contact.email).then(() => toast("Adresse kopiert")).catch((err) => toast(errorMessage(err), { tone: "danger" })) },
+                        ]])}
                         className={cn(
                           "flex h-[59px] w-full items-center gap-3 rounded-row px-3 text-left transition-colors",
                           it.contact.id === selected ? "bg-raised" : "hover:bg-raised/45",

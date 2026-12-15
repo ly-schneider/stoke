@@ -47,6 +47,9 @@ export function createTauriApi(): StokeApi {
     draftCancelSend: (id) => call("draft_cancel_send", { id }),
 
     aiRewrite: (request) => call("ai_rewrite", { request }),
+    aiWriteDraft: (draftId, brief) => call("ai_write_draft", { draftId, brief }),
+    aiReviewInbox: (accountId, cursor) => call("ai_review_inbox", { accountId, cursor }),
+    aiApplyInboxAction: (threadId, snapshot, action) => call("ai_apply_inbox_action", { threadId, snapshot, action }),
     aiModels: () => call("ai_models"),
 
     rulesList: () => call("rules_list"),

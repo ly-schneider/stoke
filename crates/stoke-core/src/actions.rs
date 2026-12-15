@@ -72,6 +72,9 @@ pub struct ActionOutcome {
     pub undo_id: Option<Id>,
 }
 
+pub type InboxReviewMessage = (Id, Id, bool, bool);
+pub type InboxReviewSnapshot = Vec<InboxReviewMessage>;
+
 impl ActionOutcome {
     /// The IPC result of `threadsAction`.
     pub fn result(&self) -> ActionResult {
@@ -96,6 +99,15 @@ struct Row {
 impl Row {
     fn is_junk(&self) -> bool {
         matches!(self.role, FolderRole::Trash | FolderRole::Spam)
+    }
+
+    fn review_state(&self) -> (Id, Id, bool, bool) {
+        (
+            self.id,
+            self.state.folder_id,
+            self.state.starred,
+            self.state.important,
+        )
     }
 }
 
@@ -785,9 +797,49 @@ impl Store {
         action: &ThreadAction,
         origin: Origin,
     ) -> Result<ActionOutcome> {
+        self.apply_thread_action_checked(thread_ids, action, origin, None)
+    }
+
+    pub fn inbox_review_snapshot(&self, thread_id: Id) -> Result<InboxReviewSnapshot> {
+        self.read(|conn| {
+            Ok(load_rows(conn, "m.thread_id", &[thread_id])?
+                .iter()
+                .map(Row::review_state)
+                .collect())
+        })
+    }
+
+    pub fn apply_reviewed_thread_action(
+        &self,
+        thread_id: Id,
+        snapshot: &[InboxReviewMessage],
+        action: &ThreadAction,
+    ) -> Result<ActionOutcome> {
+        self.apply_thread_action_checked(&[thread_id], action, Origin::User, Some(snapshot))
+    }
+
+    fn apply_thread_action_checked(
+        &self,
+        thread_ids: &[Id],
+        action: &ThreadAction,
+        origin: Origin,
+        snapshot: Option<&[InboxReviewMessage]>,
+    ) -> Result<ActionOutcome> {
         let now = self.now();
         self.write(|tx| {
             let mut rows = load_rows(tx, "m.thread_id", thread_ids)?;
+            // A proposal must never move replies that arrived after the user reviewed it.
+            if let Some(snapshot) = snapshot
+                && (!rows.iter().any(|row| row.role == FolderRole::Inbox)
+                    || !rows
+                        .iter()
+                        .map(Row::review_state)
+                        .eq(snapshot.iter().copied()))
+            {
+                return Err(Error::invalid(
+                    "Diese Unterhaltung hat sich geändert. Prüfe sie erneut.",
+                ));
+            }
             let existing: Vec<Id> = {
                 let mut seen = HashSet::new();
                 rows.iter()
@@ -980,6 +1032,46 @@ mod tests {
 
     fn folder_of(store: &crate::Store, message_id: Id) -> Id {
         store.message_get(message_id).unwrap().folder_id
+    }
+
+    #[test]
+    fn inbox_review_rejects_changes_to_flags_or_new_replies() {
+        let (store, acc) = store_with_account();
+        let (tid, inbox_msg, _) = conversation(&store, &acc);
+        let snapshot = store.inbox_review_snapshot(tid).unwrap();
+        store
+            .apply_thread_action(
+                &[tid],
+                &ThreadAction::SetImportant { value: true },
+                Actor::User,
+            )
+            .unwrap();
+        assert!(
+            store
+                .apply_reviewed_thread_action(tid, &snapshot, &ThreadAction::Trash)
+                .is_err()
+        );
+
+        let snapshot = store.inbox_review_snapshot(tid).unwrap();
+        let reply = msg(2, "Re: Frage", "anna@example.org", 3_000)
+            .with_id("r@x")
+            .reply_to_ids("a@x", &["q@x", "a@x"]);
+        let new = store.messages_upsert(acc.inbox, &[reply]).unwrap().inserted[0];
+        assert_eq!(new.thread_id, tid);
+        assert!(
+            store
+                .apply_reviewed_thread_action(tid, &snapshot, &ThreadAction::Trash)
+                .is_err()
+        );
+        assert_eq!(folder_of(&store, inbox_msg), acc.inbox);
+        assert_eq!(folder_of(&store, new.id), acc.inbox);
+
+        let snapshot = store.inbox_review_snapshot(tid).unwrap();
+        let action = store
+            .apply_reviewed_thread_action(tid, &snapshot, &ThreadAction::Archive)
+            .unwrap();
+        assert!(action.undo_id.is_some());
+        assert_eq!(folder_of(&store, new.id), acc.archive);
     }
 
     #[test]

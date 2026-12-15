@@ -68,3 +68,16 @@ export function textToHtml(text: string): string {
 export function isBlank(html: string): boolean {
   return htmlToText(html).length === 0;
 }
+
+export function composeLinkUrl(input: string): string | null {
+  const value = input.trim();
+  if (!value || /[\u0000-\u0020\u007f]/.test(value)) return null;
+  try {
+    const url = new URL(/^[a-z][a-z\d+.-]*:/i.test(value) ? value : `https://${value}`);
+    if (url.protocol === "mailto:") return url.pathname.includes("@") ? url.href : null;
+    if ((url.protocol === "https:" || url.protocol === "http:") && url.hostname) return url.href;
+  } catch {
+    return null;
+  }
+  return null;
+}

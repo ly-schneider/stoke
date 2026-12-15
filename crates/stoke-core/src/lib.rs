@@ -87,7 +87,7 @@ mod testutil;
 mod bench;
 
 pub use accounts::{FolderInput, FolderSyncState};
-pub use actions::ActionOutcome;
+pub use actions::{ActionOutcome, InboxReviewMessage, InboxReviewSnapshot};
 pub use activity::{ActivityInfo, ActivityKind, ActivityRef};
 pub use drafts::{DraftAttachmentRecord, DraftFields, DraftRecord, NewDraftAttachment};
 pub use error::{Error, Result};

@@ -211,6 +211,25 @@ export interface ActionResult {
   undoId: Id | null;
 }
 
+export type ReviewSnapshot = [messageId: Id, folderId: Id, starred: boolean, important: boolean][];
+
+export interface InboxReviewRow {
+  thread: ThreadSummary;
+  snapshot: ReviewSnapshot;
+  review: {
+    disposition: "trashCandidate" | "review" | "keep";
+    important: boolean;
+    category: Category;
+    reason: string;
+  };
+}
+
+export interface InboxReviewPage {
+  rows: InboxReviewRow[];
+  nextCursor: string | null;
+  total: number;
+}
+
 export type RemoteImageScope = "once" | "sender";
 
 export interface UnsubscribeResult {
@@ -541,6 +560,9 @@ export interface StokeApi {
   draftCancelSend(id: Id): Promise<Draft>;
 
   aiRewrite(request: RewriteRequest): Promise<string>;
+  aiWriteDraft(draftId: Id, brief: string): Promise<string>;
+  aiReviewInbox(accountId: Id, cursor: string | null): Promise<InboxReviewPage>;
+  aiApplyInboxAction(threadId: Id, snapshot: ReviewSnapshot, action: ThreadAction): Promise<ActionResult>;
   /** The models the user can pick, with the privacy properties the backend has verified. */
   aiModels(): Promise<AiModel[]>;
 

@@ -1,9 +1,9 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { handleEvent } from "../../lib/query";
 import { renderApp } from "../../test/render";
-import { MAIL_CSP, placeholderSize, prepareMailHtml } from "./prepareMail";
+import { MAIL_CSP, placeholderSize, prepareMailHtml, replaceFailedImages } from "./prepareMail";
 import { clipLinkRect } from "./MailFrame";
 
 async function list() {
@@ -15,6 +15,87 @@ async function list() {
 const readerTitle = (name: string | RegExp) => screen.findByRole("heading", { level: 2, name });
 
 describe("mailbox", () => {
+  it("persists the sidebar account order without changing the composer’s default sender", async () => {
+    const storageKey = "stoke.sidebarAccountOrder";
+    localStorage.removeItem(storageKey);
+    const user = userEvent.setup();
+    const { mock, unmount } = renderApp();
+    try {
+      const [first, second] = await mock.accountsList();
+      const nav = within(await screen.findByRole("navigation"));
+      const account = await nav.findByRole("button", { name: first.name });
+      expect(account).toHaveAttribute("draggable", "true");
+      fireEvent.contextMenu(account);
+      const menu = within(screen.getByRole("menu", { name: "Kontextmenü" }));
+      await user.click(menu.getByRole("menuitem", { name: "Nach unten" }));
+      const order = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
+      expect(order.slice(0, 2)).toEqual([second.id, first.id]);
+      unmount();
+      renderApp();
+      const newNav = within(await screen.findByRole("navigation"));
+      const firstRow = await newNav.findByRole("button", { name: first.name });
+      const secondRow = newNav.getByRole("button", { name: second.name });
+      expect(secondRow.compareDocumentPosition(firstRow) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      await user.click(newNav.getByRole("button", { name: /Neue Nachricht/ }));
+      const composer = within(await screen.findByRole("dialog", { name: "Neue Nachricht" }));
+      expect(await composer.findByRole("button", { name: new RegExp(first.email, "i") })).toBeInTheDocument();
+    } finally {
+      localStorage.removeItem(storageKey);
+    }
+  });
+
+  it("shows every recipient and the actual sender and reply-to addresses", async () => {
+    const user = userEvent.setup();
+    renderApp({}, (mock) => {
+      const original = [...mock.state.messages.values()].find((m) => m.from.name === "Jonas Brunner")!;
+      original.to = Array.from({ length: 20 }, (_, i) => ({ name: `Kontakt ${i}`, email: `kontakt-${i}@example.org` }));
+      original.cc = [{ name: null, email: "kopie@example.org" }];
+      original.replyTo = { name: null, email: "antwort@example.org" };
+    });
+    await user.click(within(await list()).getByText("Jonas Brunner"));
+    const details = await screen.findByRole("button", { name: "Nachrichtendetails" });
+    expect(details).toHaveTextContent("+20");
+    await user.click(details);
+    for (const address of ["jonas@brunner-holzbau.example", "kontakt-19@example.org", "antwort@example.org", "kopie@example.org"]) {
+      expect(screen.getByRole("button", { name: address })).toBeInTheDocument();
+    }
+    await user.click(details);
+    expect(screen.queryByRole("button", { name: "kontakt-19@example.org" })).not.toBeInTheDocument();
+  });
+
+  it("opens row actions without opening the mail and marks only that conversation", async () => {
+    const user = userEvent.setup();
+    const { mock } = renderApp();
+    const action = vi.spyOn(mock, "threadsAction");
+    const row = within(await list()).getByText("Jonas Brunner");
+    const thread = [...mock.state.messages.values()].find((m) => m.from.name === "Jonas Brunner")!.threadId;
+    fireEvent.contextMenu(row);
+    const menu = screen.getByRole("menu", { name: "Kontextmenü" });
+    expect(within(menu).getByRole("menuitem", { name: /Verschieben/ })).toBeInTheDocument();
+    expect(within(menu).getByRole("menuitem", { name: /In den Papierkorb/ })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /Offerte Website-Relaunch/ })).not.toBeInTheDocument();
+    await user.click(within(menu).getByRole("menuitem", { name: /Als gelesen markieren/ }));
+    await waitFor(() => expect(action).toHaveBeenCalledExactlyOnceWith([thread], { kind: "markRead" }));
+  });
+
+  it("requires a selection before applying an AI inbox proposal", async () => {
+    const user = userEvent.setup();
+    const { mock } = renderApp();
+    const action = vi.spyOn(mock, "aiApplyInboxAction");
+    await user.click(await screen.findByRole("button", { name: "Posteingang prüfen" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Posteingang prüfen" }));
+    await user.click(dialog.getByRole("button", { name: "Prüfung starten" }));
+    const [choice] = await dialog.findAllByRole("combobox", { name: /^Aktion für / });
+    await waitFor(() => expect(choice).toBeEnabled());
+    expect(action).not.toHaveBeenCalled();
+    expect(dialog.getByRole("button", { name: "0 anwenden" })).toBeDisabled();
+    await user.selectOptions(choice, "archive");
+    const card = choice.parentElement!;
+    await user.click(within(card).getByRole("checkbox"));
+    await user.click(dialog.getByRole("button", { name: "1 anwenden" }));
+    await waitFor(() => expect(action).toHaveBeenCalledTimes(1));
+    expect(await dialog.findByText("Angewendet")).toBeInTheDocument();
+  });
   it("resizes the navigation by dragging and the list with the keyboard", async () => {
     localStorage.removeItem("stoke.paneWidths");
     const { unmount } = renderApp();
@@ -164,9 +245,21 @@ describe("mail html", () => {
   it("turns sanitiser placeholders into tiles and keeps the alt text for screen readers", () => {
     const doc = new DOMParser().parseFromString(prepareMailHtml(`<p>Hallo</p>${placeholder}`).srcdoc, "text/html");
     const tile = doc.querySelector("[data-stoke-placeholder]")!;
-    expect(tile.getAttribute("aria-label")).toBe("Bild blockiert: Zug");
+    expect(tile.getAttribute("aria-label")).toBe("Bild nicht geladen: Zug");
     expect(tile.textContent).toBe("Zug");
     expect(tile.getAttribute("style")).toBe("width:100%;height:130px;box-sizing:border-box");
+  });
+
+  it("replaces every failed image with a Stoke tile and leaves loaded and pending images alone", () => {
+    const doc = new DOMParser().parseFromString('<img alt="A" src="stoke-remote:a"><img alt="B" width="24" height="24" src="stoke-att:b"><img alt="C" src="stoke-att:c"><img alt="D" src="stoke-att:d">', "text/html");
+    [...doc.images].forEach((image, index) => Object.defineProperties(image, {
+      complete: { value: index !== 3 }, naturalWidth: { value: index === 2 ? 150 : 0 },
+    }));
+    expect(replaceFailedImages(doc, false)).toBe(true);
+    expect([...doc.querySelectorAll("[data-stoke-placeholder]")].map((tile) => tile.getAttribute("aria-label")))
+      .toEqual(["Bild nicht verfügbar: A", "Bild nicht verfügbar: B"]);
+    expect(doc.querySelector(".stoke-small")?.textContent).toBe("B");
+    expect([...doc.images].map((image) => image.alt)).toEqual(["C", "D"]);
   });
 
   it("keeps the sanitiser's sizing inside mail with its own layout", () => {

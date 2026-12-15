@@ -4,6 +4,7 @@
 //! region when `eu_only` is set, and carries only what [`MailForAi`] holds. The crate has no
 //! Keychain code: the caller passes the key per client.
 
+mod assisted;
 mod client;
 mod error;
 pub mod heuristics;
@@ -12,6 +13,7 @@ mod prompts;
 mod text;
 mod types;
 
+pub use assisted::{MailReview, REVIEW_BATCH_SIZE, ReviewDisposition};
 pub use client::{Client, ClientConfig, EU_BASE_URL, Endpoints, GLOBAL_BASE_URL};
 pub use error::{AiError, Result};
 pub use heuristics::HeuristicInput;

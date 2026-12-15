@@ -26,7 +26,7 @@ export interface UiState {
   settingsSection: SettingsSection;
   /** Rule or account being edited in settings. */
   editing: { kind: "rule" | "account"; id: Id | "new" } | null;
-  compose: { draftId: Id } | null;
+  compose: { draftId: Id; startAi?: boolean } | null;
   /** Account whose password the user is asked for (state needsPassword). */
   passwordFor: Id | null;
   paletteOpen: boolean;

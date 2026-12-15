@@ -20,6 +20,7 @@ import {
 } from "@phosphor-icons/react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
+import { useContextMenu } from "../../components/ContextMenu";
 import { Menu, MenuItem, MenuLabel } from "../../components/Menu";
 import { Button, cn, EmptyState, IconButton } from "../../components/ui";
 import { api, errorMessage, type Folder, type Id, type MessageDetail, type ThreadSummary } from "../../lib/api";
@@ -33,6 +34,7 @@ import { cancelDraftSend, openDraft, openReplyCompose } from "../compose/openCom
 import { displayHost } from "./prepareMail";
 import { CollapsedMessage, DraftRow, MessageView } from "./MessageView";
 import type { LinkTarget } from "./MailFrame";
+import { threadContext } from "./threadContext";
 
 export function snoozeOptions(now = new Date()): { label: string; until: number }[] {
   const at = (days: number, hour: number) => {
@@ -85,6 +87,8 @@ function SnoozeMenu({ onSnooze }: { onSnooze: (until: number) => void }) {
 }
 
 function Toolbar({ thread, messages }: { thread: ThreadSummary | undefined; messages: MessageDetail[] | undefined }) {
+  const openContext = useContextMenu();
+  const { data: folders = [] } = useFolders();
   const latest = latestReal(messages);
   const ids = () => actionTargets();
   const unsubscribe = useMutation({
@@ -98,7 +102,9 @@ function Toolbar({ thread, messages }: { thread: ThreadSummary | undefined; mess
   const disabled = !thread;
 
   return (
-    <div data-tauri-drag-region className="flex h-16 shrink-0 items-center gap-1.5 px-3.5">
+    <div data-tauri-drag-region className="flex h-16 shrink-0 items-center gap-1.5 px-3.5" onContextMenu={(event) => {
+      if (thread) openContext(event, threadContext(thread, [thread.id], thread.accountId, folders, folders.find((folder) => folder.id === latest?.folderId)?.role, latest?.folderId ?? null));
+    }}>
       <IconButton
         icon={ArchiveIcon}
         label="Archivieren (E)"
@@ -133,6 +139,9 @@ function Toolbar({ thread, messages }: { thread: ThreadSummary | undefined; mess
         onClick={() => latest && void openReplyCompose("reply", latest.id)}
       />
       <Menu align="end" width={240} trigger={(p) => <IconButton icon={DotsThreeIcon} label="Mehr" disabled={!thread} {...p} />}>
+        <MenuItem icon={PencilSimpleIcon} disabled={!latest} onSelect={() => latest && void openReplyCompose("reply", latest.id, true)}>
+          Antwort mit KI entwerfen
+        </MenuItem>
         <MenuItem icon={ArrowBendDoubleUpLeftIcon} hint="A" onSelect={() => latest && void openReplyCompose("replyAll", latest.id)}>
           Allen antworten
         </MenuItem>

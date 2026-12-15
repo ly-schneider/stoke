@@ -19,6 +19,7 @@ export const ThreadRow = memo(function ThreadRow({
   mode,
   selfEmails,
   onClick,
+  onContextMenu,
 }: {
   thread: ThreadSummary;
   active: boolean;
@@ -27,6 +28,7 @@ export const ThreadRow = memo(function ThreadRow({
   mode: RowMode;
   selfEmails: Set<string>;
   onClick: (e: React.MouseEvent) => void;
+  onContextMenu: (e: React.MouseEvent) => void;
 }) {
   const others = mode === "outgoing" ? recipients(t, selfEmails) : [];
   const person = mode === "outgoing" ? (others[0] ?? t.sender) : t.sender;
@@ -42,10 +44,12 @@ export const ThreadRow = memo(function ThreadRow({
       role="option"
       aria-selected={active || selected}
       data-thread-id={t.id}
+      tabIndex={active ? 0 : -1}
       onMouseDown={(e) => {
         if (e.shiftKey || e.metaKey) e.preventDefault();
       }}
       onClick={onClick}
+      onContextMenu={onContextMenu}
       className={cn(
         "flex h-[84px] gap-3 rounded-row p-3 transition-colors",
         active || selected ? "bg-raised" : "hover:bg-raised/45",

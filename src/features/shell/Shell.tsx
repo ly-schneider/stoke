@@ -1,6 +1,9 @@
+import { ArrowsClockwiseIcon, GearSixIcon, MagnifyingGlassIcon, NotePencilIcon, PencilSimpleIcon } from "@phosphor-icons/react";
 import { lazy, Suspense, useEffect } from "react";
+import { ContextMenus } from "../../components/ContextMenu";
 import { Toasts } from "../../components/Overlay";
-import { ui, useUi } from "../../lib/store";
+import { api, errorMessage } from "../../lib/api";
+import { toast, ui, useUi } from "../../lib/store";
 import { openNewCompose } from "../compose/openCompose";
 import { Compose } from "../compose/Compose";
 import { handleContactsKey } from "../contacts/hotkeys";
@@ -28,9 +31,10 @@ function useGlobalKeys() {
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key;
 
-      if (mod && key.toLowerCase() === "k") {
+      if (mod && !e.shiftKey && !s.compose && s.passwordFor === null && (key.toLowerCase() === "k" || key.toLowerCase() === "f")) {
+        if (!s.paletteOpen && document.querySelector('[role="menu"], [role="dialog"]')) return;
         e.preventDefault();
-        if (!s.compose) ui.set({ paletteOpen: !s.paletteOpen });
+        ui.set({ paletteOpen: !s.paletteOpen });
         return;
       }
       if (s.compose || s.paletteOpen || s.passwordFor !== null || isTypingTarget(e.target)) return;
@@ -41,9 +45,10 @@ function useGlobalKeys() {
         ui.set({ screen: "settings" });
         return;
       }
-      if (!mod && !e.altKey && (key === "n" || key === "N")) {
+      if (!e.altKey && key.toLowerCase() === "n") {
         e.preventDefault();
-        void openNewCompose();
+        if (mod && e.shiftKey) void api.syncNow(null).catch((err) => toast(errorMessage(err), { tone: "danger" }));
+        else void openNewCompose();
         return;
       }
 
@@ -82,6 +87,14 @@ export function Shell() {
   const list = widths("list");
 
   return (
+    <ContextMenus fallback={() => compose || paletteOpen || ui.get().passwordFor !== null ? [] : [[
+      { label: "Neue Nachricht", icon: NotePencilIcon, hint: "N", run: () => void openNewCompose() },
+      { label: "Entwurf mit KI", icon: PencilSimpleIcon, run: () => void openNewCompose({ startAi: true }) },
+      { label: "Suchen", icon: MagnifyingGlassIcon, hint: "⌘K", run: () => ui.set({ paletteOpen: true }) },
+    ], [
+      { label: "Alle Konten aktualisieren", icon: ArrowsClockwiseIcon, run: () => void api.syncNow(null).catch((err) => toast(errorMessage(err), { tone: "danger" })) },
+      { label: "Einstellungen", icon: GearSixIcon, hint: "⌘,", run: () => ui.set({ screen: "settings" }) },
+    ]]}>
     <div className="flex h-full gap-2 bg-window p-2">
       <DragRegions navigationWidth={navigation.width} />
       <Sidebar width={navigation.width} />
@@ -99,10 +112,11 @@ export function Shell() {
         } />}
         {screen === "settings" && <SettingsScreen />}
       </Suspense>
-      {compose && <Compose key={compose.draftId} draftId={compose.draftId} />}
+      {compose && <Compose key={compose.draftId} draftId={compose.draftId} startAi={compose.startAi} />}
       {paletteOpen && <CommandPalette />}
       <PasswordPrompt />
       <Toasts />
     </div>
+    </ContextMenus>
   );
 }

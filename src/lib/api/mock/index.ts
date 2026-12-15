@@ -989,6 +989,39 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       return rewrite(request);
     },
 
+    async aiWriteDraft(draftId, brief) {
+      const draft = s.drafts.get(draftId);
+      if (!draft) throw new ApiError("Entwurf nicht gefunden.");
+      if (!s.settings.ai.enabled || !s.settings.ai.writingHelp) throw new ApiError("Die Schreibhilfe ist ausgeschaltet.");
+      return brief.trim() ? `Guten Tag\n\n${brief.trim()}\n\nFreundliche Grüsse` : "Vielen Dank für deine Nachricht.";
+    },
+
+    async aiReviewInbox(accountId, cursor) {
+      if (!s.settings.ai.enabled) throw new ApiError("Aktiviere die eingebaute KI unter KI & Claude.");
+      const all = threadsInView({ kind: "unified", role: "inbox" }).filter((thread) => thread.accountId === accountId);
+      const start = Number(cursor ?? 0);
+      const page = all.slice(start, start + 12);
+      return {
+        rows: page.map((thread) => {
+          const candidate = thread.category === "newsletter" && !thread.important && !thread.starred && !thread.hasAttachments && thread.messageCount === 1;
+          return {
+            thread,
+            snapshot: [...s.messages.values()].filter((m) => m.threadId === thread.id).map((m) => [m.id, m.folderId, m.starred, thread.important]),
+            review: { disposition: candidate ? "trashCandidate" : "keep", important: thread.important, category: thread.category, reason: candidate ? "Rundmail ohne offene Aufgabe." : "Für die Ablage aufbewahren." },
+          };
+        }),
+        nextCursor: start + page.length < all.length ? String(start + page.length) : null,
+        total: all.length,
+      };
+    },
+
+    async aiApplyInboxAction(threadId, snapshot, action) {
+      const important = s.threads.get(threadId)?.important ?? false;
+      const current = [...s.messages.values()].filter((m) => m.threadId === threadId).map((m) => [m.id, m.folderId, m.starred, important]);
+      if (JSON.stringify(snapshot) !== JSON.stringify(current)) throw new ApiError("Diese Unterhaltung hat sich geändert.");
+      return impl.threadsAction([threadId], action);
+    },
+
     async rulesList() {
       return s.rules;
     },

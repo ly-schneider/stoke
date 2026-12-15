@@ -29,7 +29,6 @@ export async function replyToOpen(mode: Exclude<ComposeMode, "new">) {
   if (latest) await openReplyCompose(mode, latest.id);
 }
 
-/** Single-key shortcuts for the mailbox. Returns true when the key was handled. */
 export function handleMailKey(e: KeyboardEvent): boolean {
   const mod = e.metaKey || e.ctrlKey;
   const key = e.key;
@@ -37,8 +36,17 @@ export function handleMailKey(e: KeyboardEvent): boolean {
   const open = ui.get().openThreadId;
   const thread = open !== null ? findCachedThread(open) : undefined;
 
-  if (mod && key.toLowerCase() === "a") {
-    ui.set({ selection: getVisibleOrder() });
+  const lower = key.toLowerCase();
+  if (mod && !e.altKey && lower === "a" && !e.shiftKey) {
+    if (e.metaKey && e.ctrlKey) void runThreadAction(targets, { kind: "archive" });
+    else ui.set({ selection: getVisibleOrder() });
+    return true;
+  }
+  if (mod && !e.altKey) {
+    if (lower === "r") void replyToOpen(e.shiftKey ? "replyAll" : "reply");
+    else if (lower === "f" && e.shiftKey) void replyToOpen("forward");
+    else if (lower === "u" && e.shiftKey) void runThreadAction(targets, { kind: thread?.unread ? "markRead" : "markUnread" }, { toast: false });
+    else return false;
     return true;
   }
   if (mod || e.altKey) return false;

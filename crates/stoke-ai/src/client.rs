@@ -213,13 +213,13 @@ impl Client {
         }
     }
 
-    async fn chat(
+    pub(crate) async fn chat(
         &self,
         system: &str,
         user: &str,
         max_tokens: u32,
         temperature: f64,
-        schema: Option<Value>,
+        schema: Option<(&str, Value)>,
     ) -> Result<(String, Usage)> {
         let haiku_vertex_eu = self.cfg.eu_only
             && matches!(
@@ -249,12 +249,12 @@ impl Client {
         if !haiku_vertex_eu {
             body["temperature"] = json!(temperature);
         }
-        if let (Some(schema), Some(map)) = (schema, body.as_object_mut()) {
+        if let (Some((name, schema)), Some(map)) = (schema, body.as_object_mut()) {
             map.insert(
                 "response_format".into(),
                 json!({
                     "type": "json_schema",
-                    "json_schema": { "name": "mail_classification", "strict": true, "schema": schema }
+                    "json_schema": { "name": name, "strict": true, "schema": schema }
                 }),
             );
         }
@@ -296,7 +296,7 @@ impl Client {
                 &prompts::classify_user_message(mail),
                 150,
                 0.0,
-                Some(prompts::classification_schema()),
+                Some(("mail_classification", prompts::classification_schema())),
             )
             .await?;
         let parsed: ModelClassification =

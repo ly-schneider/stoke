@@ -47,6 +47,43 @@ async fn one_server(resp: Resp) -> (Server, Client) {
 }
 
 #[tokio::test]
+async fn inbox_review_requires_the_assigned_message_numbers() {
+    let review = json!({"disposition": "keep", "important": true, "category": "receipt", "reason": "Für die Ablage."});
+    let item = |message| json!({"message": message, "review": review});
+    let valid = json!({"items": [item(1), item(2)]});
+    let reversed = json!({"items": [item(2), item(1)]});
+    let eu = Server::sequence(vec![
+        chat_ok(&valid.to_string()),
+        chat_ok(&reversed.to_string()),
+    ])
+    .await;
+    let global = Server::sequence(vec![chat_ok("{}")]).await;
+    let c = client(&eu.url, &global.url, true);
+    let mails = [mail("Erster Inhalt"), mail("Zweiter Inhalt")];
+
+    let (reviews, _) = c.review_mail(&mails).await.unwrap();
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(reviews[0].category, Category::Receipt);
+    assert!(matches!(
+        c.review_mail(&mails).await,
+        Err(AiError::InvalidResponse)
+    ));
+    assert_eq!(global.count(), 0);
+    let request = eu.requests()[0].json();
+    assert_eq!(
+        request["provider"],
+        json!({ "zdr": true, "data_collection": "deny" })
+    );
+    assert_eq!(
+        request["response_format"]["json_schema"]["name"],
+        "inbox_review"
+    );
+    let user = request["messages"][1]["content"].as_str().unwrap();
+    assert!(user.contains("Message 1\n<mail>"));
+    assert!(user.contains("Message 2\n<mail>"));
+}
+
+#[tokio::test]
 async fn classify_sends_exactly_the_allowed_request_to_the_eu_region() {
     let eu = Server::sequence(vec![chat_ok(&classification("newsletter", false))]).await;
     let global = Server::sequence(vec![chat_ok("{}")]).await;

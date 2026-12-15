@@ -83,6 +83,8 @@ export function hostOf(href: string): string | null {
 
 function css(light: boolean): string {
   const t = tokens();
+  const placeholderFill = light ? `color-mix(in srgb, ${t.inverse} 8%, #fff)` : t.raised;
+  const placeholderInk = light ? `color-mix(in srgb, ${t.inverse} 70%, #fff)` : t.tertiary;
   const fonts = `
 @font-face{font-family:"Figtree Variable";font-style:normal;font-display:swap;font-weight:300 900;src:url(${figtreeLatin}) format("woff2-variations");unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
 @font-face{font-family:"Figtree Variable";font-style:normal;font-display:swap;font-weight:300 900;src:url(${figtreeLatinExt}) format("woff2-variations");unicode-range:U+0100-02BA,U+02BD-02C5,U+02C7-02CC,U+02CE-02D7,U+02DD-02FF,U+0304,U+0308,U+0329,U+1D00-1DBF,U+1E00-1E9F,U+1EF2-1EFF,U+2020,U+20A0-20AB,U+20AD-20C0,U+2113,U+2C60-2C7F,U+A720-A7FF}`;
@@ -92,13 +94,13 @@ html,body{margin:0;padding:0}
 body{-webkit-font-smoothing:antialiased;overflow-wrap:anywhere;overflow:hidden}
 img{max-width:100%;height:auto}
 table{max-width:100%}
-[data-stoke-placeholder]{display:inline-flex !important;flex-direction:column;align-items:center;justify-content:center;gap:8px;vertical-align:top;border-radius:16px;background:${t.raised} !important;color:transparent !important;font-size:0 !important;line-height:0 !important;text-decoration:none !important}
-[data-stoke-placeholder]::before{content:"";width:18px;height:18px;flex:none;background:${iconUrl(IMAGE_ICON, t.tertiary)} center/contain no-repeat}
-[data-stoke-placeholder]::after{content:"Bild blockiert";font:500 12px/16px "Figtree Variable",system-ui,sans-serif;color:${t.tertiary}}
-[data-stoke-placeholder="missing"]::after{content:"Bild fehlt"}
+[data-stoke-placeholder]{display:inline-flex !important;flex-direction:column;align-items:center;justify-content:center;gap:7px;vertical-align:top;max-width:100%;min-height:1lh;overflow:hidden;border-radius:12px;background:${placeholderFill} !important;color:transparent !important;font-size:0 !important;line-height:0 !important;text-decoration:none !important}
+[data-stoke-placeholder]::before{content:"";width:32px;height:32px;flex:none;border-radius:50%;background:${iconUrl(IMAGE_ICON, light ? "#615f59" : t.tertiary)} center/16px no-repeat, ${light ? "#fff" : t.active}}
+[data-stoke-placeholder]::after{content:"Bild nicht geladen";font:500 12px/16px "Figtree Variable",system-ui,sans-serif;color:${placeholderInk}}
+[data-stoke-placeholder="missing"]::after{content:"Bild nicht verfügbar"}
 [data-stoke-placeholder].stoke-small{border-radius:6px}
 [data-stoke-placeholder].stoke-small::after{content:none}
-[data-stoke-placeholder].stoke-small::before{width:12px;height:12px}
+[data-stoke-placeholder].stoke-small::before{width:12px;height:12px;border-radius:0;background-color:transparent;background-size:contain}
 .stoke-link-hint{display:inline-flex;align-items:center;gap:6px;height:24px;padding:0 10px;margin-left:12px;border-radius:999px;background:${t.raised} !important;color:${t.tertiary} !important;font:500 12px/16px "Figtree Variable",system-ui,sans-serif;vertical-align:1px;white-space:nowrap;text-decoration:none !important}
 .stoke-link-hint::before{content:"";width:12px;height:12px;background:${iconUrl(LINK_ICON, t.tertiary)} center/contain no-repeat}`;
   if (light) {
@@ -124,6 +126,43 @@ img{border-radius:12px}
 .stoke-link-hint{font-weight:500}`;
 }
 
+function decoratePlaceholder(ph: HTMLElement, light: boolean) {
+  const { width, height } = placeholderSize(ph.getAttribute("style") ?? "");
+  const small = (width !== null && width < SMALL_IMAGE) || (height !== null && height < 48);
+  if (small) ph.classList.add("stoke-small");
+  else if (!light || width === null && height === null) {
+    const tile = height === null ? 112 : Math.round(Math.min(240, Math.max(88, height * 0.65)));
+    ph.setAttribute("style", `width:100%;height:${tile}px;box-sizing:border-box`);
+  }
+  const label = ph.getAttribute("data-stoke-placeholder") === "missing" ? "Bild nicht verfügbar" : "Bild nicht geladen";
+  const alt = ph.textContent?.trim();
+  ph.setAttribute("role", "img");
+  ph.setAttribute("aria-label", alt ? `${label}: ${alt}` : label);
+}
+
+export function replaceFailedImages(doc: Document, light: boolean): boolean {
+  let pending = false;
+  for (const img of [...doc.images]) {
+    if (!img.complete) {
+      pending = true;
+      continue;
+    }
+    if (img.naturalWidth) continue;
+    const slot = doc.createElement("span");
+    slot.dataset.stokePlaceholder = "missing";
+    slot.textContent = img.alt;
+    const { width, height } = placeholderSize(img.getAttribute("style") ?? "");
+    const size = [
+      ["width", width ?? (Number(img.getAttribute("width")) || null)],
+      ["height", height ?? (Number(img.getAttribute("height")) || null)],
+    ] as const;
+    for (const [property, value] of size) if (value !== null && value > 0) slot.style.setProperty(property, `${value}px`);
+    decoratePlaceholder(slot, light);
+    img.replaceWith(slot);
+  }
+  return pending;
+}
+
 /**
  * Turns sanitised mail HTML into a self-contained iframe document. The
  * sanitiser's markers (docs/architecture.md) drive the presentation:
@@ -145,21 +184,7 @@ export function prepareMailHtml(html: string): PreparedMail {
     link.setAttribute("data-stoke-href", href);
   }
 
-  for (const ph of doc.querySelectorAll<HTMLElement>("[data-stoke-placeholder]")) {
-    const { width, height } = placeholderSize(ph.getAttribute("style") ?? "");
-    const small = (width !== null && width < SMALL_IMAGE) || (height !== null && height < 48);
-    if (small) {
-      ph.classList.add("stoke-small");
-    } else if (!light) {
-      // In adopted mail the tile spans the text column, like the design, at a calmer height.
-      const tile = height === null ? 130 : Math.round(Math.min(260, Math.max(96, height * 0.65)));
-      ph.setAttribute("style", `width:100%;height:${tile}px;box-sizing:border-box`);
-    }
-    const label = ph.getAttribute("data-stoke-placeholder") === "missing" ? "Bild fehlt" : "Bild blockiert";
-    const alt = ph.textContent?.trim();
-    ph.setAttribute("role", "img");
-    ph.setAttribute("aria-label", alt ? `${label}: ${alt}` : label);
-  }
+  for (const ph of doc.querySelectorAll<HTMLElement>("[data-stoke-placeholder]")) decoratePlaceholder(ph, light);
 
   for (const a of doc.querySelectorAll<HTMLAnchorElement>('a[data-stoke-cleaned="true"][data-stoke-host]')) {
     const hint = doc.createElement("span");

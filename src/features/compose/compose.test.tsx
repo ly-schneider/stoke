@@ -15,6 +15,49 @@ async function openCompose() {
 }
 
 describe("compose", () => {
+  it("uses Cmd-K to link selected text and updates an existing link", async () => {
+    const { user, dialog } = await openCompose();
+    const body = within(dialog).getByRole("textbox", { name: "Nachricht" });
+    body.textContent = "Dokument ansehen";
+    const range = document.createRange();
+    range.selectNodeContents(body);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    fireEvent.keyDown(body, { key: "k", metaKey: true });
+    const url = within(dialog).getByLabelText("Link-Adresse");
+    expect(within(dialog).getByLabelText("Text")).toHaveValue("Dokument ansehen");
+    await user.type(url, "javascript:alert(1)");
+    await user.click(within(dialog).getByRole("button", { name: "Einfügen" }));
+    expect(within(dialog).getByRole("alert")).toBeInTheDocument();
+    await user.clear(url);
+    await user.type(url, "example.org/dokument");
+    await user.click(within(dialog).getByRole("button", { name: "Einfügen" }));
+    const anchor = within(body).getByRole("link", { name: "Dokument ansehen" });
+    expect(anchor).toHaveAttribute("href", "https://example.org/dokument");
+
+    range.selectNodeContents(anchor);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    fireEvent.keyDown(body, { key: "k", metaKey: true });
+    expect(within(dialog).getByLabelText("Link-Adresse")).toHaveValue("https://example.org/dokument");
+    await user.click(within(dialog).getByRole("button", { name: "Link entfernen" }));
+    expect(within(body).queryByRole("link")).not.toBeInTheDocument();
+    expect(body).toHaveTextContent("Dokument ansehen");
+  });
+
+  it("previews a built-in AI draft before changing the message", async () => {
+    const { user, dialog, mock } = await openCompose();
+    await user.click(within(dialog).getByRole("button", { name: "Entwurf mit KI" }));
+    await user.type(within(dialog).getByLabelText("Anweisungen für den Entwurf"), "Bitte um einen neuen Termin.");
+    await user.click(within(dialog).getByRole("button", { name: "Vorschlag erstellen" }));
+    expect(await within(dialog).findByText("Entwurfsvorschlag")).toBeInTheDocument();
+    const body = within(dialog).getByRole("textbox", { name: "Nachricht" });
+    expect(body.textContent).toBe("");
+    expect(within(dialog).getByRole("button", { name: /^Senden/ })).toBeDisabled();
+    await user.click(within(dialog).getByRole("button", { name: "Übernehmen" }));
+    expect(body).toHaveTextContent("Bitte um einen neuen Termin.");
+    await waitFor(() => expect([...mock.state.drafts.values()].some((draft) => draft.bodyHtml.includes("Bitte um einen neuen Termin."))).toBe(true));
+  });
   it("autosaves the draft after typing", async () => {
     const { user, dialog, mock } = await openCompose();
     expect(within(dialog).getByRole("heading", { name: "Neue Nachricht" })).toBeInTheDocument();

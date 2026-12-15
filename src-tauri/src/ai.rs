@@ -11,9 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use stoke_ai::{AiError, Client, ClientConfig, Endpoints, KeyCheck, MailForAi, ModelCatalog};
+use serde::Serialize;
+use stoke_ai::{
+    AiError, Client, ClientConfig, Endpoints, KeyCheck, MailForAi, MailReview, ModelCatalog,
+    REVIEW_BATCH_SIZE, ReviewDisposition,
+};
 use stoke_core::{
-    Address, AiModel, FolderRole, Id, MessageRecord, RewriteRequest, Settings, StokeEvent,
+    ActionResult, Address, AiModel, Category, FolderRole, Id, InboxReviewMessage,
+    InboxReviewSnapshot, MailboxView, MessageRecord, RewriteRequest, Settings, StokeEvent,
+    ThreadAction, ThreadFilter, ThreadQuery, ThreadSummary, UnifiedRole,
 };
 use stoke_privacy::{strip_invisible, visible_text};
 use stoke_sync::secrets::OPENROUTER_KEY;
@@ -26,6 +32,22 @@ pub const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 /// A thread is summarised when its messages together show at least this much text; shorter
 /// threads read faster than a summary.
 pub const SUMMARY_MIN_CHARS: usize = 1_200;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxReviewRow {
+    thread: ThreadSummary,
+    snapshot: InboxReviewSnapshot,
+    review: MailReview,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxReviewPage {
+    rows: Vec<InboxReviewRow>,
+    next_cursor: Option<String>,
+    total: i64,
+}
 
 /// Where the client talks to; tests point it at a local server.
 #[derive(Debug, Clone)]
@@ -240,6 +262,174 @@ impl Core {
                 Err(e.into())
             }
         }
+    }
+
+    pub fn ai_write_draft(&self, draft_id: Id, brief: &str) -> AppResult<String> {
+        let settings = self.settings_get()?;
+        if !settings.ai.enabled || !settings.ai.writing_help {
+            return Err(AppError::invalid(
+                "Aktiviere die Schreibhilfe unter KI & Claude.",
+            ));
+        }
+        let draft = self.store.draft_get(draft_id)?;
+        if draft.send_at.is_some() {
+            return Err(AppError::invalid(
+                "Nimm die geplante Nachricht zuerst zurück.",
+            ));
+        }
+        let source = if let Some(id) = draft.source_message_id {
+            let message = self.store.message_get(id)?;
+            if !message.body_fetched {
+                self.fetch_bodies_later(vec![(message.id, message.account_id)]);
+                return Err(AppError::invalid(
+                    "Die ursprüngliche Nachricht wird noch geladen.",
+                ));
+            }
+            Some(mail_for_ai(
+                &message.from,
+                &message.subject,
+                visible_body(&message),
+            ))
+        } else {
+            None
+        };
+        let client = self
+            .ai_client(&settings)?
+            .ok_or_else(|| AppError::invalid("Der OpenRouter-Schlüssel fehlt."))?;
+        let result = tauri::async_runtime::block_on(client.write_draft(brief, source.as_ref()));
+        let draft = result.inspect_err(|error| self.note_ai_error(error))?;
+        self.store.ai_usage_add(0, draft.usage.cost_usd)?;
+        Ok(draft.text)
+    }
+
+    pub fn ai_review_inbox(
+        &self,
+        account_id: Id,
+        cursor: Option<String>,
+    ) -> AppResult<InboxReviewPage> {
+        let settings = self.settings_get()?;
+        if !settings.ai.enabled {
+            return Err(AppError::invalid(
+                "Aktiviere die eingebaute KI unter KI & Claude.",
+            ));
+        }
+        self.store.account_get(account_id)?;
+        let client = self
+            .ai_client(&settings)?
+            .ok_or_else(|| AppError::invalid("Der OpenRouter-Schlüssel fehlt."))?;
+        let page = self.store.threads_list_scoped(
+            &ThreadQuery {
+                view: MailboxView::Unified {
+                    role: UnifiedRole::Inbox,
+                },
+                filter: ThreadFilter::All,
+                limit: REVIEW_BATCH_SIZE as u32,
+                cursor,
+            },
+            &[account_id],
+        )?;
+        let mut rows = Vec::new();
+        let mut ready = Vec::new();
+        let mut missing = Vec::new();
+        for thread in page.threads {
+            let snapshot = self.store.inbox_review_snapshot(thread.id)?;
+            let records = self.store.thread_get(thread.id)?;
+            let latest = records
+                .iter()
+                .rev()
+                .find(|m| !m.flags.draft && m.folder_role == FolderRole::Inbox);
+            let protected = snapshot.len() != 1
+                || thread.important
+                || thread.starred
+                || thread.has_attachments
+                || matches!(thread.category, Category::Receipt | Category::Person);
+            let unavailable = MailReview {
+                disposition: ReviewDisposition::Review,
+                important: thread.important,
+                category: thread.category,
+                reason: "Nachrichtentext hier noch nicht verfügbar.".into(),
+            };
+            if let Some(message) = latest {
+                if message.body_fetched {
+                    let text = visible_body(message);
+                    if !text.trim().is_empty() {
+                        ready.push((
+                            rows.len(),
+                            protected,
+                            mail_for_ai(&message.from, &message.subject, text),
+                        ));
+                    }
+                } else {
+                    missing.push((message.id, message.account_id));
+                }
+            }
+            rows.push(InboxReviewRow {
+                thread,
+                snapshot,
+                review: unavailable,
+            });
+        }
+        self.fetch_bodies_later(missing);
+        if !ready.is_empty() {
+            if self
+                .store
+                .ai_attempts_reserve(1, crate::triage::AI_DAILY_CAP)?
+                == 0
+            {
+                return Err(AppError::invalid("Das KI-Tageslimit ist erreicht."));
+            }
+            let mails: Vec<_> = ready.iter().map(|(_, _, mail)| mail.clone()).collect();
+            let result = tauri::async_runtime::block_on(client.review_mail(&mails));
+            let (reviews, usage) = result.inspect_err(|error| self.note_ai_error(error))?;
+            self.store.ai_usage_add(0, usage.cost_usd)?;
+            for ((index, protected, _), mut review) in ready.into_iter().zip(reviews) {
+                if review.disposition == ReviewDisposition::TrashCandidate
+                    && (protected || review.important || review.category != Category::Newsletter)
+                {
+                    review.disposition = ReviewDisposition::Review;
+                    review.reason = "Vor dem Löschen bitte persönlich prüfen.".into();
+                }
+                rows[index].review = review;
+            }
+        }
+        Ok(InboxReviewPage {
+            rows,
+            next_cursor: page.next_cursor,
+            total: page.total,
+        })
+    }
+
+    pub fn ai_apply_inbox_action(
+        &self,
+        thread_id: Id,
+        snapshot: &[InboxReviewMessage],
+        action: &ThreadAction,
+    ) -> AppResult<ActionResult> {
+        match action {
+            ThreadAction::Archive
+            | ThreadAction::Trash
+            | ThreadAction::SetImportant { value: true } => {}
+            ThreadAction::Move { folder_id }
+                if matches!(
+                    self.store.folder_get(*folder_id)?.role,
+                    FolderRole::Custom | FolderRole::Archive
+                ) => {}
+            _ => {
+                return Err(AppError::invalid(
+                    "Diese Aktion ist in der Posteingangsprüfung nicht verfügbar.",
+                ));
+            }
+        }
+        let outcome = self
+            .store
+            .apply_reviewed_thread_action(thread_id, snapshot, action)?;
+        if outcome.messages_changed > 0 {
+            self.mail_changed(outcome.account_ids.clone());
+        }
+        if !outcome.op_ids.is_empty() {
+            self.kick(&outcome.account_ids);
+        }
+        Ok(outcome.result())
     }
 
     /// When a thread is opened: summarise it once in the background if summaries are on and
