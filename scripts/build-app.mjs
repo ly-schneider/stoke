@@ -7,7 +7,6 @@ import {
   renameSync,
   rmSync,
   statSync,
-  symlinkSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -109,17 +108,13 @@ if (process.argv.includes("--dmg")) {
   mkdirSync(dmgDirectory, { recursive: true });
   const staging = mkdtempSync(join(dmgDirectory, ".stoke-"));
   try {
-    const contents = join(staging, "contents");
     const image = join(staging, dmgName);
-    mkdirSync(contents);
-    run("ditto", [appPath, join(contents, "Stoke.app")]);
-    symlinkSync("/Applications", join(contents, "Applications"));
-    run("hdiutil", [
-      "create",
-      "-volname", "Stoke",
-      "-format", "UDZO",
-      "-fs", "HFS+",
-      "-srcfolder", contents,
+    run("uvx", [
+      "--from", "dmgbuild==2.0.0", "dmgbuild",
+      "--settings", join(root, "scripts", "dmg-settings.py"),
+      "-D", `app=${appPath}`,
+      "-D", `background=${join(root, "design", "brand", "dmg-background.png")}`,
+      "Stoke",
       image,
     ]);
     run("hdiutil", ["verify", image]);

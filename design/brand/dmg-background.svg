@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="620" height="350" viewBox="0 0 620 350">
+  <rect width="620" height="350" fill="#191919"/>
+  <image href="wordmark.svg" x="257" y="37" width="106" height="37"/>
+  <text x="310" y="106" text-anchor="middle" font-family="Figtree, Helvetica Neue, sans-serif" font-size="15" fill="#C5C3BE">Zieh Stoke in den Ordner Programme.</text>
+  <rect x="106" y="148" width="124" height="114" rx="20" fill="#242423"/>
+  <rect x="390" y="148" width="124" height="114" rx="20" fill="#242423"/>
+  <path d="M286 204h46m-10-10 10 10-10 10" fill="none" stroke="#A9A7A1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
