@@ -1,5 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, statSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -70,14 +79,8 @@ run("pnpm", [
   "src-tauri/tauri.bundle.conf.json",
 ]);
 
-const appPath = join(
-  targetDirectory,
-  hostTriple,
-  "release",
-  "bundle",
-  "macos",
-  "Stoke.app",
-);
+const bundleDirectory = join(targetDirectory, hostTriple, "release", "bundle");
+const appPath = join(bundleDirectory, "macos", "Stoke.app");
 const bundledCli = join(appPath, "Contents", "MacOS", "stoke");
 
 if (!statSync(bundledCli, { throwIfNoEntry: false })?.isFile()) {
@@ -89,3 +92,40 @@ run("codesign", ["--force", "--deep", "--sign", "-", "--options", "runtime", app
 run(bundledCli, ["--help"]);
 run("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath]);
 console.log(`Verified local app bundle: ${appPath}`);
+
+if (process.argv.includes("--dmg")) {
+  const version = output("plutil", [
+    "-extract",
+    "CFBundleShortVersionString",
+    "raw",
+    "-o",
+    "-",
+    join(appPath, "Contents", "Info.plist"),
+  ]).trim();
+  const architecture = hostTriple === "aarch64-apple-darwin" ? "arm64" : "x64";
+  const dmgDirectory = join(bundleDirectory, "dmg");
+  const dmgName = `Stoke-${version}-${architecture}.dmg`;
+  const dmgPath = join(dmgDirectory, dmgName);
+  mkdirSync(dmgDirectory, { recursive: true });
+  const staging = mkdtempSync(join(dmgDirectory, ".stoke-"));
+  try {
+    const contents = join(staging, "contents");
+    const image = join(staging, dmgName);
+    mkdirSync(contents);
+    run("ditto", [appPath, join(contents, "Stoke.app")]);
+    symlinkSync("/Applications", join(contents, "Applications"));
+    run("hdiutil", [
+      "create",
+      "-volname", "Stoke",
+      "-format", "UDZO",
+      "-fs", "HFS+",
+      "-srcfolder", contents,
+      image,
+    ]);
+    run("hdiutil", ["verify", image]);
+    renameSync(image, dmgPath);
+    console.log(`Verified local disk image: ${dmgPath}`);
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
