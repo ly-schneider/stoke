@@ -9,6 +9,7 @@ import { handleMailKey } from "../mail/hotkeys";
 import { ThreadList } from "../mail/ThreadList";
 import { Reader } from "../mail/Reader";
 import { PasswordPrompt } from "./PasswordPrompt";
+import { PaneResize, usePaneWidths } from "./PaneResize";
 import { Sidebar } from "./Sidebar";
 
 const ContactsScreen = lazy(() => import("../contacts/ContactsScreen").then((module) => ({ default: module.ContactsScreen })));
@@ -62,11 +63,11 @@ function useGlobalKeys() {
 }
 
 /** Overlay title bar: Tauri draws the traffic lights; these strips let the window be dragged. */
-function DragRegions() {
+function DragRegions({ navigationWidth }: { navigationWidth: number }) {
   return (
     <>
       <div data-tauri-drag-region className="fixed inset-x-0 top-0 z-20 h-2" />
-      <div data-tauri-drag-region className="fixed top-0 left-0 z-20 h-[48px] w-[248px]" />
+      <div data-tauri-drag-region className="fixed top-0 left-0 z-20 h-[48px]" style={{ width: navigationWidth + 8 }} />
     </>
   );
 }
@@ -76,19 +77,26 @@ export function Shell() {
   const screen = useUi((s) => s.screen);
   const compose = useUi((s) => s.compose);
   const paletteOpen = useUi((s) => s.paletteOpen);
+  const widths = usePaneWidths(screen !== "settings");
+  const navigation = widths("navigation");
+  const list = widths("list");
 
   return (
     <div className="flex h-full gap-2 bg-window p-2">
-      <DragRegions />
-      <Sidebar />
+      <DragRegions navigationWidth={navigation.width} />
+      <Sidebar width={navigation.width} />
+      <PaneResize label="Breite der Navigation" controls="navigation" {...navigation} />
       {screen === "mail" && (
         <>
-          <ThreadList />
+          <ThreadList width={list.width} />
+          <PaneResize label="Breite der Nachrichtenliste" controls="thread-list-pane" {...list} />
           <Reader />
         </>
       )}
       <Suspense fallback={null}>
-        {screen === "contacts" && <ContactsScreen />}
+        {screen === "contacts" && <ContactsScreen listWidth={list.width} divider={
+          <PaneResize label="Breite der Kontaktliste" controls="contact-list-pane" {...list} />
+        } />}
         {screen === "settings" && <SettingsScreen />}
       </Suspense>
       {compose && <Compose key={compose.draftId} draftId={compose.draftId} />}

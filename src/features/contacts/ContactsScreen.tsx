@@ -47,7 +47,7 @@ type Item = { kind: "letter"; letter: string; first: boolean } | { kind: "contac
 
 export { handleContactsKey } from "./hotkeys";
 
-function ContactList() {
+function ContactList({ width }: { width: number }) {
   const filter = useUi((s) => s.contactFilter);
   const query = useUi((s) => s.contactQuery);
   const selected = useUi((s) => s.contactId);
@@ -109,7 +109,7 @@ function ContactList() {
   }, []);
 
   return (
-    <section className="flex w-[404px] shrink-0 flex-col overflow-hidden rounded-pane bg-pane" aria-label="Kontakte">
+    <section id="contact-list-pane" style={{ width }} className="flex shrink-0 flex-col overflow-hidden rounded-pane bg-pane" aria-label="Kontakte">
       <header data-tauri-drag-region className="flex h-[56px] shrink-0 items-center justify-between pt-5 pr-3.5 pl-5">
         <h1 data-tauri-drag-region className="flex items-baseline gap-2.5 text-display-m">
           Kontakte
@@ -569,10 +569,11 @@ function DetailPane() {
   );
 }
 
-export function ContactsScreen() {
+export function ContactsScreen({ listWidth, divider }: { listWidth: number; divider: React.ReactNode }) {
   return (
     <>
-      <ContactList />
+      <ContactList width={listWidth} />
+      {divider}
       <DetailPane />
     </>
   );

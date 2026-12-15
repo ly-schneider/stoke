@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { handleEvent } from "../../lib/query";
@@ -15,6 +15,28 @@ async function list() {
 const readerTitle = (name: string | RegExp) => screen.findByRole("heading", { level: 2, name });
 
 describe("mailbox", () => {
+  it("resizes the navigation by dragging and the list with the keyboard", async () => {
+    localStorage.removeItem("stoke.paneWidths");
+    const { unmount } = renderApp();
+    try {
+      const navigation = await screen.findByRole("separator", { name: "Breite der Navigation" });
+      const list = screen.getByRole("separator", { name: "Breite der Nachrichtenliste" });
+      Object.defineProperty(navigation, "setPointerCapture", { value: () => undefined });
+      fireEvent.pointerDown(navigation, { pointerId: 1, clientX: 240, button: 0 });
+      fireEvent.pointerMove(navigation, { pointerId: 1, clientX: 260 });
+      fireEvent.lostPointerCapture(navigation, { pointerId: 1 });
+      expect(screen.getByRole("navigation")).toHaveStyle({ width: "260px" });
+
+      const before = Number(list.getAttribute("aria-valuenow"));
+      fireEvent.keyDown(list, { key: "ArrowLeft" });
+      expect(list).toHaveAttribute("aria-valuenow", String(before - 8));
+      expect(JSON.parse(localStorage.getItem("stoke.paneWidths") ?? "{}")).toMatchObject({ navigation: 260, list: before - 8 });
+    } finally {
+      unmount();
+      localStorage.removeItem("stoke.paneWidths");
+    }
+  });
+
   it("shows the unified inbox with title count, date groups and unread dots", async () => {
     renderApp();
     const box = await list();

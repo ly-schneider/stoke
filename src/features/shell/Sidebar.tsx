@@ -208,7 +208,7 @@ const UNIFIED: { role: UnifiedRole; label: string; icon: Icon }[] = [
   { role: "sent", label: "Gesendet", icon: PaperPlaneTiltIcon },
 ];
 
-export function Sidebar() {
+export function Sidebar({ width }: { width: number }) {
   const { data: accounts = [] } = useAccounts();
   const { data: folders = [] } = useFolders();
   const screen = useUi((s) => s.screen);
@@ -229,7 +229,7 @@ export function Sidebar() {
   }, [folders]);
 
   return (
-    <nav className="flex w-[240px] shrink-0 flex-col px-2 pt-[42px] pb-0" aria-label="Navigation">
+    <nav id="navigation" style={{ width }} className="flex shrink-0 flex-col px-2 pt-[42px] pb-0" aria-label="Navigation">
       <button
         type="button"
         onClick={() => void openNewCompose()}

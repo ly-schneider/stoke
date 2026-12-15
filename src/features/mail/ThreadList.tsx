@@ -72,7 +72,7 @@ function SkeletonRows() {
   );
 }
 
-export function ThreadList() {
+export function ThreadList({ width }: { width: number }) {
   const view = useUi((s) => s.view);
   const filter = useUi((s) => s.filter);
   const openThreadId = useUi((s) => s.openThreadId);
@@ -203,7 +203,7 @@ export function ThreadList() {
   const [emptyTitle, emptyText] = EMPTY[role] ?? EMPTY.custom;
 
   return (
-    <section className="flex w-[404px] shrink-0 flex-col overflow-hidden rounded-pane bg-pane" aria-label={title}>
+    <section id="thread-list-pane" style={{ width }} className="flex shrink-0 flex-col overflow-hidden rounded-pane bg-pane" aria-label={title}>
       <header data-tauri-drag-region className="flex h-[56px] shrink-0 items-center justify-between pt-5 pr-3.5 pl-5">
         <h1 data-tauri-drag-region className="flex min-w-0 items-baseline gap-2.5 text-display-m">
           <span className="truncate">{title}</span>
