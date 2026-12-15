@@ -408,7 +408,7 @@ impl Client {
         let url = format!("{}/key", self.cfg.endpoints.eu);
         match self.send(|| self.request(Method::GET, url.clone())).await {
             Ok(r) if r.status.is_success() => EuAccess::Available,
-            // The same key just passed on the global API, so a refusal here is the plan.
+            // The key passed on the global API, so this refusal is specific to regional access.
             Ok(r) if matches!(r.status.as_u16(), 401 | 403) => EuAccess::Unavailable,
             _ => EuAccess::Unknown,
         }

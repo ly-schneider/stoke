@@ -155,7 +155,7 @@ function RegionChoice({
             Dieser Schlüssel erreicht die EU-Region nicht
           </div>
           <p className="mt-0.5 text-small text-ink-tertiary">
-            OpenRouter bietet die EU-Region nur im Business-Plan an. Solange nur die EU erlaubt ist, bleibt die eingebaute KI aus.
+            OpenRouter verlangt dafür Business oder Enterprise und einen für die EU freigegebenen Schlüssel. Bei einer Änderung kannst du den Zugang erneut prüfen.
           </p>
         </div>
       )}
@@ -171,6 +171,18 @@ function RegionChoice({
 
 function BuiltInAi({ s }: { s: Settings["ai"] }) {
   const update = useSettingsUpdate();
+  const check = useMutation({
+    mutationFn: () => api.settingsCheckOpenRouterKey(),
+    onSuccess: (next) => {
+      queryClient.setQueryData(keys.settings, next);
+      const ai = next.ai;
+      if (ai.apiKeyValid === false) toast("Der OpenRouter-Schlüssel ist ungültig.", { tone: "danger" });
+      else if (ai.euAvailable === true) toast("OpenRouter-Schlüssel gültig. EU-Zugang bestätigt.");
+      else if (ai.euAvailable === false) toast("OpenRouter-Schlüssel gültig. EU-Zugang nicht verfügbar.");
+      else if (ai.apiKeyValid === true) toast("OpenRouter-Schlüssel gültig.");
+    },
+    onError: (err) => toast(errorMessage(err), { tone: "danger" }),
+  });
   const { data: models = [] } = useAiModels(s);
   const model = models.find((m) => m.id === s.model);
   const on = (key: AiFeature) => s[key];
@@ -178,9 +190,14 @@ function BuiltInAi({ s }: { s: Settings["ai"] }) {
   const regionBlocked = s.euOnly && s.euAvailable === false;
   return (
     <Card className="flex flex-col">
-      <CardTitle title="Eingebaute KI" text="Sortiert neue Mails und hilft beim Schreiben." />
+      <CardTitle title="Eingebaute KI" text="Prüft deinen Posteingang und hilft beim Schreiben." />
       <div>
-        <div className="mt-5 mb-1.5 text-caption font-normal text-ink-tertiary">OpenRouter-Schlüssel</div>
+        <div className="mt-4 mb-1 flex items-center justify-between gap-2">
+          <span className="text-caption font-normal text-ink-tertiary">OpenRouter-Schlüssel</span>
+          {s.hasApiKey && <Button size="sm" variant="ghost" disabled={check.isPending} onClick={() => check.mutate()}>
+            {check.isPending ? "Prüft …" : "Zugang prüfen"}
+          </Button>}
+        </div>
         <KeyField hasKey={s.hasApiKey} hint={s.apiKeyHint} valid={s.apiKeyValid} />
         <div className="mt-[21px] mb-1.5 text-caption font-normal text-ink-tertiary">Modell</div>
         <Select aria-label="Modell" value={s.model} onChange={(e) => update.mutate({ ai: { model: e.target.value } })}>
@@ -192,7 +209,7 @@ function BuiltInAi({ s }: { s: Settings["ai"] }) {
           ))}
         </Select>
         <div className="mt-2 flex h-6 gap-1.5">
-          {model?.euHosted && (
+          {model?.euHosted && s.euOnly && s.euAvailable === true && (
             <Pill icon={CheckIcon} className="bg-pane!">
               EU-Region
             </Pill>
@@ -226,7 +243,7 @@ function BuiltInAi({ s }: { s: Settings["ai"] }) {
   );
 }
 
-function ClaudeMcp({ s }: { s: Settings["mcp"] }) {
+function McpSettings({ s }: { s: Settings["mcp"] }) {
   const update = useSettingsUpdate();
   const { data: accounts = [] } = useAccounts();
   const shared = accounts.filter((a) => a.mcpAccess !== "none").length;
@@ -235,12 +252,12 @@ function ClaudeMcp({ s }: { s: Settings["mcp"] }) {
   return (
     <Card className="flex flex-col">
       <CardTitle
-        title="Claude über MCP"
-        text="Läuft lokal auf deinem Mac."
+        title="MCP-Zugriff"
+        text="Für Codex, Claude und andere MCP-Clients. Der Server läuft lokal."
         aside={s.enabled ? s.connected ? <Pill tone="ok">Verbunden</Pill> : <Pill>Nicht verbunden</Pill> : <Pill>Aus</Pill>}
       />
       <div className="flex flex-1 flex-col">
-        <div className="mt-5 mb-1.5 text-caption font-normal text-ink-tertiary">Befehl für Claude</div>
+        <div className="mt-5 mb-1.5 text-caption font-normal text-ink-tertiary">MCP-Befehl</div>
         <div className="flex h-[42px] items-center rounded-row bg-pane pr-3 pl-3.5">
           <code title={s.command} className="min-w-0 flex-1 truncate pr-3 font-sans text-body text-ink-primary select-text">
             {shortCommand(s.command)}
@@ -338,33 +355,33 @@ export function AiSection() {
   const [all, setAll] = useState(false);
   const activityQuery = useActivity(all ? 100 : 20);
   const activity = activityQuery.data ?? [];
-  const fromClaude = all ? activity : activity.filter((e) => e.actor === "mcp").slice(0, 3);
+  const shownActivity = all ? activity : activity.filter((e) => e.actor === "mcp").slice(0, 3);
   if (!settings)
     return isError ? (
       <>
-        <SectionHeader title="KI & Claude" />
+        <SectionHeader title="KI" />
         <LoadError what="Die Einstellungen" error={error} onRetry={() => void refetch()} />
       </>
     ) : null;
   return (
     <>
-      <SectionHeader title="KI & Claude" text="Die eingebaute KI sortiert. Claude arbeitet über MCP mit deinen Mails." />
+      <SectionHeader title="KI" />
       <div className="mt-6 grid min-h-[596px] grid-cols-2 gap-4">
         <BuiltInAi s={settings.ai} />
-        <ClaudeMcp s={settings.mcp} />
+        <McpSettings s={settings.mcp} />
       </div>
       <div className="mt-[22px] mb-1 flex items-center">
-        <h2 className="flex-1 text-heading">{all ? "Alle Aktivität" : "Aktivität von Claude"}</h2>
+        <h2 className="flex-1 text-heading">{all ? "Alle Aktivität" : "MCP-Aktivität"}</h2>
         <button type="button" onClick={() => setAll((v) => !v)} className="text-small text-ink-secondary hover:text-ink-primary">
           {all ? "Weniger anzeigen" : "Alles anzeigen"}
         </button>
       </div>
       {activityQuery.isError ? (
         <LoadError what="Die Aktivität" error={activityQuery.error} onRetry={() => void activityQuery.refetch()} />
-      ) : fromClaude.length ? (
-        <ActivityList entries={fromClaude} />
+      ) : shownActivity.length ? (
+        <ActivityList entries={shownActivity} />
       ) : (
-        <p className="py-2 text-body text-ink-tertiary">Claude hat noch nichts geändert.</p>
+        <p className="py-2 text-body text-ink-tertiary">Über MCP wurden noch keine Änderungen vorgenommen.</p>
       )}
     </>
   );

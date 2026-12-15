@@ -15,16 +15,22 @@ async function inbox() {
 }
 
 describe("states of the real backend", () => {
-  it("explains a key without the EU region and offers the one way out", async () => {
+  it("explains why a valid key cannot run the inbox review in EU-only mode", async () => {
     const user = userEvent.setup();
     const { mock } = renderApp({}, (m) => {
       Object.assign(m.state.settings.ai, { euOnly: true, euAvailable: false, enabled: false });
     });
     await screen.findAllByText("Jonas Brunner");
-    await user.click(screen.getAllByRole("button", { name: "Einstellungen" })[0]);
+    await user.click(screen.getByRole("button", { name: "Posteingang prüfen" }));
+    const review = within(await screen.findByRole("dialog", { name: "Posteingang prüfen" }));
+    expect(review.getByText(/Für diesen Schlüssel ist der EU-Zugang gesperrt/)).toBeInTheDocument();
+    expect(review.getByRole("button", { name: "Prüfung starten" })).toBeDisabled();
+    await user.click(review.getByRole("button", { name: "KI-Einstellungen öffnen" }));
+    expect(await screen.findByRole("heading", { name: "KI" })).toBeInTheDocument();
     expect(await screen.findByText("Dieser Schlüssel erreicht die EU-Region nicht")).toBeInTheDocument();
-    expect(screen.getByText(/bleibt die eingebaute KI aus/)).toBeInTheDocument();
+    expect(screen.getByText(/Business oder Enterprise/)).toBeInTheDocument();
     expect(screen.queryByText("EU-Region")).not.toBeInTheDocument();
+    expect(screen.getByText("MCP-Zugriff")).toBeInTheDocument();
 
     await user.click(screen.getByRole("switch", { name: "Ausserhalb der EU erlauben" }));
     await waitFor(() => expect(mock.state.settings.ai.euOnly).toBe(false));
@@ -32,6 +38,23 @@ describe("states of the real backend", () => {
     expect(screen.getByRole("switch", { name: "Ausserhalb der EU erlauben" })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByText("Keine Speicherung gilt weiterhin.")).toBeInTheDocument();
     expect(mock.state.settings.ai.enabled).toBe(true);
+  });
+
+  it("can refresh EU access without re-entering the key or changing regions", async () => {
+    const user = userEvent.setup();
+    const { mock } = renderApp({}, (m) => {
+      Object.assign(m.state.settings.ai, { euOnly: true, euAvailable: false, enabled: false });
+      m.settingsCheckOpenRouterKey = async () => {
+        Object.assign(m.state.settings.ai, { euAvailable: true, enabled: true });
+        return await m.settingsGet();
+      };
+    });
+    await screen.findAllByText("Jonas Brunner");
+    await user.click(screen.getAllByRole("button", { name: "Einstellungen" })[0]);
+    await user.click(await screen.findByRole("button", { name: "Zugang prüfen" }));
+    expect(await screen.findByText("OpenRouter-Schlüssel gültig. EU-Zugang bestätigt.")).toBeInTheDocument();
+    expect(screen.queryByText("Dieser Schlüssel erreicht die EU-Region nicht")).not.toBeInTheDocument();
+    expect(mock.state.settings.ai.euOnly).toBe(true);
   });
 
   it("claims nothing about the region before the key was checked", async () => {

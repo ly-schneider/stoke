@@ -117,7 +117,7 @@ pub static TOOLS: &[ToolSpec] = &[
         Some(Read),
         NoParams,
         list_accounts,
-        "List the mail accounts Claude may see, with each account's access level (read: read only; triage: Claude may also organise its mail and write drafts), its unread count, and which kinds of tools the owner has allowed. Start here to get account ids."
+        "List the mail accounts available to this MCP client, with each account's access level (read: read only; triage: this client may also organise mail and write drafts), its unread count, and which kinds of tools the owner has allowed. Start here to get account ids."
     ),
     tool!(
         "list_folders",
@@ -167,7 +167,7 @@ pub static TOOLS: &[ToolSpec] = &[
         Some(Read),
         ListDrafts,
         list_drafts,
-        "List drafts, newest first, with subject, recipients and whether Claude or the owner wrote them. Optionally for one account; paginated with cursor (default 25, max 100)."
+        "List drafts, newest first, with subject, recipients and whether they were written through MCP or by the owner. Optionally for one account; paginated with cursor (default 25, max 100)."
     ),
     tool!(
         "get_draft",
@@ -337,7 +337,7 @@ pub static TOOLS: &[ToolSpec] = &[
         Some(Read),
         ListActivity,
         list_activity,
-        "List what Claude and the owner's rules changed, newest first, with ids for undo_activity and whether each was undone."
+        "List changes made by MCP clients and by the owner's rules, newest first, with ids for undo_activity and whether each was undone."
     ),
     tool!(
         "undo_activity",
@@ -347,7 +347,7 @@ pub static TOOLS: &[ToolSpec] = &[
         None,
         ActivityId,
         undo_activity,
-        "Undo one change from the activity log by its activityId: Stoke restores the state before it, except where something newer changed the same thing. Works for changes made by Claude and by rules."
+        "Undo one change from the activity log by its activityId: Stoke restores the state before it, except where something newer changed the same thing. Works for changes made through MCP and by rules."
     ),
 ];
 

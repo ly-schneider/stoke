@@ -317,6 +317,11 @@ pub async fn settings_update(core: Shared<'_>, patch: SettingsPatch) -> Result<S
 }
 
 #[tauri::command]
+pub async fn settings_check_open_router_key(core: Shared<'_>) -> Result<Settings, String> {
+    run(&core, Core::check_openrouter_key).await
+}
+
+#[tauri::command]
 pub async fn settings_set_open_router_key(
     core: Shared<'_>,
     key: Option<String>,

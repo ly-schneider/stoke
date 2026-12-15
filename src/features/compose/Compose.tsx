@@ -35,6 +35,7 @@ import {
   type RewriteStyle,
 } from "../../lib/api";
 import { formatBytes, futureTime } from "../../lib/format";
+import { aiAccessIssue } from "../../lib/aiAccess";
 import { invalidateMail, keys, queryClient, useAccounts, useSettings } from "../../lib/query";
 import { toast, ui } from "../../lib/store";
 import { MailFrame } from "../mail/MailFrame";
@@ -461,7 +462,8 @@ export function Compose({ draftId, startAi = false }: { draftId: Id; startAi?: b
   };
 
   const account = accounts.find((a) => a.id === accountId);
-  const writingHelp = settings ? settings.ai.enabled && settings.ai.writingHelp : true;
+  const writingIssue = settings ? aiAccessIssue(settings.ai) ?? (!settings.ai.writingHelp ? "Aktiviere die Schreibhilfe unter Einstellungen → KI." : null) : null;
+  const writingHelp = !!settings && !writingIssue;
   const writeWithAi = async () => {
     if (locked || rewriting || !draft || (!brief.trim() && draft.sourceMessageId === null)) return;
     setRewriting(true);
@@ -626,7 +628,7 @@ export function Compose({ draftId, startAi = false }: { draftId: Id; startAi?: b
           {draft?.origin === "mcp" && (
             <div className="mb-3.5 flex h-[38px] items-center gap-2.5 rounded-row bg-pane px-4 text-small text-ink-secondary">
               <PlugsConnectedIcon size={16} className="shrink-0" />
-              Von Claude über MCP vorbereitet. Gesendet wird erst, wenn du auf Senden drückst.
+              Über MCP vorbereitet. Gesendet wird erst, wenn du auf Senden drückst.
             </div>
           )}
           {showBrief && (
@@ -642,7 +644,7 @@ export function Compose({ draftId, startAi = false }: { draftId: Id; startAi?: b
                   disabled={locked || rewriting}
                   className="mt-2 block min-h-18 w-full resize-y rounded-row bg-raised px-3 py-2 text-body outline-none focus-visible:ring-1 focus-visible:ring-ink-tertiary"
                 />
-              ) : <p className="mt-2 text-small text-ink-secondary">Aktiviere die Schreibhilfe unter Einstellungen → KI & Claude.</p>}
+              ) : <p className="mt-2 text-small text-ink-secondary">{writingIssue ?? "KI-Einstellungen werden geladen …"}</p>}
               <div className="mt-3 flex gap-2">
                 {writingHelp && <Button variant="primary" disabled={locked || rewriting || !draft || (!brief.trim() && draft.sourceMessageId === null)} onClick={() => void writeWithAi()}>
                   {rewriting && <Spinner size={14} />}{rewriting ? "Entwurf wird erstellt …" : "Vorschlag erstellen"}

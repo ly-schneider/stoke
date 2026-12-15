@@ -9,14 +9,15 @@ const USAGE: &str = "\
 Usage: stoke <command>
 
 Commands:
-  mcp        Run the MCP server for Claude on stdin/stdout.
-  status     Show the database path and what Claude is allowed to do.
+  mcp        Run the MCP server on stdin/stdout.
+  status     Show the database path and MCP permissions.
   --version  Print the version.
 
 The database is ~/Library/Application Support/app.stokemail.desktop/stoke.db,
 or the path in the STOKE_DB environment variable.
 
-Add Stoke to Claude Code with:
+Add Stoke to an MCP client:
+  codex mcp add stoke -- stoke mcp
   claude mcp add stoke -- stoke mcp";
 
 fn main() -> ExitCode {
@@ -135,7 +136,7 @@ fn status() -> ExitCode {
         }
     };
 
-    println!("\nWhat Claude may do ({SETTINGS_PLACE}):");
+    println!("\nMCP permissions ({SETTINGS_PLACE}):");
     for p in Permission::ALL {
         println!("  {:<38} {}", p.label_de(), on_off(p.is_on(&settings)));
     }
@@ -147,9 +148,9 @@ fn status() -> ExitCode {
     }
     for a in &accounts {
         let note = match a.mcp_access {
-            McpAccess::None => "hidden from Claude",
-            McpAccess::Read => "Claude may read",
-            McpAccess::Triage => "Claude may read, organise and write drafts",
+            McpAccess::None => "hidden from MCP clients",
+            McpAccess::Read => "read over MCP",
+            McpAccess::Triage => "read, organise and write drafts over MCP",
         };
         println!(
             "  {} <{}>: {} ({note})",

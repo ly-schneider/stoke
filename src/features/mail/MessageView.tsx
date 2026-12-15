@@ -314,7 +314,7 @@ export function DraftRow({ m, draftId }: { m: MessageDetail; draftId: Id }) {
       </span>
       <div className="min-w-0 flex-1">
         <div className="text-body font-medium">
-          {draft?.origin === "mcp" ? "Entwurf von Claude" : "Entwurf"}
+          {draft?.origin === "mcp" ? "Entwurf über MCP" : "Entwurf"}
           {to && <span className="font-normal text-ink-secondary"> an {to}</span>}
         </div>
         <div className="truncate text-small text-ink-tertiary">

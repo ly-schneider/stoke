@@ -223,6 +223,7 @@ pub fn run() {
             commands::settings_get,
             commands::settings_update,
             commands::settings_set_open_router_key,
+            commands::settings_check_open_router_key,
             commands::activity_list,
             commands::activity_undo,
             commands::spark_import_preview,

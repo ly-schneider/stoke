@@ -12,7 +12,7 @@ const SECTIONS: { id: SettingsSection; label: string; icon: Icon }[] = [
   { id: "general", label: "Allgemein", icon: SlidersHorizontalIcon },
   { id: "privacy", label: "Privatsphäre", icon: ShieldIcon },
   { id: "rules", label: "Regeln", icon: LightningIcon },
-  { id: "ai", label: "KI & Claude", icon: CpuIcon },
+  { id: "ai", label: "KI", icon: CpuIcon },
   { id: "shortcuts", label: "Tastenkürzel", icon: KeyboardIcon },
 ];
 

@@ -152,9 +152,12 @@ impl Core {
         }
     }
 
-    pub(crate) fn remember_openrouter_key(&self, key: Option<&str>) {
-        *lock(&self.ai.key) = Some(key.map(str::to_owned));
+    pub(crate) fn remember_openrouter_key(&self, key: Option<&str>) -> AppResult<()> {
+        let mut cached = lock(&self.ai.key);
+        self.store.settings_set_api_key_valid(None)?;
+        *cached = Some(key.map(str::to_owned));
         self.ai.key_gen.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// A client for the current settings, `None` without a key. Fails closed like
@@ -176,6 +179,14 @@ impl Core {
         Client::new(key, cfg).map(Some)
     }
 
+    fn manual_ai_client(&self, settings: &Settings, missing_key: &str) -> AppResult<Client> {
+        if settings.ai.has_api_key && settings.ai.api_key_valid == Some(false) {
+            return Err(AiError::InvalidKey.into());
+        }
+        self.ai_client(settings)?
+            .ok_or_else(|| AppError::invalid(missing_key))
+    }
+
     /// Reacts to errors every AI call shares: an invalid key is stored as invalid.
     pub(crate) fn note_ai_error(&self, e: &AiError) {
         if matches!(e, AiError::InvalidKey) {
@@ -187,8 +198,9 @@ impl Core {
     }
 
     /// Checks the stored key against OpenRouter and stores validity and EU access separately.
-    /// When the check cannot be made, both stay unknown. Never falls back to another region.
+    /// A transient error preserves the last known EU access result.
     pub fn check_openrouter_key(&self) -> AppResult<Settings> {
+        let key_gen = self.ai.key_gen.load(Ordering::Relaxed);
         let Some(key) = self.openrouter_key() else {
             return self.settings_get();
         };
@@ -206,19 +218,30 @@ impl Core {
                 .await
                 .unwrap_or(Err(AiError::Timeout))
         });
-        match checked {
-            Ok(check) => {
-                self.store
-                    .settings_set_api_key_valid(Some(check.key_valid()))?;
-                self.store.settings_set_eu_available(check.eu_available())?;
-                if let KeyCheck::Valid { credit, .. } = check {
-                    tracing::info!(?credit, "openrouter key checked");
-                }
+        let check = checked?;
+        let eu = check.eu_available();
+        {
+            let cached = lock(&self.ai.key);
+            if key_gen != self.ai.key_gen.load(Ordering::Relaxed) {
+                drop(cached);
+                return self.settings_get();
             }
-            Err(e) => tracing::info!(error = %e, "openrouter key not checked"),
+            self.store
+                .settings_set_api_key_valid(Some(check.key_valid()))?;
+            if eu.is_some() || !check.key_valid() {
+                self.store.settings_set_eu_available(eu)?;
+            }
+        }
+        if let KeyCheck::Valid { credit, .. } = check {
+            tracing::info!(?credit, "openrouter key checked");
         }
         self.emit(StokeEvent::SettingsChanged);
         self.triage.wake();
+        if check.key_valid() && settings.ai.eu_only && eu.is_none() {
+            return Err(AppError::invalid(
+                "OpenRouter hat den EU-Zugang gerade nicht bestätigt.",
+            ));
+        }
         self.settings_get()
     }
 
@@ -248,9 +271,10 @@ impl Core {
         if !settings.ai.writing_help {
             return Err(AppError::invalid("Die Schreibhilfe ist ausgeschaltet."));
         }
-        let client = self.ai_client(&settings)?.ok_or_else(|| {
-            AppError::invalid("Für die Schreibhilfe fehlt der OpenRouter-Schlüssel.")
-        })?;
+        let client = self.manual_ai_client(
+            &settings,
+            "Für die Schreibhilfe fehlt der OpenRouter-Schlüssel.",
+        )?;
         let result = tauri::async_runtime::block_on(client.rewrite(request));
         match result {
             Ok(rewritten) => {
@@ -266,11 +290,15 @@ impl Core {
 
     pub fn ai_write_draft(&self, draft_id: Id, brief: &str) -> AppResult<String> {
         let settings = self.settings_get()?;
-        if !settings.ai.enabled || !settings.ai.writing_help {
+        if !settings.ai.writing_help {
             return Err(AppError::invalid(
-                "Aktiviere die Schreibhilfe unter KI & Claude.",
+                "Aktiviere die Schreibhilfe unter Einstellungen → KI.",
             ));
         }
+        let client = self.manual_ai_client(
+            &settings,
+            "Für die Schreibhilfe fehlt der OpenRouter-Schlüssel.",
+        )?;
         let draft = self.store.draft_get(draft_id)?;
         if draft.send_at.is_some() {
             return Err(AppError::invalid(
@@ -293,9 +321,6 @@ impl Core {
         } else {
             None
         };
-        let client = self
-            .ai_client(&settings)?
-            .ok_or_else(|| AppError::invalid("Der OpenRouter-Schlüssel fehlt."))?;
         let result = tauri::async_runtime::block_on(client.write_draft(brief, source.as_ref()));
         let draft = result.inspect_err(|error| self.note_ai_error(error))?;
         self.store.ai_usage_add(0, draft.usage.cost_usd)?;
@@ -308,15 +333,8 @@ impl Core {
         cursor: Option<String>,
     ) -> AppResult<InboxReviewPage> {
         let settings = self.settings_get()?;
-        if !settings.ai.enabled {
-            return Err(AppError::invalid(
-                "Aktiviere die eingebaute KI unter KI & Claude.",
-            ));
-        }
         self.store.account_get(account_id)?;
-        let client = self
-            .ai_client(&settings)?
-            .ok_or_else(|| AppError::invalid("Der OpenRouter-Schlüssel fehlt."))?;
+        let client = self.manual_ai_client(&settings, "Der OpenRouter-Schlüssel fehlt.")?;
         let page = self.store.threads_list_scoped(
             &ThreadQuery {
                 view: MailboxView::Unified {

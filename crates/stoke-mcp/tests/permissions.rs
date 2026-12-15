@@ -47,7 +47,7 @@ fn each_switch_off_refuses_exactly_its_tools() {
                     "{}: {msg}",
                     spec.name
                 );
-                assert!(msg.contains("Einstellungen > KI & Claude"), "{msg}");
+                assert!(msg.contains("Einstellungen > KI"), "{msg}");
             } else if spec.permission.is_some() {
                 assert!(
                     result.is_ok(),

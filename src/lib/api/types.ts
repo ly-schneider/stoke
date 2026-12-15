@@ -399,7 +399,7 @@ export interface AiSettings {
   apiKeyValid: boolean | null;
   /** Requests go only through OpenRouter's EU region and fail when that is not possible. Default true. */
   euOnly: boolean;
-  /** Whether the stored key may use the EU region (it needs an OpenRouter Business plan). Null when not checked yet. */
+  /** Whether the stored key may use the EU region. Null when not checked yet. */
   euAvailable: boolean | null;
   model: string;
   detectImportance: boolean;
@@ -420,7 +420,7 @@ export interface McpSettings {
   allowRules: boolean;
   /** True when an MCP client used the server in the last minutes. */
   connected: boolean;
-  /** The shell command to register with Claude, e.g. "stoke mcp". */
+  /** The shell command to register with an MCP client, e.g. "stoke mcp". */
   command: string;
 }
 
@@ -574,6 +574,7 @@ export interface StokeApi {
   settingsUpdate(patch: SettingsPatch): Promise<Settings>;
   /** Stores the key in the Keychain. Null removes it. */
   settingsSetOpenRouterKey(key: string | null): Promise<Settings>;
+  settingsCheckOpenRouterKey(): Promise<Settings>;
 
   /** Lists changes made by MCP and by rules. The user's own actions are not listed. */
   activityList(limit: number): Promise<ActivityEntry[]>;

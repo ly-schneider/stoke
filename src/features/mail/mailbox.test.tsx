@@ -80,7 +80,11 @@ describe("mailbox", () => {
 
   it("requires a selection before applying an AI inbox proposal", async () => {
     const user = userEvent.setup();
-    const { mock } = renderApp();
+    const { mock } = renderApp({}, (m) => {
+      Object.assign(m.state.settings.ai, {
+        detectImportance: false, categorize: false, summaries: false, writingHelp: false, enabled: false,
+      });
+    });
     const action = vi.spyOn(mock, "aiApplyInboxAction");
     await user.click(await screen.findByRole("button", { name: "Posteingang prüfen" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Posteingang prüfen" }));

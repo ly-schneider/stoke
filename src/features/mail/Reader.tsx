@@ -294,7 +294,7 @@ function DraftPreview({ draftId }: { draftId: Id }) {
         <div className="mx-auto max-w-[764px] px-14 pt-3.5 pb-10">
           <h2 className="text-display-m">{draft.subject || "(Kein Betreff)"}</h2>
           <p className="mt-2.5 text-body text-ink-secondary">
-            {draft.origin === "mcp" ? "Entwurf von Claude" : "Entwurf"}
+            {draft.origin === "mcp" ? "Entwurf über MCP" : "Entwurf"}
             {to ? ` an ${to}` : ", noch ohne Empfänger"} · {accounts.find((a) => a.id === draft.accountId)?.name}
             {draft.sendAt ? ` · wird ${futureTime(draft.sendAt)} gesendet` : ""}
           </p>

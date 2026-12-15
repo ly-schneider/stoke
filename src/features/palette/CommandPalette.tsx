@@ -108,7 +108,7 @@ function commands(): Entry[] {
     },
     { id: "contacts", section: "Befehle", label: "Kontakte", icon: AddressBookIcon, run: go(() => openScreen("contacts")) },
     { id: "settings", section: "Befehle", label: "Einstellungen", icon: GearSixIcon, hint: "⌘ ,", run: go(() => openScreen("settings")) },
-    { id: "ai", section: "Befehle", label: "KI & Claude", icon: CpuIcon, run: go(() => openSettings("ai")) },
+    { id: "ai", section: "Befehle", label: "KI", icon: CpuIcon, run: go(() => openSettings("ai")) },
     { id: "rules", section: "Befehle", label: "Regeln", icon: LightningIcon, run: go(() => openSettings("rules")) },
     { id: "accounts", section: "Befehle", label: "Konten", icon: UserIcon, run: go(() => openSettings("accounts")) },
     { id: "sync", section: "Befehle", label: "Jetzt abrufen", icon: ArrowClockwiseIcon, run: go(() => void api.syncNow(null)) },

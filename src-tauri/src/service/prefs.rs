@@ -65,11 +65,15 @@ impl Core {
             }
             None => self.secrets.delete(OPENROUTER_KEY)?,
         }
-        self.remember_openrouter_key(key);
-        // A new key has not been checked yet; a removed one has nothing to check.
-        self.store.settings_set_api_key_valid(None)?;
+        self.remember_openrouter_key(key)?;
         if key.is_some() {
-            return self.check_openrouter_key();
+            match self.check_openrouter_key() {
+                Ok(settings) => return Ok(settings),
+                Err(e @ (AppError::Ai(_) | AppError::Invalid(_))) => {
+                    tracing::info!(error = %e, "openrouter key check incomplete");
+                }
+                Err(e) => return Err(e),
+            }
         }
         self.emit(StokeEvent::SettingsChanged);
         self.triage.wake();

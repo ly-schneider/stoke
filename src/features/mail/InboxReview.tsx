@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { Modal } from "../../components/Overlay";
 import { Button, Pill, Spinner } from "../../components/ui";
 import { api, errorMessage, type Category, type Folder, type Id, type InboxReviewRow, type ThreadAction } from "../../lib/api";
+import { aiAccessIssue } from "../../lib/aiAccess";
 import { folderLabel } from "../../lib/mailActions";
 import { invalidateMail, useAccounts, useFolders, useSettings } from "../../lib/query";
-import { toast } from "../../lib/store";
+import { openSettings, toast } from "../../lib/store";
 
 const DETAILS = {
   trashCandidate: { name: "Kann weg", tone: "default" },
@@ -41,6 +42,7 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
   const { data: accounts = [] } = useAccounts();
   const { data: folders = [] } = useFolders();
   const { data: settings } = useSettings();
+  const accessIssue = settings ? aiAccessIssue(settings.ai) : null;
   const [picked, setPicked] = useState(initialAccount);
   const accountId = accounts.some((a) => a.id === picked) ? picked : accounts[0]?.id ?? null;
   const destinations = folders.filter((folder) => folder.accountId === accountId && (folder.role === "custom" || folder.role === "archive"));
@@ -59,7 +61,7 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
   useEffect(() => () => { stopped.current = true; }, []);
 
   const scan = async () => {
-    if (accountId === null || busy.current) return;
+    if (accountId === null || !settings || accessIssue || busy.current) return;
     busy.current = true;
     stopped.current = false;
     setRunning(true);
@@ -163,7 +165,10 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
       </label>
     </header>
     <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-4">
-      {!settings?.ai.enabled && <p className="rounded-row bg-pane p-3 text-small">Aktiviere die eingebaute KI unter Einstellungen → KI & Claude.</p>}
+      {accessIssue && <div role="status" className="flex flex-wrap items-center gap-3 rounded-row bg-pane p-3 text-small">
+        <p className="flex-1">{accessIssue}</p>
+        <Button size="sm" variant="soft" onClick={() => { onClose(); openSettings("ai"); }}>KI-Einstellungen öffnen</Button>
+      </div>}
       {error && <p role="alert" className="mb-3 rounded-row bg-danger-bg p-3 text-small text-danger">{error}</p>}
       {done && !rows.length && <p className="p-4 text-small text-ink-secondary">Der Posteingang ist leer.</p>}
       {rows.map((row) => {
@@ -206,7 +211,7 @@ export function InboxReview({ initialAccount, onClose }: { initialAccount: Id | 
     <footer className="flex shrink-0 flex-wrap items-center gap-2 px-6 pt-2 pb-5">
       <p className="mr-auto text-small text-ink-tertiary" aria-live="polite">{total !== null ? `${rows.length} von ${total} geprüft` : ""}</p>
       {running ? <Button onClick={() => { stopped.current = true; }}><Spinner size={14} /> Prüfung stoppen</Button> :
-        !done && <Button variant={rows.length ? "secondary" : "primary"} disabled={accountId === null || applying || !settings?.ai.enabled} onClick={() => void scan()}>
+        !done && <Button variant={rows.length ? "secondary" : "primary"} disabled={accountId === null || applying || !settings || !!accessIssue} onClick={() => void scan()}>
           {rows.length ? "Prüfung fortsetzen" : "Prüfung starten"}
         </Button>}
       {bulkSuggestions.length > 0 && <Button variant="soft" disabled={running || applying}

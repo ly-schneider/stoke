@@ -5,7 +5,7 @@ use stoke_core::{Account, Id, McpAccess, McpSettings, Store};
 use crate::error::ToolError;
 
 /// Where the owner finds the switches, as the app labels it.
-pub const SETTINGS_PLACE: &str = "Einstellungen > KI & Claude";
+pub const SETTINGS_PLACE: &str = "Einstellungen > KI";
 pub const ACCOUNTS_PLACE: &str = "Einstellungen > Konten";
 
 /// The global switches in the app's settings.
@@ -105,7 +105,7 @@ impl Access {
             return Ok(());
         }
         Err(ToolError::Denied(format!(
-            "The owner has not allowed Claude to {} in Stoke. They can turn on «{}» in the Stoke app under {SETTINGS_PLACE}.",
+            "The owner has not allowed this MCP client to {} in Stoke. They can turn on «{}» in the Stoke app under {SETTINGS_PLACE}.",
             p.activity(),
             p.label_de()
         )))
@@ -142,7 +142,7 @@ impl Access {
             return Ok(account);
         }
         Err(ToolError::Denied(format!(
-            "The account «{}» ({}) is set to «{}» for Claude, so Claude can read it but not change it. The owner can set it to «{}» in the Stoke app under {ACCOUNTS_PLACE}.",
+            "The account «{}» ({}) is set to «{}» for MCP, which grants read-only access. The owner can set it to «{}» in the Stoke app under {ACCOUNTS_PLACE}.",
             account.name,
             account.email,
             access_label_de(account.mcp_access),
@@ -166,7 +166,7 @@ impl Access {
         }
         let triage = access_label_de(McpAccess::Triage);
         let mut msg = format!(
-            "{what} would affect every account, which Claude may only do when every account is set to «{triage}». Give an accountId instead"
+            "{what} would affect every account, which an MCP client may only do when every account is set to «{triage}». Give an accountId instead"
         );
         if !limited.is_empty() {
             msg.push_str(&format!(". Not set to «{triage}»: {}", limited.join(", ")));

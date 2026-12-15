@@ -203,7 +203,7 @@ describe("compose", () => {
     await waitFor(() => expect(mock.state.drafts.size).toBe(before - 1));
   });
 
-  it("shows the MCP banner on drafts Claude prepared", async () => {
+  it("shows the MCP banner on drafts prepared through MCP", async () => {
     const user = userEvent.setup();
     const { mock } = renderApp();
     await screen.findAllByText("Jonas Brunner");
@@ -212,7 +212,7 @@ describe("compose", () => {
     const box = await screen.findByRole("listbox", { name: "Unterhaltungen" });
     await user.click(await within(box).findByText(/Re: Offerte Website-Relaunch/));
     const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText(/Von Claude über MCP vorbereitet/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Über MCP vorbereitet/)).toBeInTheDocument();
     expect(within(dialog).getByRole("heading", { name: "Antwort" })).toBeInTheDocument();
     expect(mock.state.drafts.has(id)).toBe(true);
   });

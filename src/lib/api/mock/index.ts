@@ -1,3 +1,4 @@
+import { aiAccessIssue } from "../../aiAccess";
 import { ApiError } from "../errors";
 import type {
   Account,
@@ -983,8 +984,9 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
 
     async aiRewrite(request: RewriteRequest) {
       const ai = s.settings.ai;
-      if (!ai.enabled || !ai.writingHelp) throw new ApiError("Die Schreibhilfe ist ausgeschaltet.");
-      if (!ai.hasApiKey) throw new ApiError("Hinterlege zuerst einen OpenRouter-Schlüssel.");
+      if (!ai.writingHelp) throw new ApiError("Die Schreibhilfe ist ausgeschaltet.");
+      const issue = aiAccessIssue(ai);
+      if (issue) throw new ApiError(issue);
       if (latency > 0) await new Promise((r) => setTimeout(r, 700));
       return rewrite(request);
     },
@@ -992,12 +994,15 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     async aiWriteDraft(draftId, brief) {
       const draft = s.drafts.get(draftId);
       if (!draft) throw new ApiError("Entwurf nicht gefunden.");
-      if (!s.settings.ai.enabled || !s.settings.ai.writingHelp) throw new ApiError("Die Schreibhilfe ist ausgeschaltet.");
+      if (!s.settings.ai.writingHelp) throw new ApiError("Die Schreibhilfe ist ausgeschaltet.");
+      const issue = aiAccessIssue(s.settings.ai);
+      if (issue) throw new ApiError(issue);
       return brief.trim() ? `Guten Tag\n\n${brief.trim()}\n\nFreundliche Grüsse` : "Vielen Dank für deine Nachricht.";
     },
 
     async aiReviewInbox(accountId, cursor) {
-      if (!s.settings.ai.enabled) throw new ApiError("Aktiviere die eingebaute KI unter KI & Claude.");
+      const issue = aiAccessIssue(s.settings.ai);
+      if (issue) throw new ApiError(issue);
       const all = threadsInView({ kind: "unified", role: "inbox" }).filter((thread) => thread.accountId === accountId);
       const start = Number(cursor ?? 0);
       const page = all.slice(start, start + 12);
@@ -1077,6 +1082,12 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
           latency > 0 ? 1200 : 0,
         );
       }
+      return s.settings;
+    },
+
+    async settingsCheckOpenRouterKey() {
+      s.settings = derive(s.settings);
+      emit({ type: "settingsChanged" });
       return s.settings;
     },
 

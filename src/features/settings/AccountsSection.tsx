@@ -73,7 +73,7 @@ function AccountRow({ account }: { account: Account }) {
       )}
       <div className="w-px" />
       <Segmented<McpAccess>
-        label={`Claude-Zugriff für ${account.name}`}
+        label={`MCP-Zugriff für ${account.name}`}
         value={account.mcpAccess}
         options={ACCESS}
         onChange={(v) => setAccess.mutate(v)}
@@ -148,7 +148,7 @@ export function AccountsSection() {
     <>
       <SectionHeader
         title="Konten"
-        text="Postfächer in Stoke und was Claude darin darf."
+        text="Postfächer in Stoke und ihre MCP-Freigaben."
         action={
           <>
             <Button icon={ArrowClockwiseIcon} onClick={() => sync.mutate()}>
@@ -166,8 +166,8 @@ export function AccountsSection() {
         ))}
       </Card>
       <p className="mt-4 text-small text-ink-tertiary">
-        «Lesen» erlaubt Claude, Mails zu lesen und zu durchsuchen. «Sortieren» erlaubt zusätzlich Entwürfe, Verschieben und Markieren.
-        Senden kann Claude nie.
+        «Lesen» erlaubt MCP-Clients, Mails zu lesen und zu durchsuchen. «Sortieren» erlaubt zusätzlich Entwürfe, Verschieben und Markieren.
+        Senden kannst nur du.
       </p>
     </>
   );

@@ -368,7 +368,7 @@ impl<'a> Gate<'a> {
         }
         if queued {
             return Err(ToolError::Denied(
-                "The owner has queued this draft in the Stoke app, so Claude cannot change or delete it.".into(),
+                "The owner has queued this draft in the Stoke app, so it cannot be changed or deleted through MCP.".into(),
             ));
         }
         Ok(())
@@ -522,7 +522,7 @@ impl<'a> Gate<'a> {
                 // Its activity entry would carry a name from mail Claude may not see.
                 Err(stoke_core::Error::NotFound { .. }) => {
                     return Err(ToolError::Denied(
-                        "Claude cannot change this address; the owner can block it in the Stoke app.".into(),
+                        "This address cannot be changed through MCP; the owner can block it in the Stoke app.".into(),
                     ));
                 }
                 Err(e) => return Err(e.into()),

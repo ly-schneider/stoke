@@ -59,6 +59,7 @@ export function createTauriApi(): StokeApi {
     settingsGet: () => call("settings_get"),
     settingsUpdate: (patch) => call("settings_update", { patch }),
     settingsSetOpenRouterKey: (key) => call("settings_set_open_router_key", { key }),
+    settingsCheckOpenRouterKey: () => call("settings_check_open_router_key"),
 
     activityList: (limit) => call("activity_list", { limit }),
     activityUndo: (id) => call("activity_undo", { id }),

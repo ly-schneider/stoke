@@ -24,7 +24,7 @@ fn with_ai(handler: impl Fn(&Req) -> Resp + Send + Sync + 'static) -> (TestApp, 
 
 fn store_key(app: &TestApp) {
     app.secrets.set(OPENROUTER_KEY, KEY).unwrap();
-    app.core.remember_openrouter_key(Some(KEY));
+    app.core.remember_openrouter_key(Some(KEY)).unwrap();
 }
 
 /// From now on, mail in the inbox with a UID from 100 counts as just arrived.
@@ -687,6 +687,37 @@ fn saving_a_key_checks_it_and_stores_validity_and_eu_access() {
         "unknown stays null"
     );
     assert!(s.ai.has_api_key);
+}
+
+#[test]
+fn rechecking_eu_access_preserves_a_refusal_during_an_outage_and_recovers() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    let eu_status = Arc::new(AtomicU16::new(403));
+    let (app, _) = with_ai({
+        let eu_status = eu_status.clone();
+        move |r| match (r.path.as_str(), eu_status.load(Ordering::Relaxed)) {
+            ("/eu/key", status) if status != 200 => Resp::new(status, "{}"),
+            _ => key_ok(),
+        }
+    });
+
+    let s = app.core.settings_set_open_router_key(Some(KEY)).unwrap();
+    assert_eq!(s.ai.api_key_valid, Some(true));
+    assert_eq!(s.ai.eu_available, Some(false));
+    assert!(!s.ai.enabled);
+
+    eu_status.store(503, Ordering::Relaxed);
+    assert!(app.core.check_openrouter_key().is_err());
+    assert_eq!(
+        app.core.settings_get().unwrap().ai.eu_available,
+        Some(false)
+    );
+
+    eu_status.store(200, Ordering::Relaxed);
+    let s = app.core.check_openrouter_key().unwrap();
+    assert_eq!(s.ai.eu_available, Some(true));
+    assert!(s.ai.eu_only && s.ai.enabled);
 }
 
 #[test]
