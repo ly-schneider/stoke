@@ -263,10 +263,11 @@ pub async fn ai_write_draft(
 #[tauri::command]
 pub async fn ai_review_inbox(
     core: Shared<'_>,
-    account_id: Id,
+    account_id: Option<Id>,
     cursor: Option<String>,
+    limit: u32,
 ) -> Result<InboxReviewPage, String> {
-    run(&core, move |c| c.ai_review_inbox(account_id, cursor)).await
+    run(&core, move |c| c.ai_review_inbox(account_id, cursor, limit)).await
 }
 
 #[tauri::command]

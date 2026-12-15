@@ -561,7 +561,7 @@ export interface StokeApi {
 
   aiRewrite(request: RewriteRequest): Promise<string>;
   aiWriteDraft(draftId: Id, brief: string): Promise<string>;
-  aiReviewInbox(accountId: Id, cursor: string | null): Promise<InboxReviewPage>;
+  aiReviewInbox(accountId: Id | null, cursor: string | null, limit: number): Promise<InboxReviewPage>;
   aiApplyInboxAction(threadId: Id, snapshot: ReviewSnapshot, action: ThreadAction): Promise<ActionResult>;
   /** The models the user can pick, with the privacy properties the backend has verified. */
   aiModels(): Promise<AiModel[]>;

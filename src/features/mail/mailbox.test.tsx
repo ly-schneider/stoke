@@ -78,7 +78,7 @@ describe("mailbox", () => {
     await waitFor(() => expect(action).toHaveBeenCalledExactlyOnceWith([thread], { kind: "markRead" }));
   });
 
-  it("requires a selection before applying an AI inbox proposal", async () => {
+  it("can apply an approved result while the next inbox batch is still running", async () => {
     const user = userEvent.setup();
     const { mock } = renderApp({}, (m) => {
       Object.assign(m.state.settings.ai, {
@@ -86,19 +86,34 @@ describe("mailbox", () => {
       });
     });
     const action = vi.spyOn(mock, "aiApplyInboxAction");
+    const review = mock.aiReviewInbox.bind(mock);
+    let releaseNext!: () => void;
+    const pending = new Promise<void>((resolve) => { releaseNext = resolve; });
+    const scan = vi.spyOn(mock, "aiReviewInbox").mockImplementation(async (...args) => {
+      if (args[1] !== null) await pending;
+      return await review(...args);
+    });
     await user.click(await screen.findByRole("button", { name: "Posteingang prüfen" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Posteingang prüfen" }));
     await user.click(dialog.getByRole("button", { name: "Prüfung starten" }));
-    const [choice] = await dialog.findAllByRole("combobox", { name: /^Aktion für / });
-    await waitFor(() => expect(choice).toBeEnabled());
-    expect(action).not.toHaveBeenCalled();
-    expect(dialog.getByRole("button", { name: "0 anwenden" })).toBeDisabled();
-    await user.selectOptions(choice, "archive");
-    const card = choice.parentElement!;
-    await user.click(within(card).getByRole("checkbox"));
-    await user.click(dialog.getByRole("button", { name: "1 anwenden" }));
-    await waitFor(() => expect(action).toHaveBeenCalledTimes(1));
-    expect(await dialog.findByText("Angewendet")).toBeInTheDocument();
+    try {
+      const [choice] = await dialog.findAllByRole("combobox", { name: /^Aktion für / });
+      expect(scan).toHaveBeenNthCalledWith(1, null, null, 4);
+      expect(scan).toHaveBeenNthCalledWith(2, null, expect.any(String), 24);
+      expect(dialog.getByRole("button", { name: "Pause" })).toBeEnabled();
+      expect(action).not.toHaveBeenCalled();
+      expect(dialog.getByRole("button", { name: "Auswahl anwenden" })).toBeDisabled();
+      await user.selectOptions(choice, "archive");
+      await user.click(within(choice.closest("article")!).getByRole("checkbox"));
+      await user.click(dialog.getByRole("button", { name: "1 anwenden" }));
+      await waitFor(() => expect(action).toHaveBeenCalledTimes(1));
+      await user.click(await dialog.findByRole("tab", { name: /^Angewendet/ }));
+      expect(within(dialog.getByRole("tabpanel")).getByText("Angewendet")).toBeInTheDocument();
+      await user.click(dialog.getByRole("button", { name: "Pause" }));
+      expect(dialog.getByRole("button", { name: /Pausiert nach diesem Stapel/ })).toBeDisabled();
+    } finally {
+      await act(async () => { releaseNext(); await pending; });
+    }
   });
   it("resizes the navigation by dragging and the list with the keyboard", async () => {
     localStorage.removeItem("stoke.paneWidths");

@@ -340,6 +340,19 @@ impl Store {
         self.read(|c| message_get(c, message_id))
     }
 
+    /// The inbox review needs one message body per thread and never reads attachment data.
+    pub fn latest_inbox_message(&self, thread_id: Id) -> Result<Option<MessageRecord>> {
+        self.read(|c| {
+            let sql = format!(
+                "{RECORD_SELECT} WHERE m.thread_id = ?1 AND f.role = 'inbox' AND m.draft = 0
+                 ORDER BY m.date DESC, m.id DESC LIMIT 1"
+            );
+            Ok(c.prepare_cached(&sql)?
+                .query_row([thread_id], record_from_row)
+                .optional()?)
+        })
+    }
+
     /// Allows remote images for one message (`once`) or for its sender (`sender`).
     pub fn message_allow_remote_images(
         &self,

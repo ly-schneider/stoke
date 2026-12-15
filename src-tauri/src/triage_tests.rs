@@ -649,6 +649,55 @@ fn failure_classes_are_mapped() {
     assert_eq!(failure(&AiError::Forbidden), Failure::Settle);
 }
 
+#[test]
+fn inbox_review_runs_two_bounded_requests_concurrently() {
+    use std::sync::{Condvar, Mutex};
+
+    let gate = Arc::new((Mutex::new(0), Condvar::new()));
+    let (app, server) = with_ai(move |request| {
+        let (arrivals, ready) = &*gate;
+        let mut arrivals = arrivals.lock().unwrap();
+        *arrivals += 1;
+        ready.notify_all();
+        let (arrivals, _) = ready
+            .wait_timeout_while(arrivals, Duration::from_secs(2), |count| *count < 2)
+            .unwrap();
+        assert_eq!(
+            *arrivals, 2,
+            "both requests must arrive before either is answered"
+        );
+        drop(arrivals);
+        let request: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        let text = request["messages"][1]["content"].as_str().unwrap();
+        let items: Vec<_> = (1..=text.matches("\n<mail>\n").count())
+            .map(|message| serde_json::json!({"message": message, "review": {
+                "disposition": "keep", "important": false, "category": "receipt", "reason": "Beleg für die Ablage."
+            }}))
+            .collect();
+        crate::fake_openrouter::chat(&serde_json::json!({"items": items}).to_string())
+    });
+    store_key(&app);
+    for n in 1..=25 {
+        app.deliver(with_text(
+            mail(n, &format!("Receipt {n}"), "receipt@example.org"),
+            "Ihre Quittung.",
+        ));
+    }
+
+    let page = app.core.ai_review_inbox(None, None, 24).unwrap();
+    let page = serde_json::to_value(page).unwrap();
+    let reviews = page["rows"].as_array().unwrap();
+    assert_eq!(reviews.len(), 24);
+    assert!(
+        reviews
+            .iter()
+            .all(|row| row["review"]["category"] == "receipt")
+    );
+    assert!(page["nextCursor"].is_string());
+    assert_eq!(server.count("/eu/chat/completions"), 2);
+    assert_eq!(server.count("/global/chat/completions"), 0);
+}
+
 // ---------- Key check ----------
 
 fn check_with(

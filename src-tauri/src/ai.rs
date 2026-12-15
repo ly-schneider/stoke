@@ -49,6 +49,12 @@ pub struct InboxReviewPage {
     total: i64,
 }
 
+struct ReviewInput {
+    row: usize,
+    protected: bool,
+    mail: MailForAi,
+}
+
 /// Where the client talks to; tests point it at a local server.
 #[derive(Debug, Clone)]
 pub struct AiConfig {
@@ -329,34 +335,36 @@ impl Core {
 
     pub fn ai_review_inbox(
         &self,
-        account_id: Id,
+        account_id: Option<Id>,
         cursor: Option<String>,
+        limit: u32,
     ) -> AppResult<InboxReviewPage> {
         let settings = self.settings_get()?;
-        self.store.account_get(account_id)?;
         let client = self.manual_ai_client(&settings, "Der OpenRouter-Schlüssel fehlt.")?;
-        let page = self.store.threads_list_scoped(
-            &ThreadQuery {
-                view: MailboxView::Unified {
-                    role: UnifiedRole::Inbox,
-                },
-                filter: ThreadFilter::All,
-                limit: REVIEW_BATCH_SIZE as u32,
-                cursor,
+        let query = ThreadQuery {
+            view: MailboxView::Unified {
+                role: UnifiedRole::Inbox,
             },
-            &[account_id],
-        )?;
+            filter: ThreadFilter::All,
+            limit: limit.clamp(1, (2 * REVIEW_BATCH_SIZE) as u32),
+            cursor,
+        };
+        let page = if let Some(id) = account_id {
+            self.store.account_get(id)?;
+            self.store.threads_list_scoped(&query, &[id])?
+        } else {
+            self.store.threads_list(&query)?
+        };
         let mut rows = Vec::new();
         let mut ready = Vec::new();
         let mut missing = Vec::new();
         for thread in page.threads {
             let snapshot = self.store.inbox_review_snapshot(thread.id)?;
-            let records = self.store.thread_get(thread.id)?;
-            let latest = records
-                .iter()
-                .rev()
-                .find(|m| !m.flags.draft && m.folder_role == FolderRole::Inbox);
+            let latest = self.store.latest_inbox_message(thread.id)?;
             let protected = snapshot.len() != 1
+                || snapshot
+                    .iter()
+                    .any(|(_, _, starred, important)| *starred || *important)
                 || thread.important
                 || thread.starred
                 || thread.has_attachments
@@ -367,15 +375,15 @@ impl Core {
                 category: thread.category,
                 reason: "Nachrichtentext hier noch nicht verfügbar.".into(),
             };
-            if let Some(message) = latest {
+            if let Some(message) = &latest {
                 if message.body_fetched {
                     let text = visible_body(message);
                     if !text.trim().is_empty() {
-                        ready.push((
-                            rows.len(),
+                        ready.push(ReviewInput {
+                            row: rows.len(),
                             protected,
-                            mail_for_ai(&message.from, &message.subject, text),
-                        ));
+                            mail: mail_for_ai(&message.from, &message.subject, text),
+                        });
                     }
                 } else {
                     missing.push((message.id, message.account_id));
@@ -388,33 +396,54 @@ impl Core {
             });
         }
         self.fetch_bodies_later(missing);
-        if !ready.is_empty() {
-            if self
-                .store
-                .ai_attempts_reserve(1, crate::triage::AI_DAILY_CAP)?
-                == 0
+        let (first, second) = ready.split_at(ready.len().min(REVIEW_BATCH_SIZE));
+        let (first_reviews, second_reviews) = tauri::async_runtime::block_on(async {
+            tokio::join!(
+                self.review_inbox_batch(&client, first),
+                self.review_inbox_batch(&client, second),
+            )
+        });
+        for (input, mut review) in ready
+            .into_iter()
+            .zip(first_reviews?.into_iter().chain(second_reviews?))
+        {
+            if review.disposition == ReviewDisposition::TrashCandidate
+                && (input.protected || review.important || review.category != Category::Newsletter)
             {
-                return Err(AppError::invalid("Das KI-Tageslimit ist erreicht."));
+                review.disposition = ReviewDisposition::Review;
+                review.reason = "Vor dem Löschen bitte persönlich prüfen.".into();
             }
-            let mails: Vec<_> = ready.iter().map(|(_, _, mail)| mail.clone()).collect();
-            let result = tauri::async_runtime::block_on(client.review_mail(&mails));
-            let (reviews, usage) = result.inspect_err(|error| self.note_ai_error(error))?;
-            self.store.ai_usage_add(0, usage.cost_usd)?;
-            for ((index, protected, _), mut review) in ready.into_iter().zip(reviews) {
-                if review.disposition == ReviewDisposition::TrashCandidate
-                    && (protected || review.important || review.category != Category::Newsletter)
-                {
-                    review.disposition = ReviewDisposition::Review;
-                    review.reason = "Vor dem Löschen bitte persönlich prüfen.".into();
-                }
-                rows[index].review = review;
-            }
+            rows[input.row].review = review;
         }
         Ok(InboxReviewPage {
             rows,
             next_cursor: page.next_cursor,
             total: page.total,
         })
+    }
+
+    async fn review_inbox_batch(
+        &self,
+        client: &Client,
+        batch: &[ReviewInput],
+    ) -> AppResult<Vec<MailReview>> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self
+            .store
+            .ai_attempts_reserve(1, crate::triage::AI_DAILY_CAP)?
+            == 0
+        {
+            return Err(AppError::invalid("Das KI-Tageslimit ist erreicht."));
+        }
+        let mails: Vec<_> = batch.iter().map(|input| input.mail.clone()).collect();
+        let (reviews, usage) = client
+            .review_mail(&mails)
+            .await
+            .inspect_err(|error| self.note_ai_error(error))?;
+        self.store.ai_usage_add(0, usage.cost_usd)?;
+        Ok(reviews)
     }
 
     pub fn ai_apply_inbox_action(

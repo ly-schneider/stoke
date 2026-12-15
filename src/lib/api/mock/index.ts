@@ -1000,12 +1000,16 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       return brief.trim() ? `Guten Tag\n\n${brief.trim()}\n\nFreundliche Grüsse` : "Vielen Dank für deine Nachricht.";
     },
 
-    async aiReviewInbox(accountId, cursor) {
+    async aiReviewInbox(accountId, cursor, limit) {
       const issue = aiAccessIssue(s.settings.ai);
       if (issue) throw new ApiError(issue);
-      const all = threadsInView({ kind: "unified", role: "inbox" }).filter((thread) => thread.accountId === accountId);
-      const start = Number(cursor ?? 0);
-      const page = all.slice(start, start + 12);
+      const all = threadsInView({ kind: "unified", role: "inbox" })
+        .filter((thread) => accountId === null || thread.accountId === accountId)
+        .sort((a, b) => b.date - a.date || b.id - a.id);
+      const [date, id] = cursor?.split(":").map(Number) ?? [Infinity, Infinity];
+      const remaining = all.filter((thread) => thread.date < date || thread.date === date && thread.id < id);
+      const page = remaining.slice(0, Math.min(24, Math.max(1, limit)));
+      const last = page.at(-1);
       return {
         rows: page.map((thread) => {
           const candidate = thread.category === "newsletter" && !thread.important && !thread.starred && !thread.hasAttachments && thread.messageCount === 1;
@@ -1015,7 +1019,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
             review: { disposition: candidate ? "trashCandidate" : "keep", important: thread.important, category: thread.category, reason: candidate ? "Rundmail ohne offene Aufgabe." : "Für die Ablage aufbewahren." },
           };
         }),
-        nextCursor: start + page.length < all.length ? String(start + page.length) : null,
+        nextCursor: last && page.length < remaining.length ? `${last.date}:${last.id}` : null,
         total: all.length,
       };
     },
