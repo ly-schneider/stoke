@@ -48,9 +48,11 @@ export function createTauriApi(): StokeApi {
 
     aiRewrite: (request) => call("ai_rewrite", { request }),
     aiWriteDraft: (draftId, brief) => call("ai_write_draft", { draftId, brief }),
-    aiReviewInbox: (accountId, cursor, limit) => call("ai_review_inbox", { accountId, cursor, limit }),
-    aiApplyInboxAction: (threadId, snapshot, action) => call("ai_apply_inbox_action", { threadId, snapshot, action }),
     aiModels: () => call("ai_models"),
+
+    siftQueue: (accountId) => call("sift_queue", { accountId }),
+    siftAssess: (threadIds) => call("sift_assess", { threadIds }),
+    siftApply: (input) => call("sift_apply", { input }),
 
     rulesList: () => call("rules_list"),
     ruleSave: (input) => call("rule_save", { input }),

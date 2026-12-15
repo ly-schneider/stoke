@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import type { ContactFilter, Id, MailboxView, ThreadFilter } from "./api";
 
-export type Screen = "mail" | "contacts" | "settings";
+export type Screen = "mail" | "contacts" | "settings" | "sift";
 export type SettingsSection = "accounts" | "general" | "privacy" | "rules" | "ai" | "shortcuts";
 
 export interface Toast {
@@ -24,6 +24,8 @@ export interface UiState {
   contactQuery: string;
   contactId: Id | null;
   settingsSection: SettingsSection;
+  /** Inbox Sichten works on: one account, or null for all of them. */
+  siftAccount: Id | null;
   /** Rule or account being edited in settings. */
   editing: { kind: "rule" | "account"; id: Id | "new" } | null;
   compose: { draftId: Id; startAi?: boolean } | null;
@@ -55,6 +57,7 @@ export const initialUiState = (): UiState => ({
   contactQuery: "",
   contactId: null,
   settingsSection: "ai",
+  siftAccount: null,
   editing: null,
   compose: null,
   passwordFor: null,
@@ -106,6 +109,11 @@ export function openView(view: MailboxView) {
 
 export function openScreen(screen: Screen) {
   ui.set({ screen, selection: [] });
+}
+
+/** Opens Sichten, the full-window inbox triage, for one account or all of them. */
+export function openSift(accountId: Id | null = null) {
+  ui.set({ screen: "sift", siftAccount: accountId, selection: [], paletteOpen: false });
 }
 
 export function openSettings(section: UiState["settingsSection"], editing: UiState["editing"] = null) {

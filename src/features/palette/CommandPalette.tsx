@@ -1,4 +1,5 @@
 import {
+  CardsThreeIcon,
   AddressBookIcon,
   ArchiveIcon,
   ArrowBendUpLeftIcon,
@@ -28,9 +29,10 @@ import type { MockApi } from "../../lib/api/mock";
 import { displayName, listDate } from "../../lib/format";
 import { actionTargets, runThreadAction } from "../../lib/mailActions";
 import { useAccounts } from "../../lib/query";
-import { openScreen, openSettings, openView, ui } from "../../lib/store";
+import { openScreen, openSettings, openSift, openView, ui } from "../../lib/store";
 import { openDraft, openNewCompose } from "../compose/openCompose";
 import { replyToOpen } from "../mail/hotkeys";
+import { siftAccountFor } from "../sift/entry";
 
 interface Entry {
   id: string;
@@ -70,6 +72,14 @@ function commands(): Entry[] {
   const hasThread = ui.get().screen === "mail" && actionTargets().length > 0;
   const list: Entry[] = [
     { id: "new", section: "Befehle", label: "Neue Nachricht", icon: NotePencilIcon, hint: "N", run: go(() => void openNewCompose()) },
+    {
+      id: "sift",
+      section: "Befehle",
+      label: "Posteingang sichten",
+      icon: CardsThreeIcon,
+      hint: "⌘⇧S",
+      run: go(() => openSift(siftAccountFor(ui.get().view))),
+    },
     {
       id: "inbox",
       section: "Befehle",

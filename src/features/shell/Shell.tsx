@@ -3,7 +3,8 @@ import { lazy, Suspense, useEffect } from "react";
 import { ContextMenus } from "../../components/ContextMenu";
 import { Toasts } from "../../components/Overlay";
 import { api, errorMessage } from "../../lib/api";
-import { toast, ui, useUi } from "../../lib/store";
+import { openSift, toast, ui, useUi } from "../../lib/store";
+import { siftAccountFor } from "../sift/entry";
 import { openNewCompose } from "../compose/openCompose";
 import { Compose } from "../compose/Compose";
 import { handleContactsKey } from "../contacts/hotkeys";
@@ -17,6 +18,7 @@ import { Sidebar } from "./Sidebar";
 
 const ContactsScreen = lazy(() => import("../contacts/ContactsScreen").then((module) => ({ default: module.ContactsScreen })));
 const SettingsScreen = lazy(() => import("../settings/SettingsScreen").then((module) => ({ default: module.SettingsScreen })));
+const SiftScreen = lazy(() => import("../sift/SiftScreen").then((module) => ({ default: module.SiftScreen })));
 
 export function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -43,6 +45,12 @@ function useGlobalKeys() {
       if (mod && key === ",") {
         e.preventDefault();
         ui.set({ screen: "settings" });
+        return;
+      }
+      if (mod && e.shiftKey && key.toLowerCase() === "s") {
+        e.preventDefault();
+        if (s.screen === "sift") ui.set({ screen: "mail" });
+        else openSift(siftAccountFor(s.view));
         return;
       }
       if (!e.altKey && key.toLowerCase() === "n") {
@@ -95,6 +103,17 @@ export function Shell() {
       { label: "Alle Konten aktualisieren", icon: ArrowsClockwiseIcon, run: () => void api.syncNow(null).catch((err) => toast(errorMessage(err), { tone: "danger" })) },
       { label: "Einstellungen", icon: GearSixIcon, hint: "⌘,", run: () => ui.set({ screen: "settings" }) },
     ]]}>
+    {screen === "sift" ? (
+      <>
+        <Suspense fallback={<div data-tauri-drag-region className="h-full bg-window" />}>
+          <SiftScreen />
+        </Suspense>
+        {compose && <Compose key={compose.draftId} draftId={compose.draftId} startAi={compose.startAi} />}
+        {paletteOpen && <CommandPalette />}
+        <PasswordPrompt />
+        <Toasts />
+      </>
+    ) : (
     <div className="flex h-full gap-2 bg-window p-2">
       <DragRegions navigationWidth={navigation.width} />
       <Sidebar width={navigation.width} />
@@ -117,6 +136,7 @@ export function Shell() {
       <PasswordPrompt />
       <Toasts />
     </div>
+    )}
     </ContextMenus>
   );
 }

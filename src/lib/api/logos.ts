@@ -26,8 +26,11 @@ const mockAliases: Record<string, string> = {
   "figma.com": "figma",
   "figma.example": "figma",
   "notion.so": "notion",
+  "notion.example": "notion",
   "linear.app": "linear",
+  "linear.example": "linear",
   "cloudflare.com": "cloudflare",
+  "cloudflare.example": "cloudflare",
   "twint.ch": "twint",
   "twint.example": "twint",
 };

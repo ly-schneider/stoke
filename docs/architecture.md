@@ -79,6 +79,10 @@ Routing (checked against the live API on 2026-12-12):
 - The EU region needs an OpenRouter Business or Enterprise plan and costs about 10% more. When the stored key cannot use it, the app says so; the user may then switch EU-only off, which keeps zero retention but drops the region guarantee.
 - `aiModels` is built from two public lists, not from a table in the code: `eu.openrouter.ai/api/v1/models` (models served in the EU region) and `openrouter.ai/api/v1/endpoints/zdr` (endpoints with zero retention, `safety_retention: false`). A pill in the UI is shown only when the lists say so.
 
+## Sichten
+
+Sichten (`docs/sichten.md`) is the inbox triage mode. `siftQueue` builds cards from the local database: per sender, or per thread for people. Each card carries the sender's history (opened, answered, where earlier mail went) and a suggestion from `stoke_ai::sift::suggest`, so nothing waits for the network. `siftAssess` sends up to 12 unclear mails to OpenRouter under the same rules as classification (visible text only, EU routing, zero retention, daily cap). The app downgrades any trash or spam suggestion that touches protected mail or someone the owner has written to. `siftApply` checks each thread's snapshot and leaves changed ones alone. It applies the decision, and with `future` a rule or sender flag, in one transaction with one hidden undo entry. A kept thread is recorded in `sift_kept` and returns when newer inbox mail arrives.
+
 ## MCP
 
 Tools: list accounts, folders and threads; search; read a thread; list and read contacts; create, update and delete drafts; move, archive, trash, mark read or unread, star, set important; read the activity log. There is no send tool, and MCP cannot attach files to a draft (that could leak local files). Each tool checks the global toggles in settings and the per-account access level (`none`, `read`, `triage`).

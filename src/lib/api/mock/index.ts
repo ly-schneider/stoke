@@ -38,8 +38,9 @@ import {
   type MsgRec,
 } from "./fixtures";
 import { rewrite } from "./rewrite";
+import { addBacklog, createSift } from "./sift";
 
-export type MockScenario = "default" | "firstrun" | "empty" | "trouble";
+export type MockScenario = "default" | "firstrun" | "empty" | "trouble" | "backlog";
 
 export interface MockOptions {
   /** Simulated round trip in ms. 0 in tests. */
@@ -48,6 +49,7 @@ export interface MockOptions {
    * default: the designed inbox. firstrun: no accounts, Spark import with notes.
    * empty: accounts imported, database empty, first sync about to run.
    * trouble: one account each needs a password, is offline, reports an error.
+   * backlog: several hundred extra inbox mails with sender history, for Sichten.
    */
   scenario?: MockScenario;
   /** Delay between first-sync batches, in ms. */
@@ -73,7 +75,7 @@ export interface MockApi extends StokeApi {
   startFirstSync(): void;
 }
 
-const SCENARIOS: MockScenario[] = ["default", "firstrun", "empty", "trouble"];
+const SCENARIOS: MockScenario[] = ["default", "firstrun", "empty", "trouble", "backlog"];
 
 const INBOX_LIKE = new Set<FolderRole>(["inbox"]);
 
@@ -115,6 +117,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       a.state = { kind: "syncing", done: 0, total: 0 };
     }
   }
+  if (options.scenario === "backlog") addBacklog(s, options.now ?? Date.now());
   if (options.scenario === "trouble") {
     const set = (id: Id, state: AccountState) => (s.accounts.find((a) => a.id === id)!.state = state);
     set(2, { kind: "needsPassword" });
@@ -1000,35 +1003,14 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       return brief.trim() ? `Guten Tag\n\n${brief.trim()}\n\nFreundliche Grüsse` : "Vielen Dank für deine Nachricht.";
     },
 
-    async aiReviewInbox(accountId, cursor, limit) {
-      const issue = aiAccessIssue(s.settings.ai);
-      if (issue) throw new ApiError(issue);
-      const all = threadsInView({ kind: "unified", role: "inbox" })
-        .filter((thread) => accountId === null || thread.accountId === accountId)
-        .sort((a, b) => b.date - a.date || b.id - a.id);
-      const [date, id] = cursor?.split(":").map(Number) ?? [Infinity, Infinity];
-      const remaining = all.filter((thread) => thread.date < date || thread.date === date && thread.id < id);
-      const page = remaining.slice(0, Math.min(24, Math.max(1, limit)));
-      const last = page.at(-1);
-      return {
-        rows: page.map((thread) => {
-          const candidate = thread.category === "newsletter" && !thread.important && !thread.starred && !thread.hasAttachments && thread.messageCount === 1;
-          return {
-            thread,
-            snapshot: [...s.messages.values()].filter((m) => m.threadId === thread.id).map((m) => [m.id, m.folderId, m.starred, thread.important]),
-            review: { disposition: candidate ? "trashCandidate" : "keep", important: thread.important, category: thread.category, reason: candidate ? "Rundmail ohne offene Aufgabe." : "Für die Ablage aufbewahren." },
-          };
-        }),
-        nextCursor: last && page.length < remaining.length ? `${last.date}:${last.id}` : null,
-        total: all.length,
-      };
+    async siftQueue(accountId) {
+      return sift.siftQueue(accountId);
     },
-
-    async aiApplyInboxAction(threadId, snapshot, action) {
-      const important = s.threads.get(threadId)?.important ?? false;
-      const current = [...s.messages.values()].filter((m) => m.threadId === threadId).map((m) => [m.id, m.folderId, m.starred, important]);
-      if (JSON.stringify(snapshot) !== JSON.stringify(current)) throw new ApiError("Diese Unterhaltung hat sich geändert.");
-      return impl.threadsAction([threadId], action);
+    async siftAssess(threadIds) {
+      return sift.siftAssess(threadIds);
+    },
+    async siftApply(input) {
+      return sift.siftApply(input);
     },
 
     async rulesList() {
@@ -1152,6 +1134,23 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       return () => listeners.delete(entry);
     },
   };
+
+  const sift = createSift({
+    state: s,
+    threadsInInbox: () => threadsInView({ kind: "unified", role: "inbox" }),
+    threadMessages,
+    folder,
+    contactByEmail,
+    aiIssue: () => aiAccessIssue(s.settings.ai),
+    threadsAction: (ids, action) => impl.threadsAction(ids, action),
+    contactUpdate: (id, patch) => impl.contactUpdate(id, patch),
+    ruleSave: (input) => impl.ruleSave(input),
+    ruleDelete: (id) => impl.ruleDelete(id),
+    messageUnsubscribe: (id) => impl.messageUnsubscribe(id),
+    undoStack,
+    mailChanged,
+    aiDelay: latency * 8,
+  });
 
   // Every call goes through a simulated round trip and returns a copy, so
   // cached UI state never aliases the mock's internals.

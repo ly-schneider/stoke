@@ -1,4 +1,5 @@
 import {
+  CardsThreeIcon,
   AddressBookIcon,
   ArrowDownIcon,
   ArrowUpIcon,
@@ -18,7 +19,7 @@ import {
   WarningCircleIcon,
   type Icon,
 } from "@phosphor-icons/react";
-import { useMemo, useState, type DragEvent } from "react";
+import { Fragment, useMemo, useState, type DragEvent } from "react";
 import { useContextMenu } from "../../components/ContextMenu";
 import { cn, Dot, Kbd, Spinner } from "../../components/ui";
 import type { Account, Folder, FolderRole, Id, MailboxView, UnifiedRole } from "../../lib/api";
@@ -27,8 +28,9 @@ import { useQuery } from "@tanstack/react-query";
 import { api, errorMessage } from "../../lib/api";
 import { keys, useAccounts, useFolders } from "../../lib/query";
 import { formatCount } from "../../lib/format";
-import { openScreen, openSettings, openView, sameView, toast, ui, useUi } from "../../lib/store";
+import { openScreen, openSettings, openSift, openView, sameView, toast, ui, useUi } from "../../lib/store";
 import { openNewCompose } from "../compose/openCompose";
+import { useSiftCount } from "../sift/entry";
 
 const ROLE_ORDER: FolderRole[] = ["inbox", "drafts", "sent", "archive", "spam", "trash", "custom"];
 const ACCOUNT_ORDER_KEY = "stoke.sidebarAccountOrder";
@@ -299,6 +301,8 @@ export function Sidebar({ width }: { width: number }) {
     select: (page) => page.total,
   });
 
+  const { data: siftCount } = useSiftCount(null, true);
+
   const counts = useMemo(() => {
     const byRole = (role: FolderRole, field: "unreadCount" | "totalCount") =>
       folders.filter((f) => f.role === role).reduce((n, f) => n + f[field], 0);
@@ -329,16 +333,20 @@ export function Sidebar({ width }: { width: number }) {
       <div className="mt-[18px] flex flex-col gap-0.5">
         {UNIFIED.filter((u) => u.role !== "snoozed" || (snoozed.data ?? 0) > 0 || sameView(view, { kind: "unified", role: "snoozed" })).map(
           (u) => (
-            <NavRow
-              key={u.role}
-              icon={u.icon}
-              label={u.label}
-              count={
-                u.role === "inbox" ? counts.inbox : u.role === "drafts" ? counts.drafts : u.role === "snoozed" ? snoozed.data : undefined
-              }
-              selected={screen === "mail" && sameView(view, { kind: "unified", role: u.role })}
-              onClick={() => openView({ kind: "unified", role: u.role })}
-            />
+            <Fragment key={u.role}>
+              <NavRow
+                icon={u.icon}
+                label={u.label}
+                count={
+                  u.role === "inbox" ? counts.inbox : u.role === "drafts" ? counts.drafts : u.role === "snoozed" ? snoozed.data : undefined
+                }
+                selected={screen === "mail" && sameView(view, { kind: "unified", role: u.role })}
+                onClick={() => openView({ kind: "unified", role: u.role })}
+              />
+              {u.role === "inbox" && (
+                <NavRow icon={CardsThreeIcon} label="Sichten" count={siftCount} selected={false} onClick={() => openSift(null)} />
+              )}
+            </Fragment>
           ),
         )}
       </div>

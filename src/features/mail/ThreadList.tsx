@@ -1,6 +1,6 @@
-import { ArchiveIcon, CheckCircleIcon, EnvelopeOpenIcon, FunnelSimpleIcon, ListChecksIcon, TrashIcon, TrayIcon, XIcon } from "@phosphor-icons/react";
+import { ArchiveIcon, CheckCircleIcon, EnvelopeOpenIcon, FunnelSimpleIcon, TrashIcon, TrayIcon, XIcon } from "@phosphor-icons/react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useContextMenu } from "../../components/ContextMenu";
 import { Button, cn, EmptyState, IconButton, Tabs } from "../../components/ui";
 import type { Folder, Id, MailboxView, ThreadFilter, ThreadSummary } from "../../lib/api";
@@ -10,7 +10,6 @@ import { useAccounts, useFolders, useThreads } from "../../lib/query";
 import { ui, useUi } from "../../lib/store";
 import { openDraft } from "../compose/openCompose";
 import { AccountNotices, FirstSyncState, isFirstSync } from "./AccountNotices";
-import { InboxReview } from "./InboxReview";
 import { ThreadRow, type RowMode } from "./ThreadRow";
 import { threadContext } from "./threadContext";
 
@@ -77,7 +76,6 @@ function SkeletonRows() {
 
 export function ThreadList({ width }: { width: number }) {
   const openContext = useContextMenu();
-  const [reviewOpen, setReviewOpen] = useState(false);
   const view = useUi((s) => s.view);
   const filter = useUi((s) => s.filter);
   const openThreadId = useUi((s) => s.openThreadId);
@@ -272,12 +270,6 @@ export function ThreadList({ width }: { width: number }) {
       )}
 
       <AccountNotices accounts={viewAccounts} />
-      {role === "inbox" && !firstSync && selection.length === 0 && (
-        <div className="shrink-0 px-4 pt-2">
-          <Button icon={ListChecksIcon} size="sm" variant="ghost" onClick={() => setReviewOpen(true)}>Posteingang prüfen</Button>
-        </div>
-      )}
-      {reviewOpen && <InboxReview initialAccount={view.kind === "folder" ? folders.find((folder) => folder.id === view.folderId)?.accountId ?? null : null} onClose={() => setReviewOpen(false)} />}
 
       <div
         ref={scrollRef}

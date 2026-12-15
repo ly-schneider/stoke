@@ -15,17 +15,16 @@ async function inbox() {
 }
 
 describe("states of the real backend", () => {
-  it("explains why a valid key cannot run the inbox review in EU-only mode", async () => {
+  it("explains in Sichten why a valid key cannot help in EU-only mode", async () => {
     const user = userEvent.setup();
     const { mock } = renderApp({}, (m) => {
       Object.assign(m.state.settings.ai, { euOnly: true, euAvailable: false, enabled: false });
     });
     await screen.findAllByText("Jonas Brunner");
-    await user.click(screen.getByRole("button", { name: "Posteingang prüfen" }));
-    const review = within(await screen.findByRole("dialog", { name: "Posteingang prüfen" }));
-    expect(review.getByText(/Für diesen Schlüssel ist der EU-Zugang gesperrt/)).toBeInTheDocument();
-    expect(review.getByRole("button", { name: "Prüfung starten" })).toBeDisabled();
-    await user.click(review.getByRole("button", { name: "KI-Einstellungen öffnen" }));
+    await user.click(screen.getByRole("button", { name: /^Sichten/ }));
+    const rail = within(await screen.findByRole("navigation", { name: "Abschnitte" }));
+    expect(await rail.findByText(/Für diesen Schlüssel ist der EU-Zugang gesperrt/)).toBeInTheDocument();
+    await user.click(rail.getByRole("button", { name: "KI-Einstellungen öffnen" }));
     expect(await screen.findByRole("heading", { name: "KI" })).toBeInTheDocument();
     expect(await screen.findByText("Dieser Schlüssel erreicht die EU-Region nicht")).toBeInTheDocument();
     expect(screen.getByText(/Business oder Enterprise/)).toBeInTheDocument();

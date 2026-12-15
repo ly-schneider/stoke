@@ -178,7 +178,7 @@ function Toolbar({ thread, messages }: { thread: ThreadSummary | undefined; mess
   );
 }
 
-function LinkHint({ link }: { link: LinkTarget | null }) {
+export function LinkHint({ link }: { link: LinkTarget | null }) {
   if (!link) return null;
   const host = link.host ? displayHost(link.host) : null;
   const mismatch = link.mismatch && host;

@@ -211,25 +211,6 @@ export interface ActionResult {
   undoId: Id | null;
 }
 
-export type ReviewSnapshot = [messageId: Id, folderId: Id, starred: boolean, important: boolean][];
-
-export interface InboxReviewRow {
-  thread: ThreadSummary;
-  snapshot: ReviewSnapshot;
-  review: {
-    disposition: "trashCandidate" | "review" | "keep";
-    important: boolean;
-    category: Category;
-    reason: string;
-  };
-}
-
-export interface InboxReviewPage {
-  rows: InboxReviewRow[];
-  nextCursor: string | null;
-  total: number;
-}
-
 export type RemoteImageScope = "once" | "sender";
 
 export interface UnsubscribeResult {
@@ -335,6 +316,122 @@ export interface RewriteRequest {
   style: RewriteStyle;
   /** BCP 47 code, only for style "translate". */
   targetLanguage: string | null;
+}
+
+// ---------- Sichten (inbox triage) ----------
+
+/** The steps of Sichten, in the order they are shown. */
+export type SiftSection = "newsletter" | "notification" | "receipt" | "other" | "newSender" | "person";
+
+/**
+ * What happens to a card's threads.
+ * keep: stays in the inbox; Sichten skips it until new mail arrives in the thread.
+ * important: marked important and kept.
+ * spam: moved to Spam, and the sender becomes a spam sender (new mail goes to Spam).
+ * block: marked read and trashed, and the sender is blocked (new mail is trashed).
+ * unsubscribe: the sender's unsubscribe is used, then the threads are trashed.
+ */
+export type SiftDecision =
+  | { kind: "keep" }
+  | { kind: "important" }
+  | { kind: "archive" }
+  | { kind: "trash" }
+  | { kind: "spam" }
+  | { kind: "block" }
+  | { kind: "unsubscribe" }
+  | { kind: "move"; folderId: Id }
+  | { kind: "snooze"; until: UnixMs };
+
+/** [messageId, folderId, starred, important] of every message in a thread, oldest first. */
+export type ReviewSnapshot = [messageId: Id, folderId: Id, starred: boolean, important: boolean][];
+
+export interface SiftThread {
+  thread: ThreadSummary;
+  /** The thread as it was when the queue was built; siftApply leaves it alone if it changed since. */
+  snapshot: ReviewSnapshot;
+  /** The newest message is from someone else and the owner has not answered it. */
+  awaitingReply: boolean;
+}
+
+/** What the owner has done with a sender's mail so far, across all accounts. */
+export interface SenderHistory {
+  /** Mail received from the sender, in every folder. */
+  received: number;
+  /** Of those, how many the owner opened. */
+  opened: number;
+  /** Mail the owner sent to the sender. */
+  sent: number;
+  lastSentAt: UnixMs | null;
+  firstSeen: UnixMs | null;
+  /** Earlier mail from the sender now in the trash, the archive and spam. */
+  trashed: number;
+  archived: number;
+  spammed: number;
+  /** The custom folder that holds most of the sender's earlier mail. */
+  filed: { folderId: Id; count: number } | null;
+}
+
+export interface SiftSuggestion {
+  decision: SiftDecision;
+  /** German, Swiss spelling, at most about eight words. */
+  reason: string;
+  /** history: the owner's earlier decisions; heuristic: headers and category; ai: OpenRouter. */
+  source: "history" | "heuristic" | "ai";
+  /** False when Stoke is guessing: the UI shows it quieter and "accept all" leaves it out. */
+  sure: boolean;
+}
+
+export interface SiftCard {
+  /** Stable for the life of a queue: "sender:<section>:<email>" or "thread:<id>". */
+  key: string;
+  section: SiftSection;
+  sender: Address;
+  contactId: Id | null;
+  logoDomain: string | null;
+  /** The sender is a contact marked important. */
+  senderImportant: boolean;
+  /** Newest first. A card in "person" holds exactly one thread. */
+  threads: SiftThread[];
+  history: SenderHistory;
+  /** How the newest mail offering one can unsubscribe, or null. */
+  unsubscribe: UnsubscribeInfo | null;
+  suggestion: SiftSuggestion;
+}
+
+export interface SiftQueue {
+  /** Sections in order; within a section the cards Stoke thinks clear the most mail come first. */
+  cards: SiftCard[];
+  /** Inbox threads covered by the cards. */
+  threadCount: number;
+}
+
+export interface SiftAssessment {
+  threadId: Id;
+  suggestion: SiftSuggestion;
+}
+
+export interface SiftApplyInput {
+  targets: { threadId: Id; snapshot: ReviewSnapshot }[];
+  decision: SiftDecision;
+  /** The card's sender. Needed for block, spam, unsubscribe and `future`. */
+  senderEmail: string | null;
+  /**
+   * Also for the sender's future mail. archive and move: a rule "from equals sender".
+   * important: the sender is marked important. Ignored for the rest: block, spam and
+   * unsubscribe always reach future mail, keep, trash and snooze never do.
+   */
+  future: boolean;
+}
+
+export interface SiftApplyResult {
+  /** Reverts everything siftApply changed except the unsubscribe itself. Null when nothing changed. */
+  undoId: Id | null;
+  /** Threads that changed after the queue was built. They were left as they are. */
+  skipped: Id[];
+  /** The outcome of the unsubscribe, when one was attempted. */
+  unsubscribe: UnsubscribeResult | null;
+  /** The rule created for future mail, if any. */
+  ruleId: Id | null;
 }
 
 // ---------- Rules ----------
@@ -561,10 +658,17 @@ export interface StokeApi {
 
   aiRewrite(request: RewriteRequest): Promise<string>;
   aiWriteDraft(draftId: Id, brief: string): Promise<string>;
-  aiReviewInbox(accountId: Id | null, cursor: string | null, limit: number): Promise<InboxReviewPage>;
-  aiApplyInboxAction(threadId: Id, snapshot: ReviewSnapshot, action: ThreadAction): Promise<ActionResult>;
   /** The models the user can pick, with the privacy properties the backend has verified. */
   aiModels(): Promise<AiModel[]>;
+
+  /** Everything in the inbox (one account or all) as Sichten cards, with local suggestions. No network. */
+  siftQueue(accountId: Id | null): Promise<SiftQueue>;
+  /**
+   * Asks the AI about the newest inbox mail of up to 12 threads. Threads it could not judge
+   * are missing from the answer. Rejects with a German message when the AI is not set up.
+   */
+  siftAssess(threadIds: Id[]): Promise<SiftAssessment[]>;
+  siftApply(input: SiftApplyInput): Promise<SiftApplyResult>;
 
   rulesList(): Promise<Rule[]>;
   ruleSave(input: RuleInput): Promise<Rule>;
