@@ -164,5 +164,5 @@ You can always read the code, change it and run it to develop, test or try it ou
 <br>
 
 <p align="center">
-  <sub>Built by Levyn Schneider in Mühlethurnen, Switzerland.</sub>
+  <sub>Built by Levyn Schneider in Bern, Switzerland.</sub>
 </p>
