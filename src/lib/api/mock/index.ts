@@ -32,6 +32,7 @@ import {
   fillerMessages,
   makeSnippet,
   quoteBlock,
+  signatureHtml,
   stripQuote,
   type ActivityRec,
   type MockState,
@@ -360,6 +361,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       state: { kind: "ok" },
       unreadCount: 0,
       lastSyncAt: Date.now(),
+      signature: "",
     };
     s.accounts.push(acc);
     const roles: [FolderRole, string][] = [
@@ -511,6 +513,12 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
     },
     async accountSetMcpAccess(id, access) {
       account(id).mcpAccess = access;
+      emit({ type: "accountsChanged" });
+    },
+    async accountSetSignature(id, signature) {
+      const text = signature.replace(/\r\n/g, "\n").trim();
+      if ([...text].length > 2000) throw new ApiError("Die Signatur darf höchstens 2000 Zeichen lang sein.");
+      account(id).signature = text;
       emit({ type: "accountsChanged" });
     },
     async syncNow(accountId) {
@@ -815,7 +823,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       let to: Address[] = [];
       let cc: Address[] = [];
       let subject = "";
-      let body = "<p><br></p>";
+      let body = signatureHtml(account(accId).signature);
       let attachments: Draft["attachments"] = [];
       if (source) {
         const fromSelf = !notSelf(source.from);
@@ -834,6 +842,7 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
         }
         body += quoteBlock(source);
       }
+      body = body ? `<p><br></p>${body}` : "<p><br></p>";
       const threadId = source && mode !== "forward" ? source.threadId : s.nextId++;
       if (!s.threads.has(threadId)) {
         s.threads.set(threadId, {
@@ -1000,7 +1009,8 @@ export function createMockApi(options: MockOptions = browserDefaults()): MockApi
       if (!s.settings.ai.writingHelp) throw new ApiError("Die Schreibhilfe ist ausgeschaltet.");
       const issue = aiAccessIssue(s.settings.ai);
       if (issue) throw new ApiError(issue);
-      return brief.trim() ? `Guten Tag\n\n${brief.trim()}\n\nFreundliche Grüsse` : "Vielen Dank für deine Nachricht.";
+      const closing = account(draft.accountId).signature ? "" : "\n\nFreundliche Grüsse";
+      return brief.trim() ? `Guten Tag\n\n${brief.trim()}${closing}` : "Vielen Dank für deine Nachricht.";
     },
 
     async siftQueue(accountId) {

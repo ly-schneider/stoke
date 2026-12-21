@@ -65,6 +65,7 @@ The user's own thread actions are recorded the same way so the UI can offer undo
   - a link gets `data-stoke-host` (the real destination), `data-stoke-mismatch="true"` when its text names another site, and `data-stoke-cleaned="true"` when tracking parameters or a redirect wrapper were removed.
   - sanitised stylesheets carry `data-stoke-sanitized` so the reader can put them in the iframe head.
 - Quoted mail in a reply or forward is a `<blockquote type="cite">`.
+- Each account's signature is plain text. Core writes it into every new draft as `<div class="stoke-signature">`, between the written text and the quote. The composer swaps that block when the sender changes, and MCP keeps it when it rewrites the text above.
 - The frontend wraps mail HTML for the iframe with its own CSP (`default-src 'none'; img-src stoke-remote: stoke-att: data:; style-src 'unsafe-inline'; font-src 'self'`) and a `no-referrer` meta as a second line of defence, and catches link clicks itself. `font-src 'self'` only lets the frame use the Figtree files bundled with the app; it reaches nothing outside the app's own origin.
 - Draft bodies are untrusted too: MCP and other mail apps can write them. The app sanitises `Draft.bodyHtml` before the compose view loads it.
 - A message whose body is not downloaded yet is returned at once with `body.pending` set. HTML inbox snippets come from the visible-text extractor and are stored once. The app rebuilds older cached snippets in the background. The read path never waits for the network.

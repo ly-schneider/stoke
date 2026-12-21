@@ -5,7 +5,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use crate::error::{Error, Result};
 
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
 
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -554,6 +554,10 @@ CREATE TABLE sift_kept (
 );
 "#;
 
+const V10: &str = r#"
+ALTER TABLE accounts ADD COLUMN signature TEXT NOT NULL DEFAULT '';
+"#;
+
 #[cfg(test)]
 mod tests {
     use rusqlite::Connection;
@@ -717,6 +721,30 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(store.schema_version().unwrap(), super::SCHEMA_VERSION);
         assert_eq!(store.draft_get(1).unwrap().send_error, None);
+    }
+
+    #[test]
+    fn v10_gives_existing_accounts_an_empty_signature() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stoke.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for (i, m) in super::MIGRATIONS[..9].iter().enumerate() {
+                conn.execute_batch(m).unwrap();
+                conn.pragma_update(None, "user_version", i as i64 + 1)
+                    .unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO accounts (id, name, email, display_name, imap_host, imap_port,
+                   imap_security, imap_username, smtp_host, smtp_port, smtp_security,
+                   smtp_username, created_at)
+                 VALUES (1, 'a', 'a@example.org', 'A', 'h', 993, 'tls', 'u', 'h', 465, 'tls', 'u', 0);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), super::SCHEMA_VERSION);
+        assert_eq!(store.account_get(1).unwrap().signature, "");
     }
 
     #[test]

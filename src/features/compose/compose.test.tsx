@@ -1,9 +1,9 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { renderApp } from "../../test/render";
 import { parseAddresses } from "./RecipientField";
-import { sanitizeComposeHtml, splitQuote } from "./composeHtml";
+import { replaceSignature, sanitizeComposeHtml, splitQuote, withoutSignature } from "./composeHtml";
 
 async function openCompose() {
   const user = userEvent.setup();
@@ -52,12 +52,71 @@ describe("compose", () => {
     await user.click(within(dialog).getByRole("button", { name: "Vorschlag erstellen" }));
     expect(await within(dialog).findByText("Entwurfsvorschlag")).toBeInTheDocument();
     const body = within(dialog).getByRole("textbox", { name: "Nachricht" });
-    expect(body.textContent).toBe("");
+    expect(body.textContent).toBe("Freundliche GrüsseMara KellerAtelier Nord");
     expect(within(dialog).getByRole("button", { name: /^Senden/ })).toBeDisabled();
     await user.click(within(dialog).getByRole("button", { name: "Übernehmen" }));
-    expect(body).toHaveTextContent("Bitte um einen neuen Termin.");
+    expect(body.textContent).toBe("Guten TagBitte um einen neuen Termin.Freundliche GrüsseMara KellerAtelier Nord");
+    expect(body.querySelectorAll(".stoke-signature")).toHaveLength(1);
     await waitFor(() => expect([...mock.state.drafts.values()].some((draft) => draft.bodyHtml.includes("Bitte um einen neuen Termin."))).toBe(true));
   });
+  it("puts the sender's signature below the text and swaps it with the sender", async () => {
+    const user = userEvent.setup();
+    const { mock } = renderApp();
+    await screen.findAllByText("Jonas Brunner");
+    const wanderlog = mock.state.accounts.find((a) => a.name === "Wanderlog")!;
+    await mock.accountSetSignature(wanderlog.id, "Gruss\nTeam Wanderlog");
+    await user.keyboard("n");
+    const dialog = await screen.findByRole("dialog");
+    const body = within(dialog).getByRole("textbox", { name: "Nachricht" });
+    const signature = () => body.querySelector(".stoke-signature");
+    expect(signature()?.innerHTML).toBe("<p>Freundliche Grüsse<br>Mara Keller<br>Atelier Nord</p>");
+    expect(body.firstElementChild?.outerHTML).toBe("<p><br></p>");
+
+    await user.click(within(dialog).getByRole("button", { name: /Atelier Nord/ }));
+    await user.click(screen.getByRole("menuitem", { name: /Wanderlog/ }));
+    expect(signature()?.innerHTML).toBe("<p>Gruss<br>Team Wanderlog</p>");
+    expect(body.querySelectorAll(".stoke-signature")).toHaveLength(1);
+    await waitFor(() =>
+      expect([...mock.state.drafts.values()].some((d) => d.accountId === wanderlog.id && d.bodyHtml.includes("Team Wanderlog"))).toBe(true),
+    );
+
+    const privat = mock.state.accounts.find((a) => a.name === "Privat")!;
+    await user.click(within(dialog).getByRole("button", { name: /Wanderlog/ }));
+    await user.click(screen.getByRole("menuitem", { name: new RegExp(privat.name) }));
+    expect(signature()).toBeNull();
+  });
+
+  it("resizes around its centre and remembers the size", async () => {
+    localStorage.removeItem("stoke.dialogSize.compose");
+    const capture = vi.spyOn(HTMLElement.prototype, "setPointerCapture").mockImplementation(() => undefined);
+    try {
+      const { user, dialog } = await openCompose();
+      expect(dialog).toHaveStyle({ width: "720px", height: "640px" });
+      const handles = within(dialog).getAllByTestId("dialog-resize");
+      const right = handles[3]!;
+      fireEvent.pointerDown(right, { button: 0, pointerId: 1, clientX: 872, clientY: 400 });
+      fireEvent.pointerMove(right, { pointerId: 1, clientX: 912, clientY: 400 });
+      expect(dialog).toHaveStyle({ width: "800px", height: "640px" });
+      fireEvent.pointerMove(right, { pointerId: 1, clientX: 2000, clientY: 400 });
+      expect(dialog).toHaveStyle({ width: `${window.innerWidth - 32}px` });
+      fireEvent.pointerMove(right, { pointerId: 1, clientX: 0, clientY: 400 });
+      expect(dialog).toHaveStyle({ width: "560px" });
+      fireEvent.pointerMove(right, { pointerId: 1, clientX: 902, clientY: 400 });
+      fireEvent.lostPointerCapture(right, { pointerId: 1 });
+      expect(JSON.parse(localStorage.getItem("stoke.dialogSize.compose")!)).toEqual({ width: 780, height: 640 });
+
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      await user.keyboard("n");
+      expect(await screen.findByRole("dialog")).toHaveStyle({ width: "780px", height: "640px" });
+      fireEvent.doubleClick(within(screen.getByRole("dialog")).getAllByTestId("dialog-resize")[0]!);
+      expect(screen.getByRole("dialog")).toHaveStyle({ width: "720px", height: "640px" });
+    } finally {
+      capture.mockRestore();
+      localStorage.removeItem("stoke.dialogSize.compose");
+    }
+  });
+
   it("autosaves the draft after typing", async () => {
     const { user, dialog, mock } = await openCompose();
     expect(within(dialog).getByRole("heading", { name: "Neue Nachricht" })).toBeInTheDocument();
@@ -231,6 +290,22 @@ describe("compose helpers", () => {
     expect(body).toBe("<p>Hoi</p>");
     expect(quote).toBe('<p>Am 11.12.2026 um 09:42 schrieb Jonas:</p><blockquote type="cite">alt</blockquote>');
     expect(splitQuote("<p>Nur Text</p><blockquote>eigenes Zitat</blockquote>").quote).toBe("");
+  });
+
+  it("keeps the signature apart from the quote and the written text", () => {
+    const sig = '<div class="stoke-signature"><p>Gruss:</p></div>';
+    const { body, quote } = splitQuote(`<p><br></p>${sig}<blockquote type="cite"><p>Anna schrieb:</p>alt</blockquote>`);
+    expect(body).toBe(`<p><br></p>${sig}`);
+    expect(quote).toBe('<blockquote type="cite"><p>Anna schrieb:</p>alt</blockquote>');
+    expect(sanitizeComposeHtml(`${sig}<div class="other">x</div><p class="stoke-signature">y</p>`)).toBe(`${sig}<div>x</div><p>y</p>`);
+    expect(withoutSignature(`<p>Hoi</p>${sig}`)).toBe("<p>Hoi</p>");
+
+    const editor = document.createElement("div");
+    editor.innerHTML = "<p>Hoi</p>";
+    replaceSignature(editor, "Gruss\nNora <N>");
+    expect(editor.innerHTML).toBe('<p>Hoi</p><div class="stoke-signature"><p>Gruss<br>Nora &lt;N&gt;</p></div>');
+    replaceSignature(editor, "");
+    expect(editor.innerHTML).toBe("<p>Hoi</p>");
   });
 
   it("drops anything that could load remote content", () => {

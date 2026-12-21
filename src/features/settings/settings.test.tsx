@@ -15,6 +15,23 @@ describe("settings and contacts", () => {
     await waitFor(() => expect(mock.state.settings.general.undoSendSeconds).toBe(20));
   });
 
+  it("saves an account's signature on its own", async () => {
+    const user = userEvent.setup();
+    const { mock } = renderApp();
+    await screen.findAllByText("Jonas Brunner");
+    await user.click(screen.getAllByRole("button", { name: "Einstellungen" })[0]);
+    await user.click((await screen.findAllByRole("button", { name: "Konten" })).at(-1)!);
+    const wanderlog = mock.state.accounts.find((a) => a.name === "Wanderlog")!;
+    await screen.findByText("Postfächer in Stoke und ihre MCP-Freigaben.");
+    await user.click(screen.getByRole("button", { name: new RegExp(wanderlog.email) }));
+    const field = await screen.findByRole("textbox", { name: "Signatur für Wanderlog" });
+    expect(field).toHaveValue("");
+    await user.type(field, "Gruss{Enter}Team Wanderlog");
+    await user.tab();
+    await waitFor(() => expect(mock.state.accounts.find((a) => a.id === wanderlog.id)?.signature).toBe("Gruss\nTeam Wanderlog"));
+    expect(await screen.findByText("Gespeichert")).toBeInTheDocument();
+  });
+
   it("shows the masked key with its hint, the validity and the model's verified pills", async () => {
     const user = userEvent.setup();
     renderApp();

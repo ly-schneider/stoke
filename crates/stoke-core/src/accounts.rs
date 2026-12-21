@@ -38,10 +38,13 @@ pub struct FolderSyncState {
     pub synced_at: Option<UnixMs>,
 }
 
+pub const MAX_SIGNATURE_CHARS: usize = 2000;
+
 const ACCOUNT_COLS: &str = "a.id, a.name, a.email, a.display_name, a.imap_host, a.imap_port, \
      a.imap_security, a.imap_username, a.smtp_host, a.smtp_port, a.smtp_security, \
      a.smtp_username, a.sort_order, a.mcp_access, a.state, a.last_sync_at, \
-     coalesce((SELECT f.unread_count FROM folders f WHERE f.account_id = a.id AND f.role = 'inbox'), 0)";
+     coalesce((SELECT f.unread_count FROM folders f WHERE f.account_id = a.id AND f.role = 'inbox'), 0), \
+     a.signature";
 
 fn account_from_row(row: &Row<'_>) -> rusqlite::Result<(Account, String)> {
     let state_json: String = row.get(14)?;
@@ -68,6 +71,7 @@ fn account_from_row(row: &Row<'_>) -> rusqlite::Result<(Account, String)> {
             state: AccountState::Ok,
             last_sync_at: row.get(15)?,
             unread_count: row.get(16)?,
+            signature: row.get(17)?,
         },
         state_json,
     ))
@@ -84,6 +88,12 @@ pub(crate) fn account_get(conn: &Connection, id: Id) -> Result<Account> {
         .query_row([id], account_from_row)
         .or_not_found("Konto", id)
         .map(finish_account)
+}
+
+pub(crate) fn account_signature(conn: &Connection, id: Id) -> Result<String> {
+    conn.prepare_cached("SELECT signature FROM accounts WHERE id = ?1")?
+        .query_row([id], |r| r.get(0))
+        .or_not_found("Konto", id)
 }
 
 pub(crate) fn account_email(conn: &Connection, id: Id) -> Result<String> {
@@ -243,6 +253,27 @@ impl Store {
             if tx.execute(
                 "UPDATE accounts SET mcp_access = ?2 WHERE id = ?1",
                 params![id, access],
+            )? == 0
+            {
+                return Err(Error::not_found("Konto", id));
+            }
+            Ok(())
+        })
+    }
+
+    /// Stores the signature as plain text, trimmed. An empty one turns it off.
+    pub fn account_set_signature(&self, id: Id, signature: &str) -> Result<()> {
+        let signature = signature.replace("\r\n", "\n");
+        let signature = signature.trim();
+        if signature.chars().count() > MAX_SIGNATURE_CHARS {
+            return Err(Error::invalid(format!(
+                "Die Signatur darf höchstens {MAX_SIGNATURE_CHARS} Zeichen lang sein."
+            )));
+        }
+        self.write(|tx| {
+            if tx.execute(
+                "UPDATE accounts SET signature = ?2 WHERE id = ?1",
+                params![id, signature],
             )? == 0
             {
                 return Err(Error::not_found("Konto", id));
@@ -560,6 +591,27 @@ impl Store {
 mod tests {
     use crate::testutil::*;
     use crate::types::*;
+
+    #[test]
+    fn signature_is_stored_trimmed_and_capped() {
+        let store = store();
+        let a = store
+            .account_add(&account_input("work@example.org"))
+            .unwrap();
+        assert_eq!(a.signature, "");
+        store
+            .account_set_signature(a.id, "\r\nFreundliche Grüsse\r\nNora Beispiel\n\n")
+            .unwrap();
+        assert_eq!(
+            store.account_get(a.id).unwrap().signature,
+            "Freundliche Grüsse\nNora Beispiel"
+        );
+        let long = "x".repeat(super::MAX_SIGNATURE_CHARS + 1);
+        assert!(store.account_set_signature(a.id, &long).is_err());
+        assert!(store.account_set_signature(9999, "x").is_err());
+        store.account_set_signature(a.id, "  ").unwrap();
+        assert_eq!(store.account_get(a.id).unwrap().signature, "");
+    }
 
     #[test]
     fn account_crud() {

@@ -35,6 +35,8 @@ export interface Account {
   state: AccountState;
   unreadCount: number;
   lastSyncAt: UnixMs | null;
+  /** Plain text the backend puts below the written text of every new mail, reply and forward. Empty: none. */
+  signature: string;
 }
 
 export interface AccountInput {
@@ -618,6 +620,8 @@ export interface StokeApi {
   accountUpdate(id: Id, input: AccountInput, password: string | null): Promise<Account>;
   accountRemove(id: Id): Promise<void>;
   accountSetMcpAccess(id: Id, access: McpAccess): Promise<void>;
+  /** Plain text, at most 2000 characters, trimmed. Empty turns the signature off. Affects drafts created afterwards. */
+  accountSetSignature(id: Id, signature: string): Promise<void>;
   syncNow(accountId: Id | null): Promise<void>;
 
   foldersList(): Promise<Folder[]>;

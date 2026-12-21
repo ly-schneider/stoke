@@ -180,6 +180,9 @@
 .compose-body ol {
   list-style: decimal;
 }
+.compose-body .stoke-signature {
+  color: var(--ink-secondary);
+}
 .compose-body blockquote {
   margin: 0 0 14px;
   padding-left: 14px;

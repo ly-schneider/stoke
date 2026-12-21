@@ -200,6 +200,10 @@ export function stripQuote(html: string): string {
   return html.replace(/(<p>[^<]*:<\/p>\s*)?<blockquote type="cite">[\s\S]*$/, "");
 }
 
+export function signatureHtml(text: string): string {
+  return text.trim() ? `<div class="stoke-signature">${textToHtml(text.trim())}</div>` : "";
+}
+
 export function textToHtml(text: string): string {
   const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   return text
@@ -240,7 +244,7 @@ class Builder {
     return f.id;
   }
 
-  account(id: Id, name: string, email: string, mcpAccess: McpAccess, custom: string[]) {
+  account(id: Id, name: string, email: string, mcpAccess: McpAccess, custom: string[], signature = "") {
     const server = (host: string, port: number) => ({ host, port, security: "tls" as const, username: email });
     this.state.accounts.push({
       id,
@@ -254,6 +258,7 @@ class Builder {
       state: { kind: "ok" },
       unreadCount: 0,
       lastSyncAt: Date.now() - 2 * MINUTE,
+      signature,
     });
     ROLE_NAMES.forEach(([role, path], i) => {
       this.state.folders.push({
@@ -527,7 +532,7 @@ export function createFixtures(now = Date.now()): MockState {
   const b = new Builder();
   const A = ACC;
 
-  b.account(A.atelier, "Atelier Nord", "mara@atelier-nord.example", "triage", ["Aufträge", "Rechnungen"]);
+  b.account(A.atelier, "Atelier Nord", "mara@atelier-nord.example", "triage", ["Aufträge", "Rechnungen"], "Freundliche Grüsse\nMara Keller\nAtelier Nord");
   b.account(A.wanderlog, "Wanderlog", "team@wanderlog.example", "triage", ["Investoren"]);
   b.account(A.privat, "Privat", "mara@kellerpost.example", "triage", ["Reisen"]);
   b.account(A.tramhaus, "Tramhaus", "hallo@tramhaus.example", "read", ["Programm"]);

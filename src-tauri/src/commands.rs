@@ -90,6 +90,15 @@ pub async fn account_set_mcp_access(
 }
 
 #[tauri::command]
+pub async fn account_set_signature(
+    core: Shared<'_>,
+    id: Id,
+    signature: String,
+) -> Result<(), String> {
+    run(&core, move |c| c.account_set_signature(id, &signature)).await
+}
+
+#[tauri::command]
 pub async fn sync_now(core: Shared<'_>, account_id: Option<Id>) -> Result<(), String> {
     run(&core, move |c| c.sync_now(account_id)).await
 }

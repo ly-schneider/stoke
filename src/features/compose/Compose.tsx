@@ -22,7 +22,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { AccountTile } from "../../components/Avatar";
 import { useContextMenu } from "../../components/ContextMenu";
 import { Menu, MenuItem, MenuLabel } from "../../components/Menu";
-import { Modal } from "../../components/Overlay";
+import { Modal, type DialogSize } from "../../components/Overlay";
 import { Button, cn, IconButton, Spinner } from "../../components/ui";
 import {
   api,
@@ -39,7 +39,17 @@ import { aiAccessIssue } from "../../lib/aiAccess";
 import { invalidateMail, keys, queryClient, useAccounts, useSettings } from "../../lib/query";
 import { toast, ui } from "../../lib/store";
 import { MailFrame } from "../mail/MailFrame";
-import { composeLinkUrl, htmlToText, isBlank, sanitizeComposeHtml, splitQuote, textToHtml } from "./composeHtml";
+import {
+  composeLinkUrl,
+  htmlToText,
+  isBlank,
+  replaceSignature,
+  replaceWritten,
+  sanitizeComposeHtml,
+  splitQuote,
+  textToHtml,
+  withoutSignature,
+} from "./composeHtml";
 import { cancelDraftSend, openDraft } from "./openCompose";
 import { RecipientField } from "./RecipientField";
 import { SendLater } from "./SendLater";
@@ -67,6 +77,8 @@ const IMPROVE_DONE: Record<RewriteStyle, string> = {
 };
 
 type SaveState = "idle" | "saving" | "saved" | "error";
+
+const COMPOSE_SIZE: DialogSize = { id: "compose", width: 720, height: 640, minWidth: 560, minHeight: 420 };
 
 async function takeBackAndReopen(id: Id) {
   try {
@@ -267,7 +279,7 @@ export function Compose({ draftId, startAi = false }: { draftId: Id; startAi?: b
     return (
       f.to.length + f.cc.length + f.bcc.length === 0 &&
       !f.subject.trim() &&
-      isBlank(editor.current?.innerHTML ?? "") &&
+      isBlank(withoutSignature(editor.current?.innerHTML ?? "")) &&
       attachments.length === 0
     );
   };
@@ -425,7 +437,7 @@ export function Compose({ draftId, startAi = false }: { draftId: Id; startAi?: b
   };
 
   const improve = async (style: RewriteStyle, lang?: string) => {
-    const text = htmlToText(editor.current?.innerHTML ?? "");
+    const text = htmlToText(withoutSignature(editor.current?.innerHTML ?? ""));
     if (!text) {
       toast("Schreib zuerst etwas, das sich verbessern lässt.");
       return;
@@ -462,6 +474,12 @@ export function Compose({ draftId, startAi = false }: { draftId: Id; startAi?: b
   };
 
   const account = accounts.find((a) => a.id === accountId);
+  const switchAccount = (id: Id) => {
+    const next = accounts.find((a) => a.id === id);
+    if (id === accountId || !next) return;
+    if (editor.current) replaceSignature(editor.current, next.signature);
+    setAccountId(id);
+  };
   const writingIssue = settings ? aiAccessIssue(settings.ai) ?? (!settings.ai.writingHelp ? "Aktiviere die Schreibhilfe unter Einstellungen → KI." : null) : null;
   const writingHelp = !!settings && !writingIssue;
   const writeWithAi = async () => {
@@ -479,7 +497,7 @@ export function Compose({ draftId, startAi = false }: { draftId: Id; startAi?: b
   };
 
   return (
-    <Modal onClose={() => void close()} className="flex h-[640px] w-[720px] flex-col rounded-[22px] bg-raised" labelledBy="compose-title">
+    <Modal onClose={() => void close()} size={COMPOSE_SIZE} className="flex flex-col rounded-[22px] bg-raised" labelledBy="compose-title">
       <div
         className="flex min-h-0 flex-1 flex-col"
         onContextMenu={(event) => {
@@ -567,7 +585,7 @@ export function Compose({ draftId, startAi = false }: { draftId: Id; startAi?: b
                 <MenuItem
                   key={a.id}
                   checked={a.id === accountId}
-                  onSelect={() => setAccountId(a.id)}
+                  onSelect={() => switchAccount(a.id)}
                   hint={a.id === accountId ? <CheckIcon size={13} /> : undefined}
                 >
                   <span className="flex items-center gap-2">
@@ -662,7 +680,7 @@ export function Compose({ draftId, startAi = false }: { draftId: Id; startAi?: b
                   variant="primary"
                   disabled={locked}
                   onClick={() => {
-                    if (editor.current) editor.current.innerHTML = textToHtml(rewrite.text);
+                    if (editor.current) replaceWritten(editor.current, textToHtml(rewrite.text));
                     setRewrite(null);
                     touch();
                   }}

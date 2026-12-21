@@ -1088,6 +1088,29 @@ fn replies_quote_only_what_a_reader_sees() {
 }
 
 #[test]
+fn the_signature_reaches_the_composer_marked() {
+    let app = TestApp::new();
+    app.core
+        .account_set_signature(app.account, "Gruss\nMara <Atelier>")
+        .unwrap();
+    assert!(
+        app.take_events()
+            .iter()
+            .any(|e| matches!(e, StokeEvent::AccountsChanged))
+    );
+    let d = app
+        .core
+        .draft_create(ComposeMode::New, Some(app.account), None)
+        .unwrap();
+    assert!(
+        d.body_html
+            .contains(r#"<div class="stoke-signature"><p>Gruss<br>Mara &lt;Atelier&gt;</p></div>"#),
+        "{}",
+        d.body_html
+    );
+}
+
+#[test]
 fn a_forward_carries_the_attachments_but_not_inline_images() {
     let app = TestApp::new();
     let mut m = inbox_message(1, "Pläne", "anna@example.org");

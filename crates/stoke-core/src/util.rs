@@ -274,18 +274,23 @@ pub fn escape_html(text: &str) -> String {
     out
 }
 
-/// Plain text to safe HTML paragraphs.
+/// Plain text to safe HTML: blank lines separate paragraphs (a run of them counts once),
+/// single line breaks become `<br>`, everything is escaped.
 pub fn text_to_html(text: &str) -> String {
-    text.lines()
-        .map(|line| {
-            if line.trim().is_empty() {
-                "<br>".to_owned()
-            } else {
-                escape_html(line)
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("<br>\n")
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.lines().chain(std::iter::once("")) {
+        if !line.trim().is_empty() {
+            lines.push(escape_html(line.trim_end()));
+        } else if !lines.is_empty() {
+            out.push_str("<p>");
+            out.push_str(&lines.join("<br>"));
+            out.push_str("</p>");
+            lines.clear();
+        }
+    }
+    out
 }
 
 /// Crude HTML to text for search indexing and snippets. Not a sanitiser.
@@ -484,7 +489,12 @@ mod tests {
             "<html><head><style>p{color:red}</style></head><body><p>Grüezi&nbsp;<b>Welt</b></p><script>x()</script>&amp; mehr</body></html>",
         );
         assert_eq!(t, "Grüezi Welt & mehr");
-        assert_eq!(text_to_html("a<b\n\nc"), "a&lt;b<br>\n<br><br>\nc");
+        assert_eq!(text_to_html("a<b\n\nc"), "<p>a&lt;b</p><p>c</p>");
+        assert_eq!(
+            text_to_html("Hello,\r\n\r\n\r\nline one\nline two  \n\n"),
+            "<p>Hello,</p><p>line one<br>line two</p>"
+        );
+        assert_eq!(text_to_html(" \n\n"), "");
     }
 
     #[test]

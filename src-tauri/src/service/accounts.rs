@@ -178,6 +178,12 @@ impl Core {
         Ok(())
     }
 
+    pub fn account_set_signature(&self, id: Id, signature: &str) -> AppResult<()> {
+        self.store.account_set_signature(id, signature)?;
+        self.emit(StokeEvent::AccountsChanged);
+        Ok(())
+    }
+
     pub fn sync_now(&self, account_id: Option<Id>) -> AppResult<()> {
         if let Some(id) = account_id {
             self.store.account_get(id)?;

@@ -305,7 +305,13 @@ impl Core {
         } else {
             None
         };
-        let result = tauri::async_runtime::block_on(client.write_draft(brief, source.as_ref()));
+        let signed = !self
+            .store
+            .account_get(draft.account_id)?
+            .signature
+            .is_empty();
+        let result =
+            tauri::async_runtime::block_on(client.write_draft(brief, source.as_ref(), signed));
         let draft = result.inspect_err(|error| self.note_ai_error(error))?;
         self.store.ai_usage_add(0, draft.usage.cost_usd)?;
         Ok(draft.text)

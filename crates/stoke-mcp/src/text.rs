@@ -193,7 +193,34 @@ pub fn quote_start(html: &str) -> Option<usize> {
     MARKERS.iter().filter_map(|m| html.find(m)).min()
 }
 
-/// Puts the model's text above the quoted original, if there is one.
+/// Where the owner's signature starts, if it comes before any quote.
+fn signature_start(html: &str) -> Option<usize> {
+    let marker = format!("<div class=\"{}\"", stoke_core::drafts::SIGNATURE_CLASS);
+    let at = html.find(&marker)?;
+    quote_start(html).is_none_or(|q| at < q).then_some(at)
+}
+
+/// Where the text written by hand ends: at the signature or the quoted original.
+pub fn written_end(html: &str) -> usize {
+    signature_start(html)
+        .or_else(|| quote_start(html))
+        .unwrap_or(html.len())
+}
+
+/// What stays below a rewritten body: the signature, and the quoted original unless the
+/// caller drops it.
+pub fn kept_below(html: &str, keep_quote: bool) -> Option<&str> {
+    let quote = quote_start(html);
+    let end = if keep_quote {
+        html.len()
+    } else {
+        quote.unwrap_or(html.len())
+    };
+    let start = signature_start(html).or(if keep_quote { quote } else { None })?;
+    Some(&html[start..end])
+}
+
+/// Puts the model's text above the signature and quoted original, if there are any.
 pub fn compose_body(own_text: &str, quote: Option<&str>) -> String {
     let own = text_to_html(own_text);
     match quote {
@@ -319,6 +346,30 @@ mod tests {
             "<p>Hallo Anna<br>wie geht&#39;s?</p><p>&lt;b&gt;Gruss&lt;/b&gt; &amp; so</p>"
         );
         assert_eq!(text_to_html(""), "");
+    }
+
+    #[test]
+    fn signature_is_kept_below_new_text() {
+        let sig = "<div class=\"stoke-signature\"><p>Gruss</p></div>";
+        let quote = "<blockquote type=\"cite\"><p>Anna schrieb:</p>Hallo</blockquote>";
+        let html = format!("<p>Alt</p><p><br></p>{sig}{quote}");
+        assert_eq!(&html[..written_end(&html)], "<p>Alt</p><p><br></p>");
+        assert_eq!(
+            kept_below(&html, true),
+            Some(&html[html.find(sig).unwrap()..])
+        );
+        assert_eq!(kept_below(&html, false), Some(sig));
+        let no_sig = format!("<p>Alt</p>{quote}");
+        assert_eq!(kept_below(&no_sig, true), Some(quote));
+        assert_eq!(kept_below(&no_sig, false), None);
+        assert_eq!(written_end(&no_sig), 10);
+        let quoted_sig = format!("<p>Alt</p>{quote}{sig}");
+        assert_eq!(
+            written_end(&quoted_sig),
+            10,
+            "a signature inside the quoted part is not the owner's"
+        );
+        assert_eq!(kept_below("<p>Alt</p>", true), None);
     }
 
     #[test]

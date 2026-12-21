@@ -19,6 +19,7 @@ export function createTauriApi(): StokeApi {
     accountUpdate: (id, input, password) => call("account_update", { id, input, password }),
     accountRemove: (id) => call("account_remove", { id }),
     accountSetMcpAccess: (id, access) => call("account_set_mcp_access", { id, access }),
+    accountSetSignature: (id, signature) => call("account_set_signature", { id, signature }),
     syncNow: (accountId) => call("sync_now", { accountId }),
 
     foldersList: () => call("folders_list"),

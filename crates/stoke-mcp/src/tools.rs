@@ -22,8 +22,9 @@ use crate::access::Permission;
 use crate::error::ToolError;
 use crate::gate::{Gate, ThreadScope};
 use crate::text::{
-    BODY_CAP, address, addresses, cap, clean, compose_body, draft_text, iso, message_text,
-    parse_address, parse_addresses, parse_time, quote_start, text_to_html,
+    BODY_CAP, address, addresses, cap, clean, compose_body, draft_text, iso, kept_below,
+    message_text, parse_address, parse_addresses, parse_time, quote_start, text_to_html,
+    written_end,
 };
 
 type Result<T> = std::result::Result<T, ToolError>;
@@ -177,7 +178,7 @@ pub static TOOLS: &[ToolSpec] = &[
         Some(Read),
         DraftId,
         get_draft,
-        "Read one draft: recipients, subject, the text written in it and attachment names. A quoted original is left out (quoteOmitted); read it with get_thread using sourceThreadId."
+        "Read one draft: recipients, subject, the text written in it and attachment names. The owner's signature is left out and added by Stoke, so do not write one. A quoted original is left out (quoteOmitted); read it with get_thread using sourceThreadId."
     ),
     tool!(
         "list_contacts",
@@ -207,7 +208,7 @@ pub static TOOLS: &[ToolSpec] = &[
         Some(Drafts),
         CreateDraft,
         create_draft,
-        "Write a new draft in Stoke: a new message, or a reply, reply-all or forward of an existing message (sourceMessageId from get_thread), which sets recipients, subject, threading headers and the quoted original. Recipients are addresses such as \"Anna Muster <anna@example.org>\". The body is plain text; blank lines separate paragraphs. Files cannot be attached. The draft stays a draft: only the owner can turn it into outgoing mail, in the Stoke app. Returns the draft id and an activity id for undo_activity."
+        "Write a new draft in Stoke: a new message, or a reply, reply-all or forward of an existing message (sourceMessageId from get_thread), which sets recipients, subject, threading headers and the quoted original. Recipients are addresses such as \"Anna Muster <anna@example.org>\". The body is plain text; blank lines separate paragraphs. Stoke adds the owner's signature, so do not write one. Files cannot be attached. The draft stays a draft: only the owner can turn it into outgoing mail, in the Stoke app. Returns the draft id and an activity id for undo_activity."
     ),
     tool!(
         "update_draft",
@@ -217,7 +218,7 @@ pub static TOOLS: &[ToolSpec] = &[
         Some(Drafts),
         UpdateDraft,
         update_draft,
-        "Change a draft's recipients, subject or body; fields left out stay as they are. A new body replaces the written text, and the quoted original below it is kept unless keepQuote is false. Drafts the owner has queued in the app cannot be changed. Returns an activity id for undo_activity."
+        "Change a draft's recipients, subject or body; fields left out stay as they are. A new body replaces the written text; the owner's signature below it is always kept, and the quoted original unless keepQuote is false. Drafts the owner has queued in the app cannot be changed. Returns an activity id for undo_activity."
     ),
     tool!(
         "delete_draft",
@@ -1083,7 +1084,7 @@ fn get_draft(g: &Gate<'_>, p: DraftId) -> Result<Value> {
     // hidden in the message as displayed. Only the written part is returned; the original is
     // read through get_thread, as the reader saw it.
     let quote = quote_start(&d.body_html);
-    let written = quote.map_or(d.body_html.as_str(), |at| &d.body_html[..at]);
+    let written = &d.body_html[..written_end(&d.body_html)];
     let (text, truncated) = cap(&draft_text(written), BODY_CAP);
     let mut v = draft_summary(&d);
     v["cc"] = json!(addresses(&d.cc));
@@ -1264,14 +1265,10 @@ fn update_draft(g: &Gate<'_>, p: UpdateDraft) -> Result<Value> {
     }
     let draft = g.draft_for_edit(p.draft_id)?;
     let body_html = match body {
-        Some(text) => {
-            let quote = if p.keep_quote.unwrap_or(true) {
-                quote_start(&draft.body_html).map(|at| &draft.body_html[at..])
-            } else {
-                None
-            };
-            compose_body(text, quote)
-        }
+        Some(text) => compose_body(
+            text,
+            kept_below(&draft.body_html, p.keep_quote.unwrap_or(true)),
+        ),
         None => draft.body_html.clone(),
     };
     let input = DraftInput {

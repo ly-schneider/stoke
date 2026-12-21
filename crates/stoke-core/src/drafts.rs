@@ -638,6 +638,18 @@ pub(crate) fn on_sent(conn: &Connection, draft_id: Id, origin: Origin, now: i64)
     Ok(())
 }
 
+/// Marks the signature block so the composer can swap it when the sender changes and MCP
+/// keeps it when it rewrites the text above.
+pub const SIGNATURE_CLASS: &str = "stoke-signature";
+
+fn signature_html(text: &str) -> String {
+    let inner = text_to_html(text);
+    if inner.is_empty() {
+        return inner;
+    }
+    format!("<div class=\"{SIGNATURE_CLASS}\">{inner}</div>")
+}
+
 fn display(a: &Address) -> String {
     match &a.name {
         Some(n) => format!("{n} <{}>", a.email),
@@ -719,7 +731,7 @@ fn create(
     let mut to = Vec::new();
     let mut cc = Vec::new();
     let mut subject = String::new();
-    let mut body = String::new();
+    let mut quote = String::new();
     let mut in_reply_to = None;
     let mut refs = Vec::new();
     let quoted = fields
@@ -747,8 +759,8 @@ fn create(
                 refs = src.references.clone();
                 refs.extend(src.message_id_header.clone());
                 if !quoted.is_empty() {
-                    body = format!(
-                        "<p><br></p><blockquote type=\"cite\"><p>{} schrieb:</p>{quoted}</blockquote>",
+                    quote = format!(
+                        "<blockquote type=\"cite\"><p>{} schrieb:</p>{quoted}</blockquote>",
                         crate::util::escape_html(
                             src.from.name.as_deref().unwrap_or(&src.from.email)
                         )
@@ -758,8 +770,8 @@ fn create(
             ComposeMode::Forward => {
                 subject = format!("Fwd: {base}");
                 let recipients: Vec<String> = src.to.iter().map(display).collect();
-                body = format!(
-                    "<p><br></p><p>---------- Weitergeleitete Nachricht ----------<br>Von: {}<br>Betreff: {}<br>An: {}</p>{}",
+                quote = format!(
+                    "<p>---------- Weitergeleitete Nachricht ----------<br>Von: {}<br>Betreff: {}<br>An: {}</p>{}",
                     crate::util::escape_html(&display(&src.from)),
                     crate::util::escape_html(&src.subject),
                     crate::util::escape_html(&recipients.join(", ")),
@@ -777,6 +789,14 @@ fn create(
                 .any(|t| normalize_email(&t.email) == normalize_email(&a.email))
         })
         .collect();
+    let signature = signature_html(&crate::accounts::account_signature(tx, account_id)?);
+    let drop_quote = fields.is_some_and(|f| f.drop_quote);
+    let below = format!("{signature}{}", if drop_quote { "" } else { &quote });
+    let mut body = if below.is_empty() {
+        String::new()
+    } else {
+        format!("<p><br></p>{below}")
+    };
     let mut bcc = Vec::new();
     if let Some(f) = fields {
         if let Some(v) = &f.to {
@@ -791,8 +811,7 @@ fn create(
         if let Some(v) = &f.subject {
             subject = v.trim().to_owned();
         }
-        let prefill = if f.drop_quote { "" } else { body.as_str() };
-        body = format!("{}{prefill}", f.body_html.as_deref().unwrap_or(""));
+        body = format!("{}{body}", f.body_html.as_deref().unwrap_or(""));
     }
     tx.execute(
         "INSERT INTO drafts (account_id, mode, source_message_id, to_json, cc_json, bcc_json,
@@ -1103,6 +1122,80 @@ mod tests {
     }
 
     #[test]
+    fn signature_goes_between_the_text_and_the_quote() {
+        let (store, acc) = store_with_account();
+        let mut m = msg(1, "Offerte", "anna@example.org", 1_000).with_id("s@x");
+        m.to = vec![Address::new(None, "acc@example.org")];
+        let r = store.messages_upsert(acc.inbox, &[m]).unwrap();
+        let src = r.inserted[0].id;
+        let quoted = crate::DraftFields {
+            source_text: Some("Hallo,\n\nkommst du?\nGruss".into()),
+            ..Default::default()
+        };
+
+        let plain = store
+            .draft_create_with(ComposeMode::Reply, None, Some(src), &quoted, Actor::User)
+            .unwrap();
+        assert_eq!(
+            plain.body_html,
+            "<p><br></p><blockquote type=\"cite\"><p>Anna schrieb:</p>\
+             <p>Hallo,</p><p>kommst du?<br>Gruss</p></blockquote>",
+            "one blank line in the original stays one paragraph break"
+        );
+        let new = store
+            .draft_create(ComposeMode::New, Some(acc.id), None, Actor::User)
+            .unwrap();
+        assert_eq!(new.body_html, "");
+
+        store
+            .account_set_signature(acc.id, "Gruss\nNora <Beispiel>")
+            .unwrap();
+        let sig = "<div class=\"stoke-signature\"><p>Gruss<br>Nora &lt;Beispiel&gt;</p></div>";
+        let new = store
+            .draft_create(ComposeMode::New, Some(acc.id), None, Actor::User)
+            .unwrap();
+        assert_eq!(new.body_html, format!("<p><br></p>{sig}"));
+        let reply = store
+            .draft_create_with(ComposeMode::Reply, None, Some(src), &quoted, Actor::User)
+            .unwrap();
+        assert!(
+            reply
+                .body_html
+                .starts_with(&format!("<p><br></p>{sig}<blockquote type=\"cite\">")),
+            "{}",
+            reply.body_html
+        );
+        let forward = store
+            .draft_create_with(ComposeMode::Forward, None, Some(src), &quoted, Actor::User)
+            .unwrap();
+        assert!(
+            forward
+                .body_html
+                .starts_with(&format!("<p><br></p>{sig}<p>---------- Weitergeleitete")),
+            "{}",
+            forward.body_html
+        );
+        let written = store
+            .draft_create_with(
+                ComposeMode::Reply,
+                None,
+                Some(src),
+                &crate::DraftFields {
+                    body_html: Some("<p>Ja.</p>".into()),
+                    drop_quote: true,
+                    ..quoted.clone()
+                },
+                Actor::Mcp,
+            )
+            .unwrap();
+        assert_eq!(
+            written.body_html,
+            format!("<p>Ja.</p><p><br></p>{sig}"),
+            "dropping the quote keeps the signature"
+        );
+    }
+
+    #[test]
     fn reply_all_prefills_and_marks_thread() {
         let (store, acc) = store_with_account();
         let mut m = msg(1, "Re: Apéro", "anna@example.org", 1_000).with_id("m@x");
@@ -1258,7 +1351,7 @@ mod tests {
         assert!(view.threads[0].is_draft);
         let d = store.draft_get(view.threads[0].draft_id.unwrap()).unwrap();
         assert_eq!(d.subject, "Notiz vom Handy");
-        assert_eq!(d.body_html, "Milch kaufen");
+        assert_eq!(d.body_html, "<p>Milch kaufen</p>");
         assert_eq!(view.threads[0].snippet, "Milch kaufen");
 
         // The reader learns that the message is an editable draft.

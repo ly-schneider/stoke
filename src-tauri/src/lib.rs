@@ -191,6 +191,7 @@ pub fn run() {
             commands::account_update,
             commands::account_remove,
             commands::account_set_mcp_access,
+            commands::account_set_signature,
             commands::sync_now,
             commands::folders_list,
             commands::threads_list,

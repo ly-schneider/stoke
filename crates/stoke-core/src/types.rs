@@ -72,6 +72,8 @@ pub struct Account {
     pub state: AccountState,
     pub unread_count: i64,
     pub last_sync_at: Option<UnixMs>,
+    /// Plain text added below what the user writes in every new mail, reply and forward.
+    pub signature: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
